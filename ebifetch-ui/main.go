@@ -1,0 +1,308 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+)
+
+//go:embed web/*
+var webFS embed.FS
+
+type AppServer struct {
+	sptRoot string
+	store   *StateStore
+	engine  *SyncEngine
+	syncMu  sync.Mutex
+}
+
+type ModView struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Tier          string `json:"tier"`
+	Version       string `json:"version"`
+	ForgeURL      string `json:"forgeUrl,omitempty"`
+	Description   string `json:"description"`
+	ConfigPolicy  string `json:"configPolicy"`
+	ClientFiles   int    `json:"clientFiles"`
+	ClientBytes   int64  `json:"clientBytes"`
+	Enabled       bool   `json:"enabled"`
+	ManagedOnDisk bool   `json:"managedOnDisk"`
+}
+
+type StateResponse struct {
+	SptRoot       string      `json:"sptRoot"`
+	Prefs         ClientPrefs `json:"prefs"`
+	EnforcedMods  []ModView   `json:"enforcedMods"`
+	OptionalMods  []ModView   `json:"optionalMods"`
+	ManifestError string      `json:"manifestError,omitempty"`
+}
+
+func main() {
+	rootFlag := flag.String("root", "", "Path to SPT root directory (auto-detected if omitted)")
+	portFlag := flag.Int("port", 0, "Localhost port to listen on (0 = auto free port)")
+	noBrowser := flag.Bool("no-browser", false, "Do not automatically open the browser")
+	strictTLS := flag.Bool("strict-tls", false, "Verify server TLS certificates instead of accepting SPT's self-signed cert")
+	flag.Parse()
+
+	sptRoot := resolveSPTRoot(*rootFlag)
+	store := NewStateStore(sptRoot)
+	engine := NewSyncEngine(sptRoot, store, NewSPTHTTPClient(*strictTLS))
+	app := &AppServer{sptRoot: sptRoot, store: store, engine: engine}
+
+	addr := fmt.Sprintf("127.0.0.1:%d", *portFlag)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("ebifetch-ui: failed to listen on %s: %v", addr, err)
+	}
+
+	url := "http://" + ln.Addr().String()
+	log.Printf("ebifetch-ui listening at %s (SPT root: %s)", url, sptRoot)
+
+	if !*noBrowser {
+		go openBrowser(url)
+	}
+
+	if err := http.Serve(ln, app.Routes()); err != nil {
+		log.Fatalf("ebifetch-ui server error: %v", err)
+	}
+}
+
+func (a *AppServer) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/state", a.handleState)
+	mux.HandleFunc("/api/prefs", a.handleSavePrefs)
+	mux.HandleFunc("/api/sync", a.handleSync)
+
+	sub, err := fs.Sub(webFS, "web")
+	if err != nil {
+		panic(err)
+	}
+	mux.Handle("/", http.FileServer(http.FS(sub)))
+	return mux
+}
+
+func (a *AppServer) handleState(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	prefs, err := a.store.LoadPrefs()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	if override := strings.TrimSpace(r.URL.Query().Get("serverUrl")); override != "" {
+		prefs.ServerUrl = strings.TrimRight(override, "/")
+	}
+
+	resp := StateResponse{
+		SptRoot:      a.sptRoot,
+		Prefs:        prefs,
+		EnforcedMods: []ModView{},
+		OptionalMods: []ModView{},
+	}
+
+	if prefs.ServerUrl != "" {
+		manifest, err := a.engine.FetchManifest(r.Context(), prefs.ServerUrl)
+		if err != nil {
+			resp.ManifestError = err.Error()
+		} else {
+			ledger, _ := a.store.LoadLedger()
+			managedSet := make(map[string]struct{}, len(ledger.ManagedFiles))
+			for _, f := range ledger.ManagedFiles {
+				managedSet[strings.ToLower(f)] = struct{}{}
+			}
+			enabledSet := make(map[string]struct{}, len(prefs.EnabledOptionalMods))
+			for _, id := range prefs.EnabledOptionalMods {
+				enabledSet[strings.ToLower(id)] = struct{}{}
+			}
+
+			for modID, mod := range manifest.Mods {
+				tier := strings.ToLower(strings.TrimSpace(mod.Tier))
+				if tier != "enforced" && tier != "optional" {
+					continue // headless mods are ignored by client
+				}
+
+				var clientFiles int
+				var clientBytes int64
+				managed := false
+				for _, f := range mod.Files {
+					if !strings.EqualFold(f.Side, "client") {
+						continue
+					}
+					clientFiles++
+					clientBytes += f.Size
+					if _, ok := managedSet[strings.ToLower(normalizeRelPath(f.RelativePath))]; ok {
+						managed = true
+					}
+				}
+
+				_, isEnabled := enabledSet[strings.ToLower(modID)]
+				if tier == "enforced" {
+					isEnabled = true
+				}
+
+				view := ModView{
+					ID:            modID,
+					Name:          mod.Name,
+					Tier:          tier,
+					Version:       mod.Version,
+					ForgeURL:      mod.ForgeUrl,
+					Description:   mod.Description,
+					ConfigPolicy:  mod.ConfigPolicy,
+					ClientFiles:   clientFiles,
+					ClientBytes:   clientBytes,
+					Enabled:       isEnabled,
+					ManagedOnDisk: managed,
+				}
+				if tier == "enforced" {
+					resp.EnforcedMods = append(resp.EnforcedMods, view)
+				} else {
+					resp.OptionalMods = append(resp.OptionalMods, view)
+				}
+			}
+
+			sortMods(resp.EnforcedMods)
+			sortMods(resp.OptionalMods)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (a *AppServer) handleSavePrefs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var prefs ClientPrefs
+	if err := json.NewDecoder(r.Body).Decode(&prefs); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if err := a.store.SavePrefs(prefs); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	saved, _ := a.store.LoadPrefs()
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (a *AppServer) handleSync(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if !a.syncMu.TryLock() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "A sync is already running."})
+		return
+	}
+	defer a.syncMu.Unlock()
+
+	var prefs ClientPrefs
+	if err := json.NewDecoder(r.Body).Decode(&prefs); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if err := a.store.SavePrefs(prefs); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	flusher, _ := w.(http.Flusher)
+
+	var writeMu sync.Mutex
+	send := func(ev SyncEvent) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if line, err := json.Marshal(ev); err == nil {
+			_, _ = w.Write(append(line, '\n'))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}
+
+	res, err := a.engine.Sync(r.Context(), prefs, send)
+	if err != nil {
+		send(SyncEvent{Type: "error", Message: err.Error()})
+		return
+	}
+	send(SyncEvent{Type: "done", Result: &res})
+}
+
+func resolveSPTRoot(explicit string) string {
+	if strings.TrimSpace(explicit) != "" {
+		abs, err := filepath.Abs(explicit)
+		if err == nil {
+			return abs
+		}
+		return explicit
+	}
+
+	// Prefer executable's directory (user drops ebifetch-ui in SPT root), then cwd.
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		if dirExists(filepath.Join(dir, "BepInEx")) {
+			return dir
+		}
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		if dirExists(filepath.Join(cwd, "BepInEx")) {
+			return cwd
+		}
+		return cwd
+	}
+	return "."
+}
+
+func dirExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.IsDir()
+}
+
+func sortMods(mods []ModView) {
+	sort.Slice(mods, func(i, j int) bool {
+		return strings.ToLower(mods[i].Name) < strings.ToLower(mods[j].Name)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func openBrowser(url string) {
+	ctx := context.Background()
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.CommandContext(ctx, "rundll32", "url.dll,FileProtocolHandler", url)
+	case "darwin":
+		cmd = exec.CommandContext(ctx, "open", url)
+	default:
+		cmd = exec.CommandContext(ctx, "xdg-open", url)
+	}
+	_ = cmd.Start()
+}

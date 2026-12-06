@@ -1,0 +1,196 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+)
+
+const (
+	prefsFileName  = "ebifetch-prefs.json"
+	ledgerFileName = ".ebifetch-ledger.json"
+)
+
+// ClientPrefs matches EbiFetch.Client's ebifetch-prefs.json schema exactly.
+type ClientPrefs struct {
+	ServerUrl           string   `json:"serverUrl"`
+	ProfileId           string   `json:"profileId"`
+	UploadLogs          bool     `json:"uploadLogs"`
+	EnabledOptionalMods []string `json:"enabledOptionalMods"`
+}
+
+// ClientLedger matches EbiFetch.Client's .ebifetch-ledger.json schema exactly.
+type ClientLedger struct {
+	SchemaVersion int      `json:"schemaVersion"`
+	ManagedFiles  []string `json:"managedFiles"`
+}
+
+// StateStore performs thread-safe atomic reads and writes on BepInEx/config state files.
+type StateStore struct {
+	mu        sync.Mutex
+	configDir string
+}
+
+func NewStateStore(sptRoot string) *StateStore {
+	return &StateStore{
+		configDir: filepath.Join(sptRoot, "BepInEx", "config"),
+	}
+}
+
+func (s *StateStore) PrefsPath() string  { return filepath.Join(s.configDir, prefsFileName) }
+func (s *StateStore) LedgerPath() string { return filepath.Join(s.configDir, ledgerFileName) }
+
+func (s *StateStore) LoadPrefs() (ClientPrefs, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	raw, err := os.ReadFile(s.PrefsPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ClientPrefs{EnabledOptionalMods: []string{}}, nil
+		}
+		return ClientPrefs{}, err
+	}
+
+	var p ClientPrefs
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return ClientPrefs{EnabledOptionalMods: []string{}}, nil
+	}
+	p.ServerUrl = strings.TrimRight(strings.TrimSpace(p.ServerUrl), "/")
+	p.ProfileId = strings.TrimSpace(p.ProfileId)
+	p.EnabledOptionalMods = normalizeDistinct(p.EnabledOptionalMods)
+	return p, nil
+}
+
+func (s *StateStore) SavePrefs(p ClientPrefs) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	clean := ClientPrefs{
+		ServerUrl:           strings.TrimRight(strings.TrimSpace(p.ServerUrl), "/"),
+		ProfileId:           strings.TrimSpace(p.ProfileId),
+		UploadLogs:          p.UploadLogs,
+		EnabledOptionalMods: normalizeDistinct(p.EnabledOptionalMods),
+	}
+	return writeJSONAtomically(s.PrefsPath(), clean)
+}
+
+func (s *StateStore) LoadLedger() (ClientLedger, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	raw, err := os.ReadFile(s.LedgerPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ClientLedger{SchemaVersion: 1, ManagedFiles: []string{}}, nil
+		}
+		return ClientLedger{}, err
+	}
+
+	var l ClientLedger
+	if err := json.Unmarshal(raw, &l); err != nil {
+		return ClientLedger{SchemaVersion: 1, ManagedFiles: []string{}}, nil
+	}
+	if l.SchemaVersion <= 0 {
+		l.SchemaVersion = 1
+	}
+	l.ManagedFiles = normalizePaths(l.ManagedFiles)
+	return l, nil
+}
+
+func (s *StateStore) SaveLedger(managed []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	l := ClientLedger{
+		SchemaVersion: 1,
+		ManagedFiles:  normalizePaths(managed),
+	}
+	return writeJSONAtomically(s.LedgerPath(), l)
+}
+
+func writeJSONAtomically(target string, v any) error {
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".ebifetch-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		// Windows os.Rename may fail if target exists on older Go/FS combos; remove and retry.
+		_ = os.Remove(target)
+		if err2 := os.Rename(tmpName, target); err2 != nil {
+			_ = os.Remove(tmpName)
+			return fmt.Errorf("committing %s: %w", filepath.Base(target), err2)
+		}
+	}
+	return nil
+}
+
+func normalizeDistinct(items []string) []string {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		key := strings.ToLower(t)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return strings.ToLower(out[i]) < strings.ToLower(out[j])
+	})
+	return out
+}
+
+func normalizePaths(items []string) []string {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		norm := normalizeRelPath(raw)
+		if norm == "" {
+			continue
+		}
+		key := strings.ToLower(norm)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, norm)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return strings.ToLower(out[i]) < strings.ToLower(out[j])
+	})
+	return out
+}
+
+func normalizeRelPath(p string) string {
+	return strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"), "/")
+}

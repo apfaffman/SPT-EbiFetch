@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EbiFetch — Pre-Flight Mod Sync</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div>
+        <h1>EbiFetch Pre-Flight Sync</h1>
+        <p id="spt-root" class="muted">Detecting SPT folder…</p>
+      </div>
+      <div class="header-actions">
+        <button id="btn-reload" class="btn btn-secondary">Reload Manifest</button>
+        <button id="btn-sync" class="btn btn-primary">Save &amp; Sync Now</button>
+      </div>
+    </header>
+
+    <section class="card settings-grid">
+      <label class="field">
+        <span>Server URL</span>
+        <input id="server-url" type="url" placeholder="https://127.0.0.1:6969" />
+      </label>
+      <label class="field">
+        <span>Profile ID (for log uploads)</span>
+        <input id="profile-id" type="text" placeholder="Auto-filled on first SPT launch" />
+      </label>
+      <label class="checkbox-field">
+        <input id="upload-logs" type="checkbox" />
+        <span>Upload client logs on startup</span>
+      </label>
+    </section>
+
+    <div id="alert-box" class="alert hidden"></div>
+
+    <section id="progress-panel" class="card hidden">
+      <div class="progress-head">
+        <strong id="progress-phase">Syncing…</strong>
+        <span id="progress-count" class="muted"></span>
+      </div>
+      <div class="progress-track"><div id="progress-fill" class="progress-fill"></div></div>
+      <div id="progress-file" class="muted small"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>Optional Mods <span id="optional-count" class="badge">0</span></h2>
+        <input id="search-input" type="search" placeholder="Filter optional mods…" />
+      </div>
+      <div id="optional-list" class="mod-list"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>Enforced Mods (Read-Only) <span id="enforced-count" class="badge">0</span></h2>
+        <span class="muted small">Always synced by server policy</span>
+      </div>
+      <div id="enforced-list" class="mod-list"></div>
+    </section>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

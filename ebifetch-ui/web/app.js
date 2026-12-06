@@ -1,0 +1,240 @@
+const els = {
+  sptRoot: document.getElementById('spt-root'),
+  serverUrl: document.getElementById('server-url'),
+  profileId: document.getElementById('profile-id'),
+  uploadLogs: document.getElementById('upload-logs'),
+  search: document.getElementById('search-input'),
+  optionalList: document.getElementById('optional-list'),
+  enforcedList: document.getElementById('enforced-list'),
+  optionalCount: document.getElementById('optional-count'),
+  enforcedCount: document.getElementById('enforced-count'),
+  btnReload: document.getElementById('btn-reload'),
+  btnSync: document.getElementById('btn-sync'),
+  alertBox: document.getElementById('alert-box'),
+  progressPanel: document.getElementById('progress-panel'),
+  progressPhase: document.getElementById('progress-phase'),
+  progressCount: document.getElementById('progress-count'),
+  progressFill: document.getElementById('progress-fill'),
+  progressFile: document.getElementById('progress-file'),
+};
+
+let state = { enforcedMods: [], optionalMods: [], enabled: new Set() };
+
+function formatBytes(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let v = bytes || 0;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function showAlert(kind, msg) {
+  els.alertBox.className = `alert ${kind === 'ok' ? 'alert-ok' : 'alert-err'}`;
+  els.alertBox.textContent = msg;
+}
+
+function clearAlert() {
+  els.alertBox.className = 'alert hidden';
+  els.alertBox.textContent = '';
+}
+
+function escapeHtml(s) {
+  return String(s || '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+function buildPrefsPayload() {
+  return {
+    serverUrl: els.serverUrl.value.trim(),
+    profileId: els.profileId.value.trim(),
+    uploadLogs: els.uploadLogs.checked,
+    enabledOptionalMods: Array.from(state.enabled).sort(),
+  };
+}
+
+function renderLists() {
+  const q = els.search.value.trim().toLowerCase();
+
+  const filteredOpt = state.optionalMods.filter(m =>
+    !q ||
+    m.name.toLowerCase().includes(q) ||
+    m.id.toLowerCase().includes(q) ||
+    (m.description || '').toLowerCase().includes(q)
+  );
+
+  els.optionalCount.textContent = String(state.optionalMods.length);
+  els.enforcedCount.textContent = String(state.enforcedMods.length);
+
+  if (filteredOpt.length === 0) {
+    els.optionalList.innerHTML = `<p class="muted small">${
+      state.optionalMods.length === 0 ? 'No optional mods published by server.' : 'No optional mods match your filter.'
+    }</p>`;
+  } else {
+    els.optionalList.innerHTML = filteredOpt.map(m => {
+      const checked = state.enabled.has(m.id);
+      let pill = '';
+      if (checked && m.managedOnDisk) pill = '<span class="pill pill-ok">Installed</span>';
+      else if (checked && !m.managedOnDisk) pill = '<span class="pill pill-warn">Will Download</span>';
+      else if (!checked && m.managedOnDisk) pill = '<span class="pill pill-warn">Will Remove</span>';
+
+      const title = m.forgeUrl
+        ? `<a href="${escapeHtml(m.forgeUrl)}" target="_blank" rel="noreferrer">${escapeHtml(m.name)}</a>`
+        : escapeHtml(m.name);
+
+      return `
+        <div class="mod-row">
+          <div class="mod-main">
+            <input type="checkbox" data-mod-id="${escapeHtml(m.id)}" ${checked ? 'checked' : ''} />
+            <div>
+              <div class="mod-title">${title} <span class="muted small">v${escapeHtml(m.version)}</span> ${pill}</div>
+              ${m.description ? `<div class="mod-desc">${escapeHtml(m.description)}</div>` : ''}
+            </div>
+          </div>
+          <div class="mod-meta">
+            <div>${formatBytes(m.clientBytes)}</div>
+            <div>${m.clientFiles} file(s)</div>
+          </div>
+        </div>`;
+    }).join('');
+
+    els.optionalList.querySelectorAll('input[type="checkbox"]').forEach(cb => {
+      cb.addEventListener('change', () => {
+        const id = cb.dataset.modId;
+        if (cb.checked) state.enabled.add(id);
+        else state.enabled.delete(id);
+        renderLists();
+      });
+    });
+  }
+
+  if (state.enforcedMods.length === 0) {
+    els.enforcedList.innerHTML = '<p class="muted small">No enforced mods loaded yet.</p>';
+  } else {
+    els.enforcedList.innerHTML = state.enforcedMods.map(m => {
+      const title = m.forgeUrl
+        ? `<a href="${escapeHtml(m.forgeUrl)}" target="_blank" rel="noreferrer">${escapeHtml(m.name)}</a>`
+        : escapeHtml(m.name);
+      const pill = m.managedOnDisk
+        ? '<span class="pill pill-ok">Synced</span>'
+        : '<span class="pill pill-warn">Pending Sync</span>';
+
+      return `
+        <div class="mod-row">
+          <div class="mod-main">
+            <div>
+              <div class="mod-title">${title} <span class="muted small">v${escapeHtml(m.version)}</span> ${pill}</div>
+              ${m.description ? `<div class="mod-desc">${escapeHtml(m.description)}</div>` : ''}
+            </div>
+          </div>
+          <div class="mod-meta">
+            <div>${formatBytes(m.clientBytes)}</div>
+            <div>${m.clientFiles} file(s)</div>
+          </div>
+        </div>`;
+    }).join('');
+  }
+}
+
+async function loadState(useInputUrl = false) {
+  clearAlert();
+  const qs = useInputUrl && els.serverUrl.value.trim()
+    ? `?serverUrl=${encodeURIComponent(els.serverUrl.value.trim())}`
+    : '';
+  try {
+    const res = await fetch(`/api/state${qs}`);
+    const data = await res.json();
+    els.sptRoot.textContent = `SPT Root: ${data.sptRoot}`;
+    if (!useInputUrl) {
+      els.serverUrl.value = data.prefs.serverUrl || '';
+      els.profileId.value = data.prefs.profileId || '';
+      els.uploadLogs.checked = !!data.prefs.uploadLogs;
+    }
+    state.enforcedMods = data.enforcedMods || [];
+    state.optionalMods = data.optionalMods || [];
+    state.enabled = new Set(data.prefs.enabledOptionalMods || []);
+    if (data.manifestError) {
+      showAlert('err', `Could not load server manifest: ${data.manifestError}`);
+    }
+    renderLists();
+  } catch (err) {
+    showAlert('err', `Failed to query local helper: ${err.message}`);
+  }
+}
+
+async function runSync() {
+  clearAlert();
+  const payload = buildPrefsPayload();
+  if (!payload.serverUrl) {
+    showAlert('err', 'Enter your SPT server URL (e.g. https://127.0.0.1:6969) before syncing.');
+    return;
+  }
+
+  els.btnSync.disabled = true;
+  els.btnReload.disabled = true;
+  els.progressPanel.classList.remove('hidden');
+  els.progressPhase.textContent = 'Starting sync…';
+  els.progressCount.textContent = '';
+  els.progressFill.style.width = '5%';
+  els.progressFile.textContent = '';
+
+  try {
+    const res = await fetch('/api/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const ev = JSON.parse(line);
+        if (ev.type === 'progress') {
+          els.progressPhase.textContent = ev.phase || 'Syncing…';
+          if (ev.total > 0) {
+            const pct = Math.min(100, Math.round((ev.completed / ev.total) * 100));
+            els.progressFill.style.width = `${pct}%`;
+            els.progressCount.textContent = `${ev.completed} / ${ev.total}`;
+          }
+          if (ev.file) els.progressFile.textContent = ev.file;
+        } else if (ev.type === 'error') {
+          throw new Error(ev.message || 'Sync failed');
+        } else if (ev.type === 'done' && ev.result) {
+          els.progressFill.style.width = '100%';
+          els.progressPhase.textContent = 'Sync complete';
+          const r = ev.result;
+          showAlert('ok', `Sync complete: +${r.added} added, ~${r.updated} updated, -${r.removed} removed, ${r.skippedConfig} config(s) preserved.`);
+        }
+      }
+    }
+
+    await loadState(false);
+  } catch (err) {
+    showAlert('err', `Sync failed: ${err.message}`);
+  } finally {
+    els.btnSync.disabled = false;
+    els.btnReload.disabled = false;
+  }
+}
+
+els.search.addEventListener('input', renderLists);
+els.btnReload.addEventListener('click', () => loadState(true));
+els.btnSync.addEventListener('click', runSync);
+
+loadState(false);
