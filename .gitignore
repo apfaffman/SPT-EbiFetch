@@ -1,0 +1,26 @@
+# Build artifacts
+bin/
+obj/
+*.zip
+*.tar.gz
+*.exe
+ebifetch-ui/ebifetch-ui
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+
+# Local test SPT instances & runtime data
+test-spt/
+SPT_Runtime/
+BepInEx/
+data/
+logs/
+*.tmp
+*.part
+.env

@@ -1,0 +1,7 @@
+{
+  "uploadToken": "",
+  "maxLogUploadMb": 50,
+  "maxRetainedLogsPerProfile": 5,
+  "forgeApiBaseUrl": "https://sp-mod.com/api/v0",
+  "forgeSiteUrl": "https://sp-mod.com"
+}

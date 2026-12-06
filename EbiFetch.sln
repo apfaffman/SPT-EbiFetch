@@ -1,0 +1,30 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EbiFetch.Server", "Server\EbiFetch.Server.csproj", "{EB5E73A3-C0E5-417F-9BE1-73603B1062EC}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EbiFetch.Client", "Client\EbiFetch.Client.csproj", "{DA8ABD27-8CF4-46DC-BB4E-3D4EA3554638}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EbiFetch.Tests", "Tests\EbiFetch.Tests.csproj", "{4C2B9A10-9F7E-4D62-A84E-1F5C6A82B91D}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{EB5E73A3-C0E5-417F-9BE1-73603B1062EC}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{EB5E73A3-C0E5-417F-9BE1-73603B1062EC}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{EB5E73A3-C0E5-417F-9BE1-73603B1062EC}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{EB5E73A3-C0E5-417F-9BE1-73603B1062EC}.Release|Any CPU.Build.0 = Release|Any CPU
+		{DA8ABD27-8CF4-46DC-BB4E-3D4EA3554638}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{DA8ABD27-8CF4-46DC-BB4E-3D4EA3554638}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{DA8ABD27-8CF4-46DC-BB4E-3D4EA3554638}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{DA8ABD27-8CF4-46DC-BB4E-3D4EA3554638}.Release|Any CPU.Build.0 = Release|Any CPU
+		{4C2B9A10-9F7E-4D62-A84E-1F5C6A82B91D}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{4C2B9A10-9F7E-4D62-A84E-1F5C6A82B91D}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{4C2B9A10-9F7E-4D62-A84E-1F5C6A82B91D}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{4C2B9A10-9F7E-4D62-A84E-1F5C6A82B91D}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal
