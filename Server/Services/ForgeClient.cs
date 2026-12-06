@@ -1,0 +1,750 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using EbiFetch.Server.Models;
+using Microsoft.Extensions.Logging;
+using SPTarkov.DI.Annotations;
+
+namespace EbiFetch.Server.Services;
+
+public sealed record ForgeModVersion(
+    int Id,
+    string Version,
+    string DownloadUrl,
+    long ContentLength,
+    string SptVersionConstraint,
+    string FikaCompatibility,
+    IReadOnlyList<string> SptVersions,
+    string PublishedAt);
+
+public sealed record ForgeModInfo(
+    int Id,
+    string Guid,
+    string Name,
+    string Slug,
+    string Description,
+    string DetailUrl,
+    IReadOnlyList<ForgeModVersion> Versions);
+
+public sealed record ForgeUpdateStatus(
+    string Status, // "update" | "up_to_date" | "blocked" | "incompatible"
+    int ModId,
+    string Name,
+    string CurrentVersion,
+    string LatestVersion,
+    string DownloadUrl,
+    string DetailUrl,
+    string Reason = "",
+    string FallbackSptTarget = "");
+
+/// <summary>
+/// Queries the public sp-mod.com Forge API (v0) for mod lookup, batched update checks,
+/// and streaming archive downloads, with request pacing, Retry-After handling, and 5-minute caching.
+/// </summary>
+[Injectable(InjectionType.Singleton)]
+public sealed class ForgeClient : IDisposable
+{
+    private const int BatchSize = 25;
+    private const long MaxDownloadBytes = 8L * 1024 * 1024 * 1024; // 8 GiB
+    private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(5);
+    private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
+
+    private readonly string _apiBaseUrl;
+    private readonly string _siteUrl;
+    private readonly HttpClient _apiHttp;
+    private readonly HttpClient _dlHttp;
+    private readonly bool _ownsHttpClients;
+    private readonly TimeSpan _minInterval;
+    private readonly ILogger<ForgeClient> _logger;
+
+    private readonly SemaphoreSlim _paceGate = new(1, 1);
+    private DateTimeOffset _lastRequestUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _backoffUntilUtc = DateTimeOffset.MinValue;
+    private bool _lowQuota;
+
+    private readonly Lock _cacheLock = new();
+    private string _cacheKey = string.Empty;
+    private DateTimeOffset _cachedAtUtc = DateTimeOffset.MinValue;
+    private Dictionary<string, ForgeUpdateStatus>? _cachedUpdates;
+
+    public ForgeClient(ServerConfigService configService, ILogger<ForgeClient> logger)
+        : this(
+            configService.Current.ForgeApiBaseUrl,
+            configService.Current.ForgeSiteUrl,
+            apiHttp: null,
+            dlHttp: null,
+            minInterval: TimeSpan.FromMilliseconds(250),
+            logger: logger)
+    {
+    }
+
+    internal ForgeClient(
+        string apiBaseUrl,
+        string siteUrl,
+        HttpClient? apiHttp,
+        HttpClient? dlHttp,
+        TimeSpan minInterval,
+        ILogger<ForgeClient> logger)
+    {
+        _apiBaseUrl = apiBaseUrl.TrimEnd('/');
+        _siteUrl = siteUrl.TrimEnd('/');
+        _minInterval = minInterval;
+        _logger = logger;
+
+        if (apiHttp is null)
+        {
+            _apiHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            _dlHttp = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+            _ownsHttpClients = true;
+        }
+        else
+        {
+            _apiHttp = apiHttp;
+            _dlHttp = dlHttp ?? apiHttp;
+            _ownsHttpClients = false;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_ownsHttpClients)
+        {
+            _apiHttp.Dispose();
+            _dlHttp.Dispose();
+        }
+        _paceGate.Dispose();
+    }
+
+    /// <summary>
+    /// Extracts a numeric Forge mod ID from a sp-mod.com URL, legacy forge.sp-tarkov.com URL, or bare ID.
+    /// </summary>
+    public static bool TryParseModId(string? input, out int modId)
+    {
+        modId = 0;
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            return false;
+        }
+
+        string trimmed = input.Trim();
+        if (int.TryParse(trimmed, out int bareId) && bareId > 0)
+        {
+            modId = bareId;
+            return true;
+        }
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+
+        string host = uri.Host.ToLowerInvariant();
+        if (host != "sp-mod.com" && !host.EndsWith(".sp-mod.com", StringComparison.Ordinal) &&
+            host != "forge.sp-tarkov.com")
+        {
+            return false;
+        }
+
+        var segments = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < segments.Length - 1; i++)
+        {
+            if (segments[i].Equals("mod", StringComparison.OrdinalIgnoreCase) ||
+                segments[i].Equals("mods", StringComparison.OrdinalIgnoreCase))
+            {
+                string candidate = segments[i + 1];
+                if (candidate.Equals("download", StringComparison.OrdinalIgnoreCase) && i + 2 < segments.Length)
+                {
+                    candidate = segments[i + 2];
+                }
+
+                if (int.TryParse(candidate, out int parsed) && parsed > 0)
+                {
+                    modId = parsed;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    public async Task<ForgeModInfo> GetModAsync(int modId, CancellationToken cancellationToken = default)
+    {
+        var env = await GetJsonAsync<ApiEnvelope<RawMod>>($"/mod/{modId}?include=versions", cancellationToken);
+        if (env is null || !env.Success || env.Data is null || env.Data.Id <= 0)
+        {
+            throw new InvalidOperationException(env?.Message ?? $"Mod {modId} was not found on Forge.");
+        }
+
+        var raw = env.Data;
+        string detailUrl = !string.IsNullOrWhiteSpace(raw.DetailUrl)
+            ? raw.DetailUrl
+            : $"{_siteUrl}/mod/{raw.Id}/{raw.Slug}";
+
+        var versions = (raw.Versions ?? [])
+            .Select(v => new ForgeModVersion(
+                v.Id,
+                v.Version ?? string.Empty,
+                !string.IsNullOrWhiteSpace(v.Link) ? v.Link : $"{_siteUrl}/mod/download/{raw.Id}/{raw.Slug}/{v.Version}",
+                v.ContentLength,
+                v.SptVersionConstraint ?? string.Empty,
+                v.FikaCompatibility ?? string.Empty,
+                v.SptVersions ?? [],
+                v.PublishedAt ?? string.Empty))
+            .OrderByDescending(v => v.Version, VersionComparer.Instance)
+            .ToList();
+
+        return new ForgeModInfo(
+            raw.Id,
+            raw.Guid ?? string.Empty,
+            raw.Name ?? $"Mod {raw.Id}",
+            raw.Slug ?? string.Empty,
+            raw.Teaser ?? string.Empty,
+            detailUrl,
+            versions);
+    }
+
+    public async Task<Dictionary<string, ForgeUpdateStatus>> CheckUpdatesAsync(
+        IReadOnlyDictionary<string, ModEntry> mods,
+        string sptVersion,
+        bool forceRefresh = false,
+        CancellationToken cancellationToken = default)
+    {
+        var results = new Dictionary<string, ForgeUpdateStatus>(StringComparer.OrdinalIgnoreCase);
+        if (mods.Count == 0 || string.IsNullOrWhiteSpace(sptVersion))
+        {
+            return results;
+        }
+
+        var checkItems = new List<(string ModKey, int ForgeId, string Version)>();
+        foreach (var (key, mod) in mods)
+        {
+            int forgeId = mod.ForgeId ?? (TryParseModId(mod.ForgeUrl, out int parsed) ? parsed : 0);
+            if (forgeId > 0 && !string.IsNullOrWhiteSpace(mod.Version))
+            {
+                checkItems.Add((key, forgeId, mod.Version.Trim()));
+            }
+        }
+
+        if (checkItems.Count == 0)
+        {
+            return results;
+        }
+
+        string cacheKey = sptVersion.Trim() + "|" + string.Join(
+            ";",
+            checkItems.OrderBy(i => i.ModKey, StringComparer.OrdinalIgnoreCase)
+                .Select(i => $"{i.ModKey}={i.ForgeId}:{i.Version}"));
+
+        if (!forceRefresh)
+        {
+            lock (_cacheLock)
+            {
+                if (_cachedUpdates is not null &&
+                    _cacheKey == cacheKey &&
+                    DateTimeOffset.UtcNow - _cachedAtUtc < CacheTtl)
+                {
+                    return new Dictionary<string, ForgeUpdateStatus>(_cachedUpdates, StringComparer.OrdinalIgnoreCase);
+                }
+            }
+        }
+
+        var keysByForgeId = checkItems
+            .GroupBy(i => i.ForgeId)
+            .ToDictionary(g => g.Key, g => g.Select(x => x.ModKey).ToList());
+
+        for (int start = 0; start < checkItems.Count; start += BatchSize)
+        {
+            var batch = checkItems.Skip(start).Take(BatchSize).ToList();
+            string modsParam = string.Join(",", batch.Select(b => $"{b.ForgeId}:{b.Version}"));
+            string query = $"/mods/updates?mods={Uri.EscapeDataString(modsParam)}&spt_version={Uri.EscapeDataString(sptVersion.Trim())}";
+
+            var env = await GetJsonAsync<ApiEnvelope<UpdatesData>>(query, cancellationToken);
+            if (env is null || !env.Success || env.Data is null)
+            {
+                throw new InvalidOperationException(env?.Message ?? "Forge update check returned an error.");
+            }
+
+            void Assign(int modId, ForgeUpdateStatus status)
+            {
+                if (!keysByForgeId.TryGetValue(modId, out var keys))
+                {
+                    return;
+                }
+
+                foreach (string k in keys)
+                {
+                    results[k] = status;
+                }
+            }
+
+            foreach (var u in env.Data.Updates ?? [])
+            {
+                if (u.CurrentVersion is null || u.RecommendedVersion is null)
+                {
+                    continue;
+                }
+
+                var cur = u.CurrentVersion;
+                var rec = u.RecommendedVersion;
+                string dl = !string.IsNullOrWhiteSpace(rec.Link)
+                    ? rec.Link
+                    : $"{_siteUrl}/mod/download/{cur.ModId}/{cur.Slug}/{rec.Version}";
+                string detail = $"{_siteUrl}/mod/{cur.ModId}/{cur.Slug}";
+
+                Assign(cur.ModId, new ForgeUpdateStatus(
+                    "update", cur.ModId, cur.Name ?? string.Empty, cur.Version ?? string.Empty,
+                    rec.Version ?? string.Empty, dl, detail, u.UpdateReason ?? string.Empty));
+            }
+
+            foreach (var ok in env.Data.UpToDate ?? [])
+            {
+                Assign(ok.ModId, new ForgeUpdateStatus(
+                    "up_to_date", ok.ModId, ok.Name ?? string.Empty, ok.Version ?? string.Empty,
+                    ok.Version ?? string.Empty, string.Empty, $"{_siteUrl}/mod/{ok.ModId}/{ok.Slug}"));
+            }
+
+            foreach (var b in env.Data.BlockedUpdates ?? [])
+            {
+                if (b.CurrentVersion is null)
+                {
+                    continue;
+                }
+
+                var cur = b.CurrentVersion;
+                Assign(cur.ModId, new ForgeUpdateStatus(
+                    "blocked", cur.ModId, cur.Name ?? string.Empty, cur.Version ?? string.Empty,
+                    b.LatestVersion?.Version ?? string.Empty, string.Empty,
+                    $"{_siteUrl}/mod/{cur.ModId}/{cur.Slug}", b.BlockReason ?? string.Empty));
+            }
+
+            foreach (var inc in env.Data.Incompatible ?? [])
+            {
+                Assign(inc.ModId, new ForgeUpdateStatus(
+                    "incompatible", inc.ModId, inc.Name ?? string.Empty, inc.Version ?? string.Empty,
+                    inc.LatestCompatible?.Version ?? string.Empty, inc.LatestCompatible?.Link ?? string.Empty,
+                    $"{_siteUrl}/mod/{inc.ModId}/{inc.Slug}", inc.Reason ?? string.Empty));
+            }
+        }
+
+        await ResolveSameMinorFallbacksAsync(sptVersion, results, cancellationToken);
+
+        lock (_cacheLock)
+        {
+            _cacheKey = cacheKey;
+            _cachedAtUtc = DateTimeOffset.UtcNow;
+            _cachedUpdates = new Dictionary<string, ForgeUpdateStatus>(results, StringComparer.OrdinalIgnoreCase);
+        }
+
+        return results;
+    }
+
+    public void InvalidateUpdateCache()
+    {
+        lock (_cacheLock)
+        {
+            _cachedUpdates = null;
+            _cacheKey = string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// Streams a Forge mod archive download into a unique folder inside <paramref name="stagingRoot"/>.
+    /// </summary>
+    public async Task<string> DownloadArchiveAsync(
+        string downloadUrl,
+        string stagingRoot,
+        CancellationToken cancellationToken = default)
+    {
+        if (!Uri.TryCreate(downloadUrl.Trim(), UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttps &&
+             !(uri.Scheme == Uri.UriSchemeHttp && (uri.Host is "127.0.0.1" or "localhost"))))
+        {
+            throw new ArgumentException($"Refusing invalid or insecure download URL '{downloadUrl}'.", nameof(downloadUrl));
+        }
+
+        using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+        req.Headers.UserAgent.ParseAdd("EbiFetch/0.1");
+
+        using var resp = await _dlHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        resp.EnsureSuccessStatusCode();
+
+        string fileName = ResolveArchiveFileName(resp);
+        string subDir = Path.Combine(stagingRoot, $"forge-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(subDir);
+        string destPath = Path.Combine(subDir, fileName);
+
+        try
+        {
+            await using var src = await resp.Content.ReadAsStreamAsync(cancellationToken);
+            await using var dst = new FileStream(destPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+
+            var buffer = new byte[81920];
+            long total = 0;
+            int read;
+            while ((read = await src.ReadAsync(buffer, cancellationToken)) > 0)
+            {
+                total += read;
+                if (total > MaxDownloadBytes)
+                {
+                    throw new InvalidDataException("Downloaded archive exceeded 8 GiB safety ceiling.");
+                }
+
+                await dst.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+            }
+
+            return destPath;
+        }
+        catch
+        {
+            try { Directory.Delete(subDir, recursive: true); } catch { /* ignore */ }
+            throw;
+        }
+    }
+
+    private async Task ResolveSameMinorFallbacksAsync(
+        string sptVersion,
+        Dictionary<string, ForgeUpdateStatus> results,
+        CancellationToken cancellationToken)
+    {
+        if (!TryParseMajorMinor(sptVersion, out int major, out int minor))
+        {
+            return;
+        }
+
+        string minorPrefix = $"{major}.{minor}.";
+        var candidates = results
+            .Where(kv => kv.Value.Status == "incompatible" &&
+                         kv.Value.ModId > 0 &&
+                         kv.Value.Reason.Equals("no_version_for_spt", StringComparison.OrdinalIgnoreCase))
+            .GroupBy(kv => kv.Value.ModId)
+            .ToList();
+
+        foreach (var group in candidates)
+        {
+            try
+            {
+                var info = await GetModAsync(group.Key, cancellationToken);
+                var best = info.Versions
+                    .Select(v => (Version: v, Target: FindSameMinorTarget(v, minorPrefix, $"{major}.{minor}")))
+                    .Where(x => !string.IsNullOrEmpty(x.Target))
+                    .OrderByDescending(x => x.Version.Version, VersionComparer.Instance)
+                    .FirstOrDefault();
+
+                if (best.Version is null)
+                {
+                    continue;
+                }
+
+                foreach (var (key, current) in group)
+                {
+                    bool upToDate = VersionComparer.Instance.Compare(current.CurrentVersion, best.Version.Version) >= 0;
+                    results[key] = current with
+                    {
+                        Status = upToDate ? "up_to_date" : "update",
+                        LatestVersion = best.Version.Version,
+                        DownloadUrl = upToDate ? string.Empty : best.Version.DownloadUrl,
+                        DetailUrl = string.IsNullOrEmpty(current.DetailUrl) ? info.DetailUrl : current.DetailUrl,
+                        Reason = string.Empty,
+                        FallbackSptTarget = best.Target
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "EbiFetch: minor-series fallback lookup failed for Forge mod {ModId}.", group.Key);
+            }
+        }
+    }
+
+    private async Task<T?> GetJsonAsync<T>(string relativePath, CancellationToken cancellationToken)
+    {
+        const int maxAttempts = 4;
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            await WaitTurnAsync(cancellationToken);
+
+            using var req = new HttpRequestMessage(HttpMethod.Get, _apiBaseUrl + relativePath);
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            req.Headers.UserAgent.ParseAdd("EbiFetch/0.1");
+
+            using var resp = await _apiHttp.SendAsync(req, cancellationToken);
+            NoteRateLimitHeaders(resp.Headers);
+
+            if (resp.StatusCode == HttpStatusCode.TooManyRequests)
+            {
+                var delay = ParseRetryAfter(resp.Headers.RetryAfter, attempt);
+                SetBackoff(delay);
+                if (attempt == maxAttempts - 1)
+                {
+                    throw new HttpRequestException($"Forge rate limit exceeded (HTTP 429); retry in {(int)delay.TotalSeconds}s.");
+                }
+                continue;
+            }
+
+            if (!resp.IsSuccessStatusCode)
+            {
+                throw new HttpRequestException($"Forge API returned HTTP {(int)resp.StatusCode}.");
+            }
+
+            await using var stream = await resp.Content.ReadAsStreamAsync(cancellationToken);
+            return await JsonSerializer.DeserializeAsync<T>(stream, JsonOptions, cancellationToken);
+        }
+
+        throw new HttpRequestException("Forge API request failed after retries.");
+    }
+
+    private async Task WaitTurnAsync(CancellationToken cancellationToken)
+    {
+        TimeSpan wait;
+        await _paceGate.WaitAsync(cancellationToken);
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            var interval = _lowQuota && _minInterval < TimeSpan.FromSeconds(1)
+                ? TimeSpan.FromSeconds(1)
+                : _minInterval;
+
+            var next = _lastRequestUtc + interval;
+            if (_backoffUntilUtc > next)
+            {
+                next = _backoffUntilUtc;
+            }
+
+            wait = next > now ? next - now : TimeSpan.Zero;
+            _lastRequestUtc = now + wait;
+        }
+        finally
+        {
+            _paceGate.Release();
+        }
+
+        if (wait > TimeSpan.Zero)
+        {
+            await Task.Delay(wait, cancellationToken);
+        }
+    }
+
+    private void NoteRateLimitHeaders(HttpResponseHeaders headers)
+    {
+        if (headers.TryGetValues("X-RateLimit-Remaining", out var vals) &&
+            int.TryParse(vals.FirstOrDefault(), out int remaining))
+        {
+            _lowQuota = remaining < 20;
+        }
+    }
+
+    private void SetBackoff(TimeSpan delay)
+    {
+        var until = DateTimeOffset.UtcNow + delay;
+        if (until > _backoffUntilUtc)
+        {
+            _backoffUntilUtc = until;
+        }
+    }
+
+    private static TimeSpan ParseRetryAfter(RetryConditionHeaderValue? header, int attempt)
+    {
+        if (header?.Delta is { TotalSeconds: > 0 } delta)
+        {
+            return delta > TimeSpan.FromSeconds(60) ? TimeSpan.FromSeconds(60) : delta;
+        }
+
+        if (header?.Date is { } date)
+        {
+            var diff = date - DateTimeOffset.UtcNow;
+            if (diff > TimeSpan.Zero)
+            {
+                return diff > TimeSpan.FromSeconds(60) ? TimeSpan.FromSeconds(60) : diff;
+            }
+        }
+
+        return TimeSpan.FromSeconds(Math.Min(2 << attempt, 30));
+    }
+
+    private static string ResolveArchiveFileName(HttpResponseMessage resp)
+    {
+        string? raw = resp.Content.Headers.ContentDisposition?.FileNameStar
+                      ?? resp.Content.Headers.ContentDisposition?.FileName
+                      ?? resp.RequestMessage?.RequestUri?.AbsolutePath;
+
+        if (!string.IsNullOrWhiteSpace(raw))
+        {
+            string name = Path.GetFileName(raw.Trim('"', ' ').Replace('\\', '/'));
+            if (!string.IsNullOrWhiteSpace(name) && ArchiveNormalizer.IsSupportedArchive(name))
+            {
+                return name;
+            }
+        }
+
+        return "mod-archive.zip";
+    }
+
+    private static bool TryParseMajorMinor(string version, out int major, out int minor)
+    {
+        major = minor = 0;
+        string trimmed = version.Trim().TrimStart('v', 'V');
+        int cut = trimmed.IndexOfAny(['-', '+']);
+        if (cut >= 0)
+        {
+            trimmed = trimmed[..cut];
+        }
+
+        var parts = trimmed.Split('.');
+        return parts.Length >= 2 && int.TryParse(parts[0], out major) && int.TryParse(parts[1], out minor);
+    }
+
+    private static string FindSameMinorTarget(ForgeModVersion v, string minorPrefix, string majorMinor)
+    {
+        string? best = v.SptVersions
+            .Select(s => s.Trim().TrimStart('v', 'V'))
+            .Where(s => s.StartsWith(minorPrefix, StringComparison.Ordinal))
+            .OrderByDescending(s => s, VersionComparer.Instance)
+            .FirstOrDefault();
+
+        if (!string.IsNullOrEmpty(best))
+        {
+            return best;
+        }
+
+        if (!string.IsNullOrWhiteSpace(v.SptVersionConstraint) &&
+            v.SptVersionConstraint.Contains(majorMinor, StringComparison.Ordinal))
+        {
+            return v.SptVersionConstraint.Trim();
+        }
+
+        return string.Empty;
+    }
+
+    internal sealed class VersionComparer : IComparer<string>
+    {
+        public static readonly VersionComparer Instance = new();
+
+        public int Compare(string? a, string? b)
+        {
+            var (ac, ap) = Split(a ?? string.Empty);
+            var (bc, bp) = Split(b ?? string.Empty);
+
+            int len = Math.Max(ac.Length, bc.Length);
+            for (int i = 0; i < len; i++)
+            {
+                int av = i < ac.Length ? ac[i] : 0;
+                int bv = i < bc.Length ? bc[i] : 0;
+                if (av != bv)
+                {
+                    return av.CompareTo(bv);
+                }
+            }
+
+            if (ap == bp) return 0;
+            if (ap.Length == 0) return 1;  // release > prerelease
+            if (bp.Length == 0) return -1;
+            return string.CompareOrdinal(ap, bp);
+        }
+
+        private static (int[] Core, string Pre) Split(string raw)
+        {
+            string s = raw.Trim().TrimStart('v', 'V');
+            int plus = s.IndexOf('+');
+            if (plus >= 0) s = s[..plus];
+
+            string pre = string.Empty;
+            int dash = s.IndexOf('-');
+            if (dash >= 0)
+            {
+                pre = s[(dash + 1)..];
+                s = s[..dash];
+            }
+
+            var nums = new List<int>();
+            foreach (string part in s.Split('.'))
+            {
+                if (!int.TryParse(part, out int n)) break;
+                nums.Add(n);
+            }
+
+            return (nums.ToArray(), pre);
+        }
+    }
+
+    // Wire DTOs for sp-mod.com/api/v0
+    private sealed class ApiEnvelope<T>
+    {
+        public bool Success { get; set; }
+        public T? Data { get; set; }
+        public string? Message { get; set; }
+    }
+
+    private sealed class UpdatesData
+    {
+        public List<RawUpdate>? Updates { get; set; }
+        [JsonPropertyName("blocked_updates")] public List<RawBlocked>? BlockedUpdates { get; set; }
+        [JsonPropertyName("up_to_date")] public List<RawUpToDate>? UpToDate { get; set; }
+        [JsonPropertyName("incompatible_with_spt")] public List<RawIncompatible>? Incompatible { get; set; }
+    }
+
+    private sealed class RawUpdate
+    {
+        [JsonPropertyName("current_version")] public RawVersionInfo? CurrentVersion { get; set; }
+        [JsonPropertyName("recommended_version")] public RawVersionInfo? RecommendedVersion { get; set; }
+        [JsonPropertyName("update_reason")] public string? UpdateReason { get; set; }
+    }
+
+    private sealed class RawBlocked
+    {
+        [JsonPropertyName("current_version")] public RawVersionInfo? CurrentVersion { get; set; }
+        [JsonPropertyName("latest_version")] public RawVersionInfo? LatestVersion { get; set; }
+        [JsonPropertyName("block_reason")] public string? BlockReason { get; set; }
+    }
+
+    private sealed class RawUpToDate
+    {
+        [JsonPropertyName("mod_id")] public int ModId { get; set; }
+        public string? Name { get; set; }
+        public string? Slug { get; set; }
+        public string? Version { get; set; }
+    }
+
+    private sealed class RawIncompatible
+    {
+        [JsonPropertyName("mod_id")] public int ModId { get; set; }
+        public string? Name { get; set; }
+        public string? Slug { get; set; }
+        public string? Version { get; set; }
+        public string? Reason { get; set; }
+        [JsonPropertyName("latest_compatible_version")] public RawVersionInfo? LatestCompatible { get; set; }
+    }
+
+    private sealed class RawVersionInfo
+    {
+        [JsonPropertyName("mod_id")] public int ModId { get; set; }
+        public string? Name { get; set; }
+        public string? Slug { get; set; }
+        public string? Version { get; set; }
+        public string? Link { get; set; }
+    }
+
+    private sealed class RawMod
+    {
+        public int Id { get; set; }
+        public string? Guid { get; set; }
+        public string? Name { get; set; }
+        public string? Slug { get; set; }
+        public string? Teaser { get; set; }
+        [JsonPropertyName("detail_url")] public string? DetailUrl { get; set; }
+        public List<RawModVersion>? Versions { get; set; }
+    }
+
+    private sealed class RawModVersion
+    {
+        public int Id { get; set; }
+        public string? Version { get; set; }
+        public string? Link { get; set; }
+        [JsonPropertyName("content_length")] public long ContentLength { get; set; }
+        [JsonPropertyName("spt_version_constraint")] public string? SptVersionConstraint { get; set; }
+        [JsonPropertyName("fika_compatibility")] public string? FikaCompatibility { get; set; }
+        [JsonPropertyName("spt_versions")] public List<string>? SptVersions { get; set; }
+        [JsonPropertyName("published_at")] public string? PublishedAt { get; set; }
+    }
+}
