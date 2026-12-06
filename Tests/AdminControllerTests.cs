@@ -1,0 +1,113 @@
+using System.IO.Compression;
+using System.Reflection;
+using System.Text;
+using EbiFetch.Server;
+using EbiFetch.Server.Models;
+using EbiFetch.Server.Services;
+using EbiFetch.Server.Web;
+using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging.Abstractions;
+using SPTarkov.Server.Web;
+using Xunit;
+
+namespace EbiFetch.Tests;
+
+public sealed class AdminControllerTests : IDisposable
+{
+    private readonly string _tempRoot;
+    private readonly ServerPathService _paths;
+    private readonly ManifestStore _manifestStore;
+    private readonly ModInstallerService _installer;
+    private readonly LogStoreService _logStore;
+
+    public AdminControllerTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"ebifetch-p3-{Guid.NewGuid():N}");
+        string modFolder = Path.Combine(_tempRoot, "SPT_Runtime", "user", "mods", "EbiFetch");
+        Directory.CreateDirectory(modFolder);
+        Directory.CreateDirectory(Path.Combine(_tempRoot, "BepInEx", "plugins"));
+
+        _paths = new ServerPathService(_tempRoot, "SPT_Runtime", modFolder);
+        var config = new ServerConfigService(new ServerConfig());
+        _manifestStore = new ManifestStore(_paths, NullLogger<ManifestStore>.Instance);
+        _installer = new ModInstallerService(_paths, _manifestStore, NullLogger<ModInstallerService>.Instance);
+        _logStore = new LogStoreService(_paths, config, NullLogger<LogStoreService>.Instance);
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_tempRoot, recursive: true); } catch { /* ignore */ }
+    }
+
+    [Fact]
+    public void ModMetadata_RegistersSicHomePageMatchingBlazorRoute()
+    {
+        var metadata = new ModMetadata();
+        Assert.IsAssignableFrom<IModBlazorMetadata>(metadata);
+        Assert.Equal("/ebifetch", metadata.HomePage);
+
+        var components = typeof(ModMetadata).Assembly.ExportedTypes
+            .Where(t => typeof(IComponent).IsAssignableFrom(t) &&
+                        t.IsDefined(typeof(Microsoft.AspNetCore.Components.RouteAttribute)))
+            .ToList();
+        var adminComponent = Assert.Single(components);
+        var routeAttr = adminComponent.GetCustomAttribute<Microsoft.AspNetCore.Components.RouteAttribute>();
+        Assert.NotNull(routeAttr);
+        Assert.Equal("/ebifetch", routeAttr!.Template);
+    }
+
+    [Fact]
+    public async Task UploadModArchive_InstallsZipAndRejectsUnsupportedExtensions()
+    {
+        await _manifestStore.LoadAsync();
+        using var forge = new ForgeClient(
+            "https://sp-mod.com/api/v0", "https://sp-mod.com", new HttpClient(), null, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
+        var controller = new AdminController(_paths, _installer, forge, _logStore, NullLogger<AdminController>.Instance);
+
+        // Unsupported file extension -> 400
+        using var badMs = new MemoryStream(Encoding.UTF8.GetBytes("nope"));
+        var badFile = new FormFile(badMs, 0, badMs.Length, "file", "mod.rar");
+        var badRes = await controller.UploadModArchiveAsync(badFile, null, null, null, null, null, null, null, default);
+        Assert.IsType<BadRequestObjectResult>(badRes);
+
+        // Valid zip -> 200 & stored in manifest.json
+        using var zipMs = new MemoryStream();
+        using (var zip = new ZipArchive(zipMs, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            using var writer = new StreamWriter(zip.CreateEntry("BepInEx/plugins/Sample.dll").Open(), new UTF8Encoding(false));
+            writer.Write("dll-bytes");
+        }
+        zipMs.Position = 0;
+
+        var goodFile = new FormFile(zipMs, 0, zipMs.Length, "file", "SampleMod.zip");
+        var okRes = await controller.UploadModArchiveAsync(
+            goodFile, "sample-mod", "Sample Mod", "1.2.3", ModTiers.Optional, ConfigPolicies.SeedIfMissing,
+            "https://sp-mod.com/mod/555/sample-mod", "A sample mod", default);
+
+        var ok = Assert.IsType<OkObjectResult>(okRes);
+        var installResult = Assert.IsType<ModInstallResult>(ok.Value);
+        Assert.Equal("sample-mod", installResult.ModId);
+        Assert.Equal(555, installResult.Entry.ForgeId);
+        Assert.True(_manifestStore.GetSnapshot().Mods.ContainsKey("sample-mod"));
+    }
+
+    [Fact]
+    public async Task DownloadLog_ReturnsPhysicalFileOrNotFound()
+    {
+        using var forge = new ForgeClient(
+            "https://sp-mod.com/api/v0", "https://sp-mod.com", new HttpClient(), null, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
+        var controller = new AdminController(_paths, _installer, forge, _logStore, NullLogger<AdminController>.Instance);
+
+        using var ms = new MemoryStream(Encoding.UTF8.GetBytes("client log contents"));
+        var batch = await _logStore.SaveBatchAsync("profile123", [new UploadedLogPart("LogOutput.log", ms, IsGzipped: false)]);
+
+        var found = controller.DownloadLog("profile123", batch.Timestamp, "LogOutput.log");
+        var fileRes = Assert.IsType<PhysicalFileResult>(found);
+        Assert.EndsWith("LogOutput.log", fileRes.FileName);
+
+        var missing = controller.DownloadLog("profile123", batch.Timestamp, "../evil.log");
+        Assert.IsType<NotFoundObjectResult>(missing);
+    }
+}

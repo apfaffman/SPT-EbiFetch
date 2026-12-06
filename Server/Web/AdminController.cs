@@ -1,0 +1,122 @@
+using EbiFetch.Server.Models;
+using EbiFetch.Server.Services;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
+
+namespace EbiFetch.Server.Web;
+
+/// <summary>
+/// Authorized admin endpoints complementing the Blazor SIC page:
+/// - Streaming multipart .zip/.7z upload (avoids Blazor SignalR payload limits on multi-GB mods)
+/// - Direct file download for retained client logs
+/// </summary>
+[ApiController]
+[Authorize(Policy = "Administrator")]
+[IgnoreAntiforgeryToken]
+[Route("ebifetch/admin")]
+public sealed class AdminController(
+    ServerPathService paths,
+    ModInstallerService installer,
+    ForgeClient forgeClient,
+    LogStoreService logStore,
+    ILogger<AdminController> logger) : ControllerBase
+{
+    [HttpPost("upload")]
+    [DisableRequestSizeLimit]
+    [RequestFormLimits(MultipartBodyLengthLimit = long.MaxValue)]
+    public async Task<IActionResult> UploadModArchiveAsync(
+        [FromForm] IFormFile? file,
+        [FromForm] string? modId,
+        [FromForm] string? name,
+        [FromForm] string? version,
+        [FromForm] string? tier,
+        [FromForm] string? configPolicy,
+        [FromForm] string? forgeUrl,
+        [FromForm] string? description,
+        CancellationToken cancellationToken)
+    {
+        if (file is null || file.Length == 0)
+        {
+            return BadRequest(new { error = "An archive file (.zip or .7z) is required." });
+        }
+
+        string safeFileName = Path.GetFileName(file.FileName.Trim());
+        if (!ArchiveNormalizer.IsSupportedArchive(safeFileName))
+        {
+            return BadRequest(new { error = "Only .zip and .7z archives are supported." });
+        }
+
+        string resolvedModId = string.IsNullOrWhiteSpace(modId)
+            ? SanitizeSlug(Path.GetFileNameWithoutExtension(safeFileName))
+            : modId.Trim();
+        string resolvedName = string.IsNullOrWhiteSpace(name) ? resolvedModId : name.Trim();
+        int? parsedForgeId = ForgeClient.TryParseModId(forgeUrl, out int fid) ? fid : null;
+
+        string uploadDir = Path.Combine(paths.StagingRoot, $"upload-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(uploadDir);
+        string archivePath = Path.Combine(uploadDir, safeFileName);
+
+        try
+        {
+            await using (var fs = new FileStream(archivePath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+            {
+                await file.CopyToAsync(fs, cancellationToken);
+            }
+
+            var result = await installer.InstallOrUpdateFromArchiveAsync(
+                archivePath,
+                new ModInstallRequest
+                {
+                    ModId = resolvedModId,
+                    Name = resolvedName,
+                    Version = string.IsNullOrWhiteSpace(version) ? "0.0.0" : version.Trim(),
+                    Tier = string.IsNullOrWhiteSpace(tier) ? ModTiers.Enforced : tier.Trim(),
+                    ConfigPolicy = string.IsNullOrWhiteSpace(configPolicy) ? ConfigPolicies.SeedIfMissing : configPolicy.Trim(),
+                    ForgeId = parsedForgeId,
+                    ForgeUrl = string.IsNullOrWhiteSpace(forgeUrl) ? null : forgeUrl.Trim(),
+                    Description = description?.Trim() ?? string.Empty
+                },
+                cancellationToken);
+
+            forgeClient.InvalidateUpdateCache();
+            return Ok(result);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidDataException or InvalidOperationException)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "EbiFetch admin upload failed for '{FileName}'.", safeFileName);
+            return StatusCode(StatusCodes.Status500InternalServerError, new { error = "Unexpected error while installing archive." });
+        }
+        finally
+        {
+            try { Directory.Delete(uploadDir, recursive: true); } catch { /* swept on next boot */ }
+        }
+    }
+
+    [HttpGet("logs/{profileId}/{timestamp}/{fileName}")]
+    public IActionResult DownloadLog(string profileId, string timestamp, string fileName)
+    {
+        string? fullPath = logStore.TryResolveLogPath(profileId, timestamp, fileName);
+        if (fullPath is null)
+        {
+            return NotFound(new { error = "Log file not found." });
+        }
+
+        string downloadName = $"{profileId}_{timestamp}_{Path.GetFileName(fullPath)}";
+        return PhysicalFile(fullPath, "text/plain; charset=utf-8", downloadName);
+    }
+
+    private static string SanitizeSlug(string raw)
+    {
+        var chars = raw.Trim()
+            .Select(c => char.IsLetterOrDigit(c) || c is '.' or '_' or '-' ? c : '-')
+            .ToArray();
+        string slug = new string(chars).Trim('-');
+        return string.IsNullOrEmpty(slug) ? $"mod-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}" : slug[..Math.Min(slug.Length, 128)];
+    }
+}
