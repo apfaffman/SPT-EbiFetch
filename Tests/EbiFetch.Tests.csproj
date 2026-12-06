@@ -9,6 +9,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="Client\**" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.13.0" />
     <PackageReference Include="SPTushonka.Server.Core" Version="4.1.6" />
     <PackageReference Include="SPTushonka.Server.Web" Version="4.1.6" />

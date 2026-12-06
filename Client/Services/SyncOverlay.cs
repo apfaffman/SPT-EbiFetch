@@ -1,0 +1,104 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace PFAFFO.EbiFetch.Services;
+
+/// <summary>
+/// Minimal Unity IMGUI overlay showing startup sync progress, a restart-required modal when
+/// DLLs/patchers change, and brief toast notifications when optional mods are toggled in F12.
+/// </summary>
+internal sealed class SyncOverlay
+{
+    private const int RestartWindowId = 0xEB1F01;
+    private Rect _restartRect = new Rect(0, 0, 520, 260);
+    private bool _rectCentered;
+
+    public bool IsSyncing { get; set; }
+    public string StatusText { get; set; } = string.Empty;
+    public bool ShowRestartModal { get; set; }
+    public string RestartSummary { get; set; } = string.Empty;
+    public List<string> RestartFiles { get; set; } = new List<string>();
+
+    private string _toastText = string.Empty;
+    private float _toastExpiresAt;
+
+    public void ShowToast(string message, float durationSeconds = 6f)
+    {
+        _toastText = message;
+        _toastExpiresAt = Time.realtimeSinceStartup + durationSeconds;
+    }
+
+    public void Draw()
+    {
+        if (IsSyncing && !string.IsNullOrEmpty(StatusText))
+        {
+            float width = Mathf.Min(560f, Screen.width - 40f);
+            var banner = new Rect((Screen.width - width) * 0.5f, 18f, width, 44f);
+            GUI.Box(banner, string.Empty);
+            GUI.Label(new Rect(banner.x + 12f, banner.y + 12f, banner.width - 24f, 22f), $"EbiFetch: {StatusText}");
+        }
+
+        if (ShowRestartModal)
+        {
+            if (!_rectCentered)
+            {
+                _restartRect.x = (Screen.width - _restartRect.width) * 0.5f;
+                _restartRect.y = (Screen.height - _restartRect.height) * 0.5f;
+                _rectCentered = true;
+            }
+
+            _restartRect = GUI.Window(RestartWindowId, _restartRect, DrawRestartWindow, "EbiFetch — Restart Required");
+        }
+
+        if (!string.IsNullOrEmpty(_toastText) && Time.realtimeSinceStartup < _toastExpiresAt)
+        {
+            float width = Mathf.Min(480f, Screen.width - 40f);
+            var toast = new Rect(Screen.width - width - 20f, Screen.height - 64f, width, 44f);
+            GUI.Box(toast, string.Empty);
+            GUI.Label(new Rect(toast.x + 12f, toast.y + 10f, toast.width - 24f, 26f), _toastText);
+        }
+    }
+
+    private void DrawRestartWindow(int id)
+    {
+        GUILayout.Space(6);
+        GUILayout.Label(
+            "EbiFetch added, updated, or removed plugin/patcher DLLs during startup sync.\n" +
+            "Exit and restart SPT so BepInEx loads the updated mods cleanly.");
+
+        if (!string.IsNullOrEmpty(RestartSummary))
+        {
+            GUILayout.Space(4);
+            GUILayout.Label(RestartSummary);
+        }
+
+        if (RestartFiles.Count > 0)
+        {
+            GUILayout.Space(4);
+            int shown = Math.Min(RestartFiles.Count, 5);
+            for (int i = 0; i < shown; i++)
+            {
+                GUILayout.Label($"  • {RestartFiles[i]}");
+            }
+
+            if (RestartFiles.Count > shown)
+            {
+                GUILayout.Label($"  … and {RestartFiles.Count - shown} more file(s)");
+            }
+        }
+
+        GUILayout.FlexibleSpace();
+        GUILayout.BeginHorizontal();
+        if (GUILayout.Button("Exit SPT Now", GUILayout.Height(30)))
+        {
+            Application.Quit();
+        }
+        if (GUILayout.Button("Dismiss", GUILayout.Height(30)))
+        {
+            ShowRestartModal = false;
+        }
+        GUILayout.EndHorizontal();
+        GUI.DragWindow();
+    }
+}

@@ -1,103 +1,319 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
+using EFT.Communications;
+using PFAFFO.EbiFetch.Models;
+using PFAFFO.EbiFetch.Services;
+using SPT.Common.Http;
 using UnityEngine;
 
-namespace PFAFFO.EbiFetch
+namespace PFAFFO.EbiFetch;
+
+[BepInPlugin("PFAFFO.EbiFetch", "EbiFetch", "0.1.0")]
+public sealed class Plugin : BaseUnityPlugin
 {
-    [BepInPlugin("PFAFFO.EbiFetch", "EbiFetch", "0.0.1")]
-    public class Plugin : BaseUnityPlugin
+    private const string OptionalModsCategory = "EbiFetch - Optional Mods";
+
+    public static ManualLogSource? LogSource { get; private set; }
+
+    private PrefsStore _prefsStore = null!;
+    private SyncEngine _syncEngine = null!;
+    private SyncOverlay _overlay = null!;
+    private CancellationTokenSource _cts = null!;
+
+    private ConfigEntry<bool> _uploadLogsEntry = null!;
+    private ConfigEntry<string> _uploadTokenEntry = null!;
+    private readonly Dictionary<string, ConfigEntry<bool>> _optionalModEntries =
+        new Dictionary<string, ConfigEntry<bool>>(StringComparer.OrdinalIgnoreCase);
+
+    private bool _suppressConfigEvents;
+
+    private void Awake()
     {
-        public static ManualLogSource LogSource;
+        LogSource = Logger;
+        _cts = new CancellationTokenSource();
+        _overlay = new SyncOverlay();
+        _prefsStore = new PrefsStore(BepInEx.Paths.ConfigPath);
+        _syncEngine = new SyncEngine(BepInEx.Paths.GameRootPath, _prefsStore);
 
-        // Configuration entries — editable in-game via F12 or in the config file.
-        public static ConfigEntry<bool> EnableMod;
-        public static ConfigEntry<int> ExampleInt;
-        public static ConfigEntry<float> ExampleFloat;
-        public static ConfigEntry<string> ExampleString;
-        public static ConfigEntry<ExampleEnum> ExampleEnumSetting;
-        public static ConfigEntry<KeyboardShortcut> ExampleKeybind;
-        public static ConfigEntry<Color> ExampleColor;
+        InitBaseConfiguration();
+        LogSource.LogInfo("EbiFetch initialized.");
+    }
 
-        public enum ExampleEnum
+    private void Start()
+    {
+        StartCoroutine(RunStartupSyncCoroutine());
+    }
+
+    private void OnGUI()
+    {
+        _overlay.Draw();
+    }
+
+    private void OnDestroy()
+    {
+        _cts.Cancel();
+        _cts.Dispose();
+        _syncEngine.Dispose();
+    }
+
+    private void InitBaseConfiguration()
+    {
+        ClientPrefs prefs = _prefsStore.LoadPrefs();
+
+        _uploadLogsEntry = Config.Bind(
+            "General",
+            "Upload Logs",
+            prefs.UploadLogs,
+            new ConfigDescription(
+                "Automatically gzip and upload LogOutput.log and Player.log to the EbiFetch server at startup.",
+                null,
+                new ConfigurationManagerAttributes { Order = 2 }));
+
+        _suppressConfigEvents = true;
+        _uploadLogsEntry.Value = prefs.UploadLogs;
+        _suppressConfigEvents = false;
+
+        _uploadLogsEntry.SettingChanged += (_, _) =>
         {
-            OptionA,
-            OptionB,
-            OptionC
+            if (_suppressConfigEvents) return;
+            ClientPrefs current = _prefsStore.LoadPrefs();
+            current.UploadLogs = _uploadLogsEntry.Value;
+            _prefsStore.SavePrefs(current);
+            NotifyUser($"EbiFetch: Client log upload {(current.UploadLogs ? "enabled" : "disabled")} (saved to ebifetch-prefs.json).");
+        };
+
+        _uploadTokenEntry = Config.Bind(
+            "General",
+            "Upload Token",
+            string.Empty,
+            new ConfigDescription(
+                "Optional shared secret matching the server's config.json uploadToken (leave blank for LAN/Tailscale).",
+                null,
+                new ConfigurationManagerAttributes { IsAdvanced = true, Order = 1 }));
+    }
+
+    private IEnumerator RunStartupSyncCoroutine()
+    {
+        ClientPrefs prefs = ResolveAndPersistRuntimePrefs();
+        if (string.IsNullOrWhiteSpace(prefs.ServerUrl))
+        {
+            Logger.LogWarning("EbiFetch: serverUrl is empty and RequestHandler.Host is unavailable; skipping startup sync.");
+            yield break;
         }
 
-        private void Awake()
+        _overlay.IsSyncing = true;
+        _overlay.StatusText = "Contacting EbiFetch server...";
+
+        string latestStatus = _overlay.StatusText;
+        var progress = new Progress<SyncProgress>(p =>
         {
-            LogSource = Logger;
+            latestStatus = p.Total > 0
+                ? $"{p.Phase} ({p.Completed}/{p.Total}) {Path.GetFileName(p.CurrentFile)}"
+                : p.Phase;
+        });
 
-            InitConfiguration();
+        Task<SyncResult> syncTask = Task.Run(() => _syncEngine.SyncAsync(prefs, progress, _cts.Token), _cts.Token);
 
-            LogSource.LogInfo($"EbiFetch loaded!");
+        while (!syncTask.IsCompleted)
+        {
+            _overlay.StatusText = latestStatus;
+            yield return null;
         }
 
-        private void InitConfiguration()
+        _overlay.IsSyncing = false;
+
+        if (syncTask.IsFaulted)
         {
-            // Boolean setting
-            EnableMod = Config.Bind(
-                "General",
-                "Enable Mod",
-                true,
-                "Enables or disables the mod entirely."
-            );
-
-            // Integer setting with range
-            ExampleInt = Config.Bind(
-                "General",
-                "Example Integer",
-                5,
-                new ConfigDescription(
-                    "An integer setting with a slider in F12 menu.",
-                    new AcceptableValueRange<int>(0, 100)
-                )
-            );
-
-            // Float setting with range
-            ExampleFloat = Config.Bind(
-                "General",
-                "Example Float",
-                1.0f,
-                new ConfigDescription(
-                    "A float setting with a slider.",
-                    new AcceptableValueRange<float>(0f, 10f)
-                )
-            );
-
-            // String setting
-            ExampleString = Config.Bind(
-                "General",
-                "Example String",
-                "Hello SPT",
-                "A simple text box setting."
-            );
-
-            // Enum setting (shows as a dropdown/picker in F12)
-            ExampleEnumSetting = Config.Bind(
-                "Advanced",
-                "Enum Selection",
-                ExampleEnum.OptionA,
-                "A dropdown selection from an enum."
-            );
-
-            // Keyboard shortcut (can be remapped in F12)
-            ExampleKeybind = Config.Bind(
-                "Keybinds",
-                "Action Key",
-                new KeyboardShortcut(KeyCode.F10),
-                "A keybind that can be used by other systems."
-            );
-
-            // Color setting (shows as a color picker in F12)
-            ExampleColor = Config.Bind(
-                "Visuals",
-                "Overlay Color",
-                Color.red,
-                "A color setting for UI or visuals."
-            );
+            Exception? err = syncTask.Exception?.GetBaseException();
+            Logger.LogError($"EbiFetch startup sync failed: {err?.Message}");
+            _overlay.ShowToast($"EbiFetch sync failed: {err?.Message}", 8f);
+            yield break;
         }
+
+        if (syncTask.IsCanceled)
+        {
+            yield break;
+        }
+
+        SyncResult result = syncTask.Result;
+        Logger.LogInfo(
+            $"EbiFetch sync complete: {result.Added} added, {result.Updated} updated, " +
+            $"{result.Removed} removed, {result.SkippedConfig} config(s) preserved.");
+
+        BindOptionalModToggles(result.Manifest, prefs);
+
+        if (result.RestartRequired)
+        {
+            Logger.LogWarning(
+                $"EbiFetch modified {result.RestartTriggerFiles.Count} DLL/patcher file(s). Please exit and restart SPT.");
+            _overlay.RestartSummary =
+                $"Changes: +{result.Added} added, ~{result.Updated} updated, -{result.Removed} removed.";
+            _overlay.RestartFiles = result.RestartTriggerFiles;
+            _overlay.ShowRestartModal = true;
+        }
+
+        if (prefs.UploadLogs && !string.IsNullOrWhiteSpace(prefs.ProfileId))
+        {
+            StartBackgroundLogUpload(prefs);
+        }
+    }
+
+    private ClientPrefs ResolveAndPersistRuntimePrefs()
+    {
+        ClientPrefs prefs = _prefsStore.LoadPrefs();
+        bool changed = false;
+
+        string sptHost = (RequestHandler.Host ?? string.Empty).Trim().TrimEnd('/');
+        if (string.IsNullOrWhiteSpace(prefs.ServerUrl) && !string.IsNullOrWhiteSpace(sptHost))
+        {
+            prefs.ServerUrl = sptHost;
+            changed = true;
+        }
+
+        string sessionId = (RequestHandler.SessionId ?? string.Empty).Trim();
+        if (!string.IsNullOrWhiteSpace(sessionId) &&
+            !string.Equals(prefs.ProfileId, sessionId, StringComparison.Ordinal))
+        {
+            prefs.ProfileId = sessionId;
+            changed = true;
+        }
+
+        if (changed || !File.Exists(_prefsStore.PrefsPath))
+        {
+            _prefsStore.SavePrefs(prefs);
+        }
+
+        return prefs;
+    }
+
+    private void BindOptionalModToggles(ManifestDto manifest, ClientPrefs prefs)
+    {
+        if (manifest.Mods == null) return;
+
+        var enabledSet = new HashSet<string>(prefs.EnabledOptionalMods, StringComparer.OrdinalIgnoreCase);
+
+        var optionalMods = manifest.Mods
+            .Where(kv => kv.Value != null && string.Equals(kv.Value.Tier, "optional", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(kv => kv.Value.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        _suppressConfigEvents = true;
+        try
+        {
+            foreach (var kv in optionalMods)
+            {
+                string modId = kv.Key;
+                ManifestModDto mod = kv.Value;
+                bool isEnabled = enabledSet.Contains(modId);
+
+                if (!_optionalModEntries.TryGetValue(modId, out var entry))
+                {
+                    string tooltip = BuildTooltip(mod);
+                    entry = Config.Bind(
+                        OptionalModsCategory,
+                        modId,
+                        isEnabled,
+                        new ConfigDescription(
+                            tooltip,
+                            null,
+                            new ConfigurationManagerAttributes
+                            {
+                                DispName = string.IsNullOrWhiteSpace(mod.Name) ? modId : mod.Name,
+                                Description = tooltip
+                            }));
+
+                    string capturedId = modId;
+                    string capturedName = string.IsNullOrWhiteSpace(mod.Name) ? modId : mod.Name;
+                    entry.SettingChanged += (_, _) => OnOptionalModToggled(capturedId, capturedName, entry.Value);
+                    _optionalModEntries[modId] = entry;
+                }
+
+                // Always mirror ebifetch-prefs.json so F12 never drifts from ebifetch-ui.
+                entry.Value = isEnabled;
+            }
+        }
+        finally
+        {
+            _suppressConfigEvents = false;
+        }
+    }
+
+    private void OnOptionalModToggled(string modId, string modName, bool enabled)
+    {
+        if (_suppressConfigEvents) return;
+
+        ClientPrefs prefs = _prefsStore.LoadPrefs();
+        prefs.EnabledOptionalMods.RemoveAll(id => string.Equals(id, modId, StringComparison.OrdinalIgnoreCase));
+        if (enabled)
+        {
+            prefs.EnabledOptionalMods.Add(modId);
+        }
+
+        _prefsStore.SavePrefs(prefs);
+        string verb = enabled ? "Enabled" : "Disabled";
+        Logger.LogInfo($"EbiFetch: {verb} optional mod '{modName}' ({modId}). Restart SPT to apply.");
+        NotifyUser($"EbiFetch: {verb} '{modName}'. Restart SPT to apply file changes.");
+    }
+
+    private void StartBackgroundLogUpload(ClientPrefs prefs)
+    {
+        string serverUrl = prefs.ServerUrl;
+        string profileId = prefs.ProfileId;
+        string token = _uploadTokenEntry.Value;
+        string sptRoot = BepInEx.Paths.GameRootPath;
+        string bepInExRoot = BepInEx.Paths.BepInExRootPath;
+        string consoleLogPath = Application.consoleLogPath;
+
+        Task.Run(async () =>
+        {
+            try
+            {
+                using var http = SyncEngine.CreateSptHttpClient();
+                var uploader = new LogUploader(http);
+                var uploaded = await uploader.UploadAsync(
+                    serverUrl, profileId, token, sptRoot, bepInExRoot, consoleLogPath, _cts.Token);
+
+                if (uploaded.Count > 0)
+                {
+                    Logger.LogInfo($"EbiFetch: uploaded client log(s) for profile {profileId}: {string.Join(", ", uploaded)}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning($"EbiFetch: client log upload failed: {ex.Message}");
+            }
+        }, _cts.Token);
+    }
+
+    private void NotifyUser(string message)
+    {
+        _overlay.ShowToast(message);
+        try
+        {
+            NotificationManager.DisplayMessageNotification(
+                message, ENotificationDurationType.Long, ENotificationIconType.Default, null);
+        }
+        catch
+        {
+            // NotificationManager may not be ready during early boot; IMGUI toast covers it.
+        }
+    }
+
+    private static string BuildTooltip(ManifestModDto mod)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(mod.Description)) parts.Add(mod.Description.Trim());
+        if (!string.IsNullOrWhiteSpace(mod.Version)) parts.Add($"Version: {mod.Version.Trim()}");
+        if (!string.IsNullOrWhiteSpace(mod.ForgeUrl)) parts.Add($"Forge: {mod.ForgeUrl.Trim()}");
+        parts.Add("Toggle updates ebifetch-prefs.json; restart SPT to apply file changes.");
+        return string.Join("\n", parts);
     }
 }

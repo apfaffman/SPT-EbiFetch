@@ -17,6 +17,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="EbiFetch.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Reference Include="PhysicsModule">
       <HintPath>$(SptDir)/EscapeFromTarkov_Data/Managed/UnityEngine.PhysicsModule.dll</HintPath>
       <Private>false</Private>
