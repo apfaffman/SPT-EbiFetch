@@ -22,7 +22,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\Server\EbiFetch.Server.csproj" />
+    <ProjectReference Include="..\Server\EbiFetch.Server.csproj" AdditionalProperties="SkipModPackaging=true" />
   </ItemGroup>
 
 </Project>

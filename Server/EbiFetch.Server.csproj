@@ -53,11 +53,11 @@
     </None>
   </ItemGroup>
 
-  <Target Name="PackageModForDistribution" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+  <Target Name="PackageModForDistribution" AfterTargets="Build" Condition="'$(Configuration)' == 'Release' AND '$(SkipModPackaging)' != 'true'">
     <PropertyGroup>
       <ModName>$(AssemblyName)</ModName>
       <ZipFileName>$(ModName).zip</ZipFileName>
-      <TempPackageDir>$(ProjectDir)obj\Package</TempPackageDir>
+      <TempPackageDir>$([System.IO.Path]::Combine($([System.IO.Path]::GetTempPath()), 'ebifetch-pkg-$([System.Guid]::NewGuid().ToString("N"))'))</TempPackageDir>
       <ModPackageDir>$(TempPackageDir)\SPT_Runtime\user\mods\$(ModName)</ModPackageDir>
     </PropertyGroup>
     <ItemGroup>
