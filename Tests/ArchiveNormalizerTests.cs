@@ -145,4 +145,37 @@ public sealed class ArchiveNormalizerTests
             try { Directory.Delete(dir, recursive: true); } catch { /* ignore */ }
         }
     }
+
+    [Fact]
+    public void ListAndExtract_DetectsZipByMagicBytesEvenWhenNamed7z()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"ebifetch-misnamed-{Guid.NewGuid():N}.7z");
+        try
+        {
+            using (var zip = System.IO.Compression.ZipFile.Open(path, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                var entry = zip.CreateEntry("BepInEx/plugins/BringBackConcussion/BringBackConcussion.dll");
+                using var sw = new StreamWriter(entry.Open());
+                sw.Write("fake-dll-bytes");
+            }
+
+            var entries = ArchiveNormalizer.ListEntries(path);
+            string? err = ArchiveNormalizer.BuildPlan(entries, NeverProtected, out var plan);
+            Assert.Null(err);
+            Assert.NotNull(plan);
+            Assert.Single(plan!.Files);
+
+            string? extracted = null;
+            ArchiveNormalizer.ForEachPlannedFile(path, plan, (_, stream) =>
+            {
+                using var sr = new StreamReader(stream);
+                extracted = sr.ReadToEnd();
+            });
+            Assert.Equal("fake-dll-bytes", extracted);
+        }
+        finally
+        {
+            try { File.Delete(path); } catch { /* ignore */ }
+        }
+    }
 }

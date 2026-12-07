@@ -229,6 +229,45 @@ public sealed class ManifestAndInstallerTests : IDisposable
         Assert.True(Directory.Exists(Path.Combine(_tempRoot, "EscapeFromTarkov_Data", "StreamingAssets")));
     }
 
+    [Fact]
+    public async Task RehashModifiedFilesAsync_UpdatesManifestWhenTrackedFileChangesOnDisk()
+    {
+        await _store.LoadAsync();
+
+        string zip = CreateZip("bot-traversal.zip", new Dictionary<string, string>
+        {
+            ["BepInEx/plugins/BotTraversal/Data/options.json"] = "{\"Traversal\":true}"
+        });
+
+        await _installer.InstallOrUpdateFromArchiveAsync(zip, new ModInstallRequest
+        {
+            ModId = "3312",
+            Name = "Bot Traversal",
+            Tier = ModTiers.Enforced,
+            Version = "2.0.1"
+        });
+
+        string originalHash = _store.GetSnapshot().Mods["3312"].Files[0].Sha256;
+        string diskPath = Path.Combine(_tempRoot, "BepInEx", "plugins", "BotTraversal", "Data", "options.json");
+
+        // Prime stat cache with initial state.
+        await _store.RehashModifiedFilesAsync();
+
+        // Simulate plugin/admin rewriting options.json on disk (size change).
+        await File.WriteAllTextAsync(diskPath, "{\"Traversal\":false}");
+        var afterSizeChange = await _store.RehashModifiedFilesAsync();
+        string hash2 = afterSizeChange.Mods["3312"].Files[0].Sha256;
+        Assert.NotEqual(originalHash, hash2);
+        Assert.Equal(new FileInfo(diskPath).Length, afterSizeChange.Mods["3312"].Files[0].Size);
+
+        // Simulate same-size in-place edit with newer mtime.
+        await File.WriteAllTextAsync(diskPath, "{\"Traversal\":12345}");
+        File.SetLastWriteTimeUtc(diskPath, DateTime.UtcNow.AddSeconds(5));
+        var afterSameSize = await _store.RehashModifiedFilesAsync();
+        string hash3 = afterSameSize.Mods["3312"].Files[0].Sha256;
+        Assert.NotEqual(hash2, hash3);
+    }
+
     private string CreateZip(string fileName, Dictionary<string, string> entries)
     {
         string path = Path.Combine(_tempRoot, fileName);

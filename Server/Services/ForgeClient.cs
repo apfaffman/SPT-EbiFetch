@@ -26,7 +26,12 @@ public sealed record ForgeModInfo(
     string Slug,
     string Description,
     string DetailUrl,
-    IReadOnlyList<ForgeModVersion> Versions);
+    IReadOnlyList<ForgeModVersion> Versions,
+    bool IsAddon = false,
+    int? ParentModId = null)
+{
+    public string CanonicalModId => IsAddon ? $"addon-{Id}" : Id.ToString();
+}
 
 public sealed record ForgeUpdateStatus(
     string Status, // "update" | "up_to_date" | "blocked" | "incompatible"
@@ -174,6 +179,72 @@ public sealed class ForgeClient : IDisposable
         return false;
     }
 
+    /// <summary>
+    /// Extracts a numeric Forge addon ID from a sp-mod.com/addon/{id} URL or canonical "addon-{id}" key.
+    /// </summary>
+    public static bool TryParseAddonId(string? input, out int addonId)
+    {
+        addonId = 0;
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            return false;
+        }
+
+        string trimmed = input.Trim();
+        if (trimmed.StartsWith("addon-", StringComparison.OrdinalIgnoreCase) &&
+            int.TryParse(trimmed["addon-".Length..], out int prefixedId) && prefixedId > 0)
+        {
+            addonId = prefixedId;
+            return true;
+        }
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+
+        string host = uri.Host.ToLowerInvariant();
+        if (host != "sp-mod.com" && !host.EndsWith(".sp-mod.com", StringComparison.Ordinal) &&
+            host != "forge.sp-tarkov.com")
+        {
+            return false;
+        }
+
+        var segments = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < segments.Length - 1; i++)
+        {
+            if (segments[i].Equals("addon", StringComparison.OrdinalIgnoreCase) ||
+                segments[i].Equals("addons", StringComparison.OrdinalIgnoreCase))
+            {
+                string candidate = segments[i + 1];
+                if (candidate.Equals("download", StringComparison.OrdinalIgnoreCase) && i + 2 < segments.Length)
+                {
+                    candidate = segments[i + 2];
+                }
+
+                if (int.TryParse(candidate, out int parsed) && parsed > 0)
+                {
+                    addonId = parsed;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    public static bool TryParseForgeResource(string? input, out int id, out bool isAddon)
+    {
+        if (TryParseAddonId(input, out id))
+        {
+            isAddon = true;
+            return true;
+        }
+
+        isAddon = false;
+        return TryParseModId(input, out id);
+    }
+
     public async Task<ForgeModInfo> GetModAsync(int modId, CancellationToken cancellationToken = default)
     {
         var env = await GetJsonAsync<ApiEnvelope<RawMod>>($"/mod/{modId}?include=versions", cancellationToken);
@@ -182,32 +253,73 @@ public sealed class ForgeClient : IDisposable
             throw new InvalidOperationException(env?.Message ?? $"Mod {modId} was not found on Forge.");
         }
 
-        var raw = env.Data;
+        return MapRawMod(env.Data, isAddon: false);
+    }
+
+    public async Task<ForgeModInfo> GetAddonAsync(int addonId, CancellationToken cancellationToken = default)
+    {
+        var env = await GetJsonAsync<ApiEnvelope<RawMod>>($"/addon/{addonId}?include=versions", cancellationToken);
+        if (env is null || !env.Success || env.Data is null || env.Data.Id <= 0)
+        {
+            throw new InvalidOperationException(env?.Message ?? $"Addon {addonId} was not found on Forge.");
+        }
+
+        return MapRawMod(env.Data, isAddon: true);
+    }
+
+    public async Task<IReadOnlyList<ForgeModInfo>> GetAddonsForModAsync(int modId, CancellationToken cancellationToken = default)
+    {
+        var env = await GetJsonAsync<ApiEnvelope<List<RawMod>>>(
+            $"/addons?filter%5Bmod_id%5D={modId}&include=versions",
+            cancellationToken);
+        if (env is null || !env.Success || env.Data is null)
+        {
+            return [];
+        }
+
+        return env.Data
+            .Where(a => a.Id > 0)
+            .Select(a => MapRawMod(a, isAddon: true))
+            .OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private ForgeModInfo MapRawMod(RawMod raw, bool isAddon)
+    {
+        string kind = isAddon ? "addon" : "mod";
         string detailUrl = !string.IsNullOrWhiteSpace(raw.DetailUrl)
             ? raw.DetailUrl
-            : $"{_siteUrl}/mod/{raw.Id}/{raw.Slug}";
+            : $"{_siteUrl}/{kind}/{raw.Id}/{raw.Slug}";
 
         var versions = (raw.Versions ?? [])
-            .Select(v => new ForgeModVersion(
-                v.Id,
-                v.Version ?? string.Empty,
-                !string.IsNullOrWhiteSpace(v.Link) ? v.Link : $"{_siteUrl}/mod/download/{raw.Id}/{raw.Slug}/{v.Version}",
-                v.ContentLength ?? 0,
-                v.SptVersionConstraint ?? string.Empty,
-                v.FikaCompatibility ?? string.Empty,
-                v.SptVersions ?? [],
-                v.PublishedAt ?? string.Empty))
+            .Select(v =>
+            {
+                string constraint = !string.IsNullOrWhiteSpace(v.SptVersionConstraint)
+                    ? v.SptVersionConstraint
+                    : (!string.IsNullOrWhiteSpace(v.ModVersionConstraint) ? $"Mod {v.ModVersionConstraint}" : string.Empty);
+                return new ForgeModVersion(
+                    v.Id,
+                    v.Version ?? string.Empty,
+                    !string.IsNullOrWhiteSpace(v.Link) ? v.Link : $"{_siteUrl}/{kind}/download/{raw.Id}/{raw.Slug}/{v.Version}",
+                    v.ContentLength ?? 0,
+                    constraint,
+                    v.FikaCompatibility ?? string.Empty,
+                    v.SptVersions ?? [],
+                    v.PublishedAt ?? string.Empty);
+            })
             .OrderByDescending(v => v.Version, VersionComparer.Instance)
             .ToList();
 
         return new ForgeModInfo(
             raw.Id,
             raw.Guid ?? string.Empty,
-            raw.Name ?? $"Mod {raw.Id}",
+            raw.Name ?? $"{(isAddon ? "Addon" : "Mod")} {raw.Id}",
             raw.Slug ?? string.Empty,
             raw.Teaser ?? string.Empty,
             detailUrl,
-            versions);
+            versions,
+            IsAddon: isAddon,
+            ParentModId: isAddon ? raw.ModId : null);
     }
 
     public async Task<Dictionary<string, ForgeUpdateStatus>> CheckUpdatesAsync(
@@ -223,24 +335,38 @@ public sealed class ForgeClient : IDisposable
         }
 
         var checkItems = new List<(string ModKey, int ForgeId, string Version)>();
+        var addonItems = new List<(string ModKey, int AddonId, string Version)>();
         foreach (var (key, mod) in mods)
         {
+            if (string.IsNullOrWhiteSpace(mod.Version))
+            {
+                continue;
+            }
+
+            if (TryParseAddonId(mod.ForgeUrl, out int addonId) || TryParseAddonId(key, out addonId))
+            {
+                addonItems.Add((key, addonId, mod.Version.Trim()));
+                continue;
+            }
+
             int forgeId = mod.ForgeId ?? (TryParseModId(mod.ForgeUrl, out int parsed) ? parsed : 0);
-            if (forgeId > 0 && !string.IsNullOrWhiteSpace(mod.Version))
+            if (forgeId > 0)
             {
                 checkItems.Add((key, forgeId, mod.Version.Trim()));
             }
         }
 
-        if (checkItems.Count == 0)
+        if (checkItems.Count == 0 && addonItems.Count == 0)
         {
             return results;
         }
 
         string cacheKey = sptVersion.Trim() + "|" + string.Join(
             ";",
-            checkItems.OrderBy(i => i.ModKey, StringComparer.OrdinalIgnoreCase)
-                .Select(i => $"{i.ModKey}={i.ForgeId}:{i.Version}"));
+            checkItems.Select(i => (Key: i.ModKey, Token: $"{i.ModKey}={i.ForgeId}:{i.Version}"))
+                .Concat(addonItems.Select(a => (Key: a.ModKey, Token: $"{a.ModKey}=addon-{a.AddonId}:{a.Version}")))
+                .OrderBy(i => i.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(i => i.Token));
 
         if (!forceRefresh)
         {
@@ -318,9 +444,16 @@ public sealed class ForgeClient : IDisposable
                 }
 
                 var cur = b.CurrentVersion;
+                string latestVer = b.LatestVersion?.Version ?? string.Empty;
+                string dl = !string.IsNullOrWhiteSpace(b.LatestVersion?.Link)
+                    ? b.LatestVersion.Link
+                    : (!string.IsNullOrWhiteSpace(latestVer) && !string.IsNullOrWhiteSpace(cur.Slug)
+                        ? $"{_siteUrl}/mod/download/{cur.ModId}/{cur.Slug}/{latestVer}"
+                        : string.Empty);
+
                 Assign(cur.ModId, new ForgeUpdateStatus(
                     "blocked", cur.ModId, cur.Name ?? string.Empty, cur.Version ?? string.Empty,
-                    b.LatestVersion?.Version ?? string.Empty, string.Empty,
+                    latestVer, dl,
                     $"{_siteUrl}/mod/{cur.ModId}/{cur.Slug}", b.BlockReason ?? string.Empty));
             }
 
@@ -334,6 +467,36 @@ public sealed class ForgeClient : IDisposable
         }
 
         await ResolveSameMinorFallbacksAsync(sptVersion, results, cancellationToken);
+
+        foreach (var group in addonItems.GroupBy(a => a.AddonId))
+        {
+            try
+            {
+                var addon = await GetAddonAsync(group.Key, cancellationToken);
+                var latest = addon.Versions.FirstOrDefault();
+                if (latest is null)
+                {
+                    continue;
+                }
+
+                foreach (var (modKey, _, currentVer) in group)
+                {
+                    bool upToDate = VersionComparer.Instance.Compare(currentVer, latest.Version) >= 0;
+                    results[modKey] = new ForgeUpdateStatus(
+                        upToDate ? "up_to_date" : "update",
+                        addon.Id,
+                        addon.Name,
+                        currentVer,
+                        latest.Version,
+                        upToDate ? string.Empty : latest.DownloadUrl,
+                        addon.DetailUrl);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "EbiFetch: addon update check failed for Forge addon {AddonId}.", group.Key);
+            }
+        }
 
         lock (_cacheLock)
         {
@@ -771,6 +934,7 @@ public sealed class ForgeClient : IDisposable
     private sealed class RawMod
     {
         public int Id { get; set; }
+        [JsonPropertyName("mod_id")] public int? ModId { get; set; }
         public string? Guid { get; set; }
         public string? Name { get; set; }
         public string? Slug { get; set; }
@@ -786,6 +950,7 @@ public sealed class ForgeClient : IDisposable
         public string? Link { get; set; }
         [JsonPropertyName("content_length")] public long? ContentLength { get; set; }
         [JsonPropertyName("spt_version_constraint")] public string? SptVersionConstraint { get; set; }
+        [JsonPropertyName("mod_version_constraint")] public string? ModVersionConstraint { get; set; }
         [JsonPropertyName("fika_compatibility")] public string? FikaCompatibility { get; set; }
         [JsonPropertyName("spt_versions")] public List<string>? SptVersions { get; set; }
         [JsonPropertyName("published_at")] public string? PublishedAt { get; set; }

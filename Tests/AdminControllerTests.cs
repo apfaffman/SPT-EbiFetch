@@ -64,7 +64,7 @@ public sealed class AdminControllerTests : IDisposable
         await _manifestStore.LoadAsync();
         using var forge = new ForgeClient(
             "https://sp-mod.com/api/v0", "https://sp-mod.com", new HttpClient(), null, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
-        var controller = new AdminController(_paths, _installer, forge, _logStore, NullLogger<AdminController>.Instance);
+        var controller = new AdminController(_paths, _manifestStore, _installer, forge, _logStore, NullLogger<AdminController>.Instance);
 
         // Unsupported file extension -> 400
         using var badMs = new MemoryStream(Encoding.UTF8.GetBytes("nope"));
@@ -98,7 +98,7 @@ public sealed class AdminControllerTests : IDisposable
     {
         using var forge = new ForgeClient(
             "https://sp-mod.com/api/v0", "https://sp-mod.com", new HttpClient(), null, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
-        var controller = new AdminController(_paths, _installer, forge, _logStore, NullLogger<AdminController>.Instance);
+        var controller = new AdminController(_paths, _manifestStore, _installer, forge, _logStore, NullLogger<AdminController>.Instance);
 
         using var ms = new MemoryStream(Encoding.UTF8.GetBytes("client log contents"));
         var batch = await _logStore.SaveBatchAsync("profile123", [new UploadedLogPart("LogOutput.log", ms, IsGzipped: false)]);
@@ -109,5 +109,63 @@ public sealed class AdminControllerTests : IDisposable
 
         var missing = controller.DownloadLog("profile123", batch.Timestamp, "../evil.log");
         Assert.IsType<NotFoundObjectResult>(missing);
+    }
+
+    [Fact]
+    public async Task ExportConfig_RoundTripsOptionsModsAddonsAndRawManifest()
+    {
+        await _manifestStore.LoadAsync();
+        await _manifestStore.SetStrictPruningAsync(true);
+        await _manifestStore.SetSyncServerModsToClientsAsync(true);
+        await _manifestStore.UpdateAsync(doc =>
+        {
+            doc.Mods["3312"] = new ModEntry
+            {
+                Name = "Bot Traversal",
+                Version = "2.0.1",
+                Tier = ModTiers.Enforced,
+                SyncToHeadless = true,
+                ConfigPolicy = ConfigPolicies.Overwrite,
+                ForgeId = 3312,
+                ForgeUrl = "https://sp-mod.com/mod/3312/bot-traversal",
+                Files = [new ModFileEntry { RelativePath = "BepInEx/plugins/BotTraversal/BotTraversal.dll", Sha256 = "abc", Size = 10, Side = FileSides.Client }]
+            };
+            doc.Mods["addon-243"] = new ModEntry
+            {
+                Name = "Bot Traversal FikaSync",
+                Version = "2.0.1",
+                Tier = ModTiers.Enforced,
+                SyncToHeadless = true,
+                ForgeUrl = "https://sp-mod.com/addon/243/bot-traversal-fikasync",
+                Files = [new ModFileEntry { RelativePath = "BepInEx/plugins/BotTraversal/BotTraversal.FikaSync.dll", Sha256 = "def", Size = 20, Side = FileSides.Client }]
+            };
+            return doc;
+        });
+
+        using var forge = new ForgeClient(
+            "https://sp-mod.com/api/v0", "https://sp-mod.com", new HttpClient(), null, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
+        var controller = new AdminController(_paths, _manifestStore, _installer, forge, _logStore, NullLogger<AdminController>.Instance);
+
+        var res = Assert.IsType<FileContentResult>(controller.ExportConfig());
+        string exportedJson = Encoding.UTF8.GetString(res.FileContents);
+        Assert.DoesNotContain("BotTraversal.dll", exportedJson); // File hashes omitted from portable export
+
+        var parsed = ServerConfigExport.Parse(exportedJson);
+        Assert.True(parsed.StrictPruning);
+        Assert.True(parsed.SyncServerModsToClients);
+        Assert.Equal(2, parsed.Mods.Count);
+        Assert.Equal("3312", parsed.Mods[0].ModId);
+        Assert.False(parsed.Mods[0].IsAddon);
+        Assert.Equal(3312, parsed.Mods[0].ForgeId);
+        Assert.Equal("addon-243", parsed.Mods[1].ModId);
+        Assert.True(parsed.Mods[1].IsAddon);
+        Assert.Null(parsed.Mods[1].ForgeId);
+
+        // Raw manifest.json should also parse cleanly into the same ServerConfigExport structure.
+        string rawManifestJson = await File.ReadAllTextAsync(_paths.ManifestPath);
+        var fromManifest = ServerConfigExport.Parse(rawManifestJson);
+        Assert.True(fromManifest.StrictPruning);
+        Assert.Equal(2, fromManifest.Mods.Count);
+        Assert.Contains(fromManifest.Mods, m => m.ModId == "addon-243" && m.IsAddon && m.SyncToHeadless);
     }
 }

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using EbiFetch.Server.Models;
 using Microsoft.Extensions.Logging;
@@ -13,6 +14,7 @@ namespace EbiFetch.Server.Services;
 public sealed class ManifestStore(ServerPathService paths, ILogger<ManifestStore> logger)
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Dictionary<string, (long Length, DateTime LastWriteUtc)> _lastStat = new(StringComparer.OrdinalIgnoreCase);
     private ManifestDocument _current = new();
     private volatile bool _restartRequired;
 
@@ -75,6 +77,104 @@ public sealed class ManifestStore(ServerPathService paths, ILogger<ManifestStore
         {
             _gate.Release();
         }
+    }
+
+    /// <summary>
+    /// Recomputes SHA-256 and size for any tracked file modified on disk since last recorded
+    /// (e.g., server-edited configs or co-located plugin runtime writes) so clients never hit stale-hash mismatches.
+    /// </summary>
+    public async Task<ManifestDocument> RehashModifiedFilesAsync(CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            int refreshed = 0;
+            DateTime manifestCutoff = _current.UpdatedAt.UtcDateTime.AddSeconds(1);
+            Dictionary<string, ModEntry>? updatedMods = null;
+
+            foreach (var (modId, mod) in _current.Mods)
+            {
+                List<ModFileEntry>? updatedFiles = null;
+                for (int i = 0; i < mod.Files.Count; i++)
+                {
+                    var file = mod.Files[i];
+                    string fullPath;
+                    try
+                    {
+                        fullPath = paths.ResolveSafeFullPath(file.RelativePath);
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    var fi = new FileInfo(fullPath);
+                    if (!fi.Exists)
+                    {
+                        continue;
+                    }
+
+                    long diskLen = fi.Length;
+                    DateTime diskWrite = fi.LastWriteTimeUtc;
+                    bool hasCached = _lastStat.TryGetValue(file.RelativePath, out var prev);
+                    bool changed = diskLen != file.Size ||
+                                   (hasCached ? diskWrite != prev.LastWriteUtc : diskWrite > manifestCutoff);
+
+                    if (!changed)
+                    {
+                        if (!hasCached)
+                        {
+                            _lastStat[file.RelativePath] = (diskLen, diskWrite);
+                        }
+                        continue;
+                    }
+
+                    string actualSha;
+                    try
+                    {
+                        actualSha = ComputeFileSha256(fullPath);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        continue;
+                    }
+
+                    _lastStat[file.RelativePath] = (diskLen, diskWrite);
+                    if (!string.Equals(actualSha, file.Sha256, StringComparison.OrdinalIgnoreCase) || diskLen != file.Size)
+                    {
+                        updatedFiles ??= [.. mod.Files];
+                        updatedFiles[i] = file with { Sha256 = actualSha, Size = diskLen };
+                        refreshed++;
+                    }
+                }
+
+                if (updatedFiles is not null)
+                {
+                    updatedMods ??= new Dictionary<string, ModEntry>(_current.Mods, StringComparer.OrdinalIgnoreCase);
+                    updatedMods[modId] = mod with { Files = updatedFiles };
+                }
+            }
+
+            if (updatedMods is not null)
+            {
+                var next = _current with { Mods = updatedMods, UpdatedAt = DateTimeOffset.UtcNow };
+                await WriteAtomicallyLockedAsync(next, cancellationToken);
+                _current = next;
+                logger.LogInformation("EbiFetch: refreshed hashes for {Count} modified tracked file(s) on disk.", refreshed);
+            }
+
+            return Clone(_current);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private static string ComputeFileSha256(string fullPath)
+    {
+        using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        return Convert.ToHexStringLower(SHA256.HashData(fs));
     }
 
     public async Task<ManifestDocument> UpdateAsync(

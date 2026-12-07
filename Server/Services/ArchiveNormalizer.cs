@@ -37,6 +37,8 @@ public static class ArchiveNormalizer
 
     private static readonly string[] CanonicalBepInExSubdirs = ["plugins", "config", "patchers"];
 
+    private enum ArchiveFormat { Unknown, Zip, SevenZip }
+
     public static bool IsSupportedArchive(string fileName)
     {
         string ext = Path.GetExtension(fileName);
@@ -44,20 +46,43 @@ public static class ArchiveNormalizer
                ext.Equals(".7z", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static IReadOnlyList<ArchiveRawEntry> ListEntries(string archivePath)
+    public static IReadOnlyList<ArchiveRawEntry> ListEntries(string archivePath) =>
+        DetectArchiveFormat(archivePath) switch
+        {
+            ArchiveFormat.SevenZip => ListSevenZip(archivePath),
+            ArchiveFormat.Zip => ListZip(archivePath),
+            _ => throw new InvalidDataException(
+                $"File '{Path.GetFileName(archivePath)}' is not a valid .zip or .7z archive.")
+        };
+
+    private static ArchiveFormat DetectArchiveFormat(string archivePath)
     {
-        string ext = Path.GetExtension(archivePath);
-        if (ext.Equals(".7z", StringComparison.OrdinalIgnoreCase))
+        Span<byte> header = stackalloc byte[6];
+        int read;
+        using (var fs = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
-            return ListSevenZip(archivePath);
+            read = fs.Read(header);
         }
 
-        if (ext.Equals(".zip", StringComparison.OrdinalIgnoreCase))
+        // 7z signature: 37 7A BC AF 27 1C
+        if (read >= 6 &&
+            header[0] == 0x37 && header[1] == 0x7A && header[2] == 0xBC &&
+            header[3] == 0xAF && header[4] == 0x27 && header[5] == 0x1C)
         {
-            return ListZip(archivePath);
+            return ArchiveFormat.SevenZip;
         }
 
-        throw new InvalidDataException($"Unsupported archive format '{ext}'. Only .zip and .7z are supported.");
+        // ZIP signatures: PK\x03\x04 (normal), PK\x05\x06 (empty), PK\x07\x08 (spanned)
+        if (read >= 4 &&
+            header[0] == 0x50 && header[1] == 0x4B &&
+            ((header[2] == 0x03 && header[3] == 0x04) ||
+             (header[2] == 0x05 && header[3] == 0x06) ||
+             (header[2] == 0x07 && header[3] == 0x08)))
+        {
+            return ArchiveFormat.Zip;
+        }
+
+        return ArchiveFormat.Unknown;
     }
 
     /// <summary>
@@ -162,9 +187,9 @@ public static class ArchiveNormalizer
         Action<NormalizedArchiveFile, Stream> visit)
     {
         var lookup = plan.Files.ToDictionary(f => f.RawPath, StringComparer.Ordinal);
-        string ext = Path.GetExtension(archivePath);
+        var format = DetectArchiveFormat(archivePath);
 
-        if (ext.Equals(".7z", StringComparison.OrdinalIgnoreCase))
+        if (format == ArchiveFormat.SevenZip)
         {
             using var archive = (SevenZipArchive)SevenZipArchive.OpenArchive(archivePath, new ReaderOptions());
             // ExtractAllEntries() streams solid LZMA2 blocks sequentially in O(N);
@@ -183,6 +208,12 @@ public static class ArchiveNormalizer
             }
 
             return;
+        }
+
+        if (format != ArchiveFormat.Zip)
+        {
+            throw new InvalidDataException(
+                $"File '{Path.GetFileName(archivePath)}' is not a valid .zip or .7z archive.");
         }
 
         using var zip = ZipFile.OpenRead(archivePath);

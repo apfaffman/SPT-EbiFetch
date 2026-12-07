@@ -1,3 +1,4 @@
+using System.Text.Json;
 using EbiFetch.Server.Models;
 using EbiFetch.Server.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -18,6 +19,7 @@ namespace EbiFetch.Server.Web;
 [Route("ebifetch/admin")]
 public sealed class AdminController(
     ServerPathService paths,
+    ManifestStore manifestStore,
     ModInstallerService installer,
     ForgeClient forgeClient,
     LogStoreService logStore,
@@ -98,6 +100,15 @@ public sealed class AdminController(
         {
             try { Directory.Delete(uploadDir, recursive: true); } catch { /* swept on next boot */ }
         }
+    }
+
+    [HttpGet("export")]
+    public IActionResult ExportConfig()
+    {
+        var export = ServerConfigExport.FromManifest(manifestStore.GetSnapshot());
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(export, ManifestDocument.JsonOptions);
+        string fileName = $"ebifetch-config-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}.json";
+        return File(bytes, "application/json; charset=utf-8", fileName);
     }
 
     [HttpGet("logs/{profileId}/{timestamp}/{fileName}")]

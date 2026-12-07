@@ -85,10 +85,21 @@
                                 <MudProgressCircular Size="Size.Small" Indeterminate="true" Color="Color.Primary" />
                                 <MudText Typo="Typo.body2"><strong>@_busyMessage</strong></MudText>
                             </MudStack>
-                            @if (_busyPercent.HasValue)
-                            {
-                                <MudText Typo="Typo.caption" Color="Color.Secondary">@($"{_busyPercent.Value:F0}%")</MudText>
-                            }
+                            <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2">
+                                @if (_busyPercent.HasValue)
+                                {
+                                    <MudText Typo="Typo.caption" Color="Color.Secondary">@($"{_busyPercent.Value:F0}%")</MudText>
+                                }
+                                @if (_importCts is not null)
+                                {
+                                    <MudButton Size="Size.Small"
+                                               Variant="Variant.Outlined"
+                                               Color="Color.Error"
+                                               OnClick="CancelConfigImport">
+                                        Cancel Import
+                                    </MudButton>
+                                }
+                            </MudStack>
                         </MudStack>
                         <MudProgressLinear Color="Color.Primary"
                                            Indeterminate="@(!_busyPercent.HasValue)"
@@ -182,6 +193,12 @@
                                                     <MudText Typo="Typo.subtitle2">@mod.Name</MudText>
                                                 }
                                                 <MudText Typo="Typo.caption" Color="Color.Secondary">(@modId)</MudText>
+                                                @if (ForgeClient.TryParseAddonId(mod.ForgeUrl, out _) || ForgeClient.TryParseAddonId(modId, out _))
+                                                {
+                                                    <MudChip T="string" Size="Size.Small" Color="Color.Info" Variant="Variant.Outlined" Style="margin:0; height:20px;">
+                                                        Addon
+                                                    </MudChip>
+                                                }
                                             </MudStack>
                                             @if (!string.IsNullOrWhiteSpace(mod.Description))
                                             {
@@ -191,15 +208,39 @@
                                     </MudTd>
 
                                     <MudTd DataLabel="Version">
-                                        <MudStack Spacing="1">
+                                        <MudStack Spacing="1" AlignItems="AlignItems.Start">
                                             <MudText Typo="Typo.body2">@mod.Version</MudText>
                                             @if (upd is not null)
                                             {
                                                 @if (upd.Status == "update")
                                                 {
-                                                    <MudChip T="string" Size="Size.Small" Color="Color.Warning" Variant="Variant.Filled">
-                                                        Update: @upd.LatestVersion
-                                                    </MudChip>
+                                                    string tip = !string.IsNullOrWhiteSpace(upd.FallbackSptTarget)
+                                                        ? $"Update to {upd.LatestVersion} (targets SPT {upd.FallbackSptTarget})"
+                                                        : (!string.IsNullOrWhiteSpace(upd.Reason)
+                                                            ? $"Update to {upd.LatestVersion}: {upd.Reason}"
+                                                            : $"Click to download and install {upd.LatestVersion}");
+                                                    bool canUpdate = !string.IsNullOrWhiteSpace(upd.DownloadUrl) ||
+                                                                     (!string.IsNullOrWhiteSpace(upd.LatestVersion) && (upd.ModId > 0 || mod.ForgeId is > 0));
+                                                    if (canUpdate)
+                                                    {
+                                                        <MudTooltip Text="@tip">
+                                                            <MudButton Size="Size.Small"
+                                                                       Variant="Variant.Filled"
+                                                                       Color="Color.Warning"
+                                                                       StartIcon="@Icons.Material.Filled.Download"
+                                                                       Disabled="@_isBusy"
+                                                                       Style="text-transform:none; padding:2px 8px; min-height:24px;"
+                                                                       OnClick="@(() => ApplyForgeUpdateAsync(modId, mod, upd))">
+                                                                Update → @upd.LatestVersion
+                                                            </MudButton>
+                                                        </MudTooltip>
+                                                    }
+                                                    else
+                                                    {
+                                                        <MudChip T="string" Size="Size.Small" Color="Color.Warning" Variant="Variant.Filled">
+                                                            Update: @upd.LatestVersion
+                                                        </MudChip>
+                                                    }
                                                 }
                                                 else if (upd.Status == "up_to_date")
                                                 {
@@ -209,15 +250,63 @@
                                                 }
                                                 else if (upd.Status == "blocked")
                                                 {
-                                                    <MudChip T="string" Size="Size.Small" Color="Color.Error" Variant="Variant.Outlined">
-                                                        Blocked (@upd.LatestVersion)
-                                                    </MudChip>
+                                                    string reasonText = string.IsNullOrWhiteSpace(upd.Reason)
+                                                        ? "Forge blocked automatic update (major version, dependency, or SPT constraint)."
+                                                        : $"Forge block reason: {upd.Reason}";
+                                                    bool canOverride = !string.IsNullOrWhiteSpace(upd.LatestVersion) &&
+                                                                       (!string.IsNullOrWhiteSpace(upd.DownloadUrl) || upd.ModId > 0 || mod.ForgeId is > 0);
+                                                    if (_pendingBlockedUpdateModId == modId && canOverride)
+                                                    {
+                                                        <MudStack Spacing="1">
+                                                            <MudText Typo="Typo.caption" Color="Color.Error">@reasonText</MudText>
+                                                            <MudStack Row="true" Spacing="1">
+                                                                <MudButton Size="Size.Small"
+                                                                           Variant="Variant.Filled"
+                                                                           Color="Color.Error"
+                                                                           StartIcon="@Icons.Material.Filled.Download"
+                                                                           Disabled="@_isBusy"
+                                                                           Style="text-transform:none; padding:2px 8px; min-height:24px;"
+                                                                           OnClick="@(() => ApplyForgeUpdateAsync(modId, mod, upd))">
+                                                                    Update → @upd.LatestVersion
+                                                                </MudButton>
+                                                                <MudButton Size="Size.Small"
+                                                                           Variant="Variant.Text"
+                                                                           Disabled="@_isBusy"
+                                                                           OnClick="@(() => _pendingBlockedUpdateModId = null)">
+                                                                    Cancel
+                                                                </MudButton>
+                                                            </MudStack>
+                                                        </MudStack>
+                                                    }
+                                                    else
+                                                    {
+                                                        string blockedTip = canOverride
+                                                            ? $"{reasonText} Click to update anyway."
+                                                            : reasonText;
+                                                        <MudTooltip Text="@blockedTip">
+                                                            <MudChip T="string"
+                                                                     Size="Size.Small"
+                                                                     Color="Color.Error"
+                                                                     Variant="Variant.Outlined"
+                                                                     Disabled="@(_isBusy || !canOverride)"
+                                                                     OnClick="@(() => { if (canOverride) _pendingBlockedUpdateModId = modId; })">
+                                                                Blocked (@upd.LatestVersion)
+                                                            </MudChip>
+                                                        </MudTooltip>
+                                                        @if (!string.IsNullOrWhiteSpace(upd.Reason))
+                                                        {
+                                                            <MudText Typo="Typo.caption" Color="Color.Secondary">@upd.Reason</MudText>
+                                                        }
+                                                    }
                                                 }
                                                 else
                                                 {
-                                                    <MudChip T="string" Size="Size.Small" Color="Color.Default" Variant="Variant.Outlined">
-                                                        @upd.Status
-                                                    </MudChip>
+                                                    string otherTip = string.IsNullOrWhiteSpace(upd.Reason) ? upd.Status : upd.Reason;
+                                                    <MudTooltip Text="@otherTip">
+                                                        <MudChip T="string" Size="Size.Small" Color="Color.Default" Variant="Variant.Outlined">
+                                                            @upd.Status
+                                                        </MudChip>
+                                                    </MudTooltip>
                                                 }
                                             }
                                         </MudStack>
@@ -282,19 +371,6 @@
                                     </MudTd>
 
                                     <MudTd DataLabel="Actions" Style="text-align:right; white-space:nowrap">
-                                        @if (upd is { Status: "update" } && !string.IsNullOrWhiteSpace(upd.DownloadUrl))
-                                        {
-                                            <MudButton Size="Size.Small"
-                                                       Variant="Variant.Filled"
-                                                       Color="Color.Warning"
-                                                       StartIcon="@Icons.Material.Filled.Download"
-                                                       Disabled="@_isBusy"
-                                                       Class="mr-2"
-                                                       OnClick="@(() => ApplyForgeUpdateAsync(modId, mod, upd))">
-                                                Update
-                                            </MudButton>
-                                        }
-
                                         @if (_pendingDeleteModId == modId)
                                         {
                                             <MudButton Size="Size.Small"
@@ -427,8 +503,8 @@
                                     <MudStack Spacing="3">
                                         <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
                                             <MudTextField @bind-Value="_forgeInput"
-                                                          Label="Forge URL or Mod ID"
-                                                          Placeholder="https://sp-mod.com/mod/2441/... or 2441"
+                                                          Label="Forge URL (Mod or Addon) or Mod ID"
+                                                          Placeholder="https://sp-mod.com/mod/3312/... , /addon/243/... , or 3312"
                                                           Variant="Variant.Outlined"
                                                           Margin="Margin.Dense"
                                                           FullWidth="true" />
@@ -444,9 +520,17 @@
                                         {
                                             <MudDivider />
                                             <MudStack Spacing="2">
-                                                <MudLink Href="@_forgeLookup.DetailUrl" Target="_blank" Typo="Typo.subtitle1" Color="Color.Primary">
-                                                    @_forgeLookup.Name (#@_forgeLookup.Id)
-                                                </MudLink>
+                                                <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="1">
+                                                    <MudLink Href="@_forgeLookup.DetailUrl" Target="_blank" Typo="Typo.subtitle1" Color="Color.Primary">
+                                                        @_forgeLookup.Name (@(_forgeLookup.IsAddon ? $"addon-{_forgeLookup.Id}" : $"#{_forgeLookup.Id}"))
+                                                    </MudLink>
+                                                    @if (_forgeLookup.IsAddon)
+                                                    {
+                                                        <MudChip T="string" Size="Size.Small" Color="Color.Info" Variant="Variant.Outlined" Style="margin:0; height:20px;">
+                                                            Addon
+                                                        </MudChip>
+                                                    }
+                                                </MudStack>
                                                 @if (!string.IsNullOrWhiteSpace(_forgeLookup.Description))
                                                 {
                                                     <MudText Typo="Typo.body2" Color="Color.Secondary">@_forgeLookup.Description</MudText>
@@ -484,8 +568,66 @@
                                                            StartIcon="@Icons.Material.Filled.Download"
                                                            Disabled="@(_isBusy || string.IsNullOrWhiteSpace(_forgeSelectedVersion))"
                                                            OnClick="InstallForgeModAsync">
-                                                    Download &amp; Install
+                                                    @(_forgeLookup.IsAddon ? "Download & Install Addon" : "Download & Install")
                                                 </MudButton>
+
+                                                @if (_forgeAddons.Count > 0)
+                                                {
+                                                    <MudDivider Class="my-2" />
+                                                    <MudText Typo="Typo.subtitle2">Available Addons (@_forgeAddons.Count)</MudText>
+                                                    <MudStack Spacing="2">
+                                                        @foreach (var addon in _forgeAddons)
+                                                        {
+                                                            var latestAddon = addon.Versions.FirstOrDefault();
+                                                            bool addonInstalled = _manifest.Mods.TryGetValue(addon.CanonicalModId, out var installedAddon);
+                                                            <MudPaper Elevation="0" Class="pa-3" Style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px;">
+                                                                <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Spacing="2">
+                                                                    <MudStack Spacing="0">
+                                                                        <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="1">
+                                                                            <MudLink Href="@addon.DetailUrl" Target="_blank" Typo="Typo.subtitle2" Color="Color.Primary">
+                                                                                @addon.Name
+                                                                            </MudLink>
+                                                                            @if (latestAddon is not null)
+                                                                            {
+                                                                                <MudText Typo="Typo.caption" Color="Color.Secondary">v@latestAddon.Version</MudText>
+                                                                            }
+                                                                            @if (addonInstalled)
+                                                                            {
+                                                                                <MudChip T="string" Size="Size.Small" Color="Color.Success" Variant="Variant.Outlined" Style="margin:0; height:20px;">
+                                                                                    Installed (@installedAddon!.Version)
+                                                                                </MudChip>
+                                                                            }
+                                                                        </MudStack>
+                                                                        @if (!string.IsNullOrWhiteSpace(addon.Description))
+                                                                        {
+                                                                            <MudText Typo="Typo.caption" Color="Color.Secondary">@addon.Description</MudText>
+                                                                        }
+                                                                    </MudStack>
+                                                                    <MudStack Row="true" Spacing="1" Style="white-space:nowrap;">
+                                                                        <MudButton Size="Size.Small"
+                                                                                   Variant="Variant.Outlined"
+                                                                                   Color="Color.Default"
+                                                                                   Disabled="@_isBusy"
+                                                                                   OnClick="@(() => SelectForgeAddon(addon))">
+                                                                            Select
+                                                                        </MudButton>
+                                                                        @if (latestAddon is not null && !string.IsNullOrWhiteSpace(latestAddon.DownloadUrl))
+                                                                        {
+                                                                            <MudButton Size="Size.Small"
+                                                                                       Variant="Variant.Filled"
+                                                                                       Color="Color.Info"
+                                                                                       StartIcon="@Icons.Material.Filled.Download"
+                                                                                       Disabled="@_isBusy"
+                                                                                       OnClick="@(() => InstallForgeItemAsync(addon, latestAddon))">
+                                                                                @(addonInstalled ? "Update" : "Install")
+                                                                            </MudButton>
+                                                                        }
+                                                                    </MudStack>
+                                                                </MudStack>
+                                                            </MudPaper>
+                                                        }
+                                                    </MudStack>
+                                                }
                                             </MudStack>
                                         }
                                     </MudStack>
@@ -660,6 +802,116 @@
                                 </MudStack>
                             </MudCardContent>
                         </MudCard>
+
+                        <MudCard Elevation="0" Class="spt-card">
+                            <MudCardHeader>
+                                <CardHeaderContent>
+                                    <MudText Typo="Typo.h6">Backup &amp; Restore</MudText>
+                                </CardHeaderContent>
+                            </MudCardHeader>
+                            <MudCardContent>
+                                <MudStack Spacing="3">
+                                    <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
+                                        <MudText Typo="Typo.body2" Color="Color.Secondary">
+                                            Export your mod list, versions, Forge addons, Sync Types, Headless flags, Config Policies, and server options
+                                            to migrate or restore onto another SPT server.
+                                        </MudText>
+                                        <MudButton Variant="Variant.Outlined"
+                                                   Color="Color.Primary"
+                                                   StartIcon="@Icons.Material.Filled.Download"
+                                                   Disabled="@_isBusy"
+                                                   Href="/ebifetch/admin/export"
+                                                   Target="_blank">
+                                            Export Config (.json)
+                                        </MudButton>
+                                    </MudStack>
+
+                                    <MudDivider />
+
+                                    <MudStack Spacing="2">
+                                        <MudText Typo="Typo.subtitle2">Import Config</MudText>
+                                        <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                            Select an exported <code>ebifetch-config-*.json</code> (or raw <code>manifest.json</code>) to restore
+                                            options and sequentially download &amp; install all Forge mods and addons.
+                                        </MudText>
+                                        <InputFile OnChange="OnImportFileSelectedAsync" accept=".json" disabled="@_isBusy" style="color:#f8fafc;" />
+
+                                        @if (_importPreview is not null)
+                                        {
+                                            var manualMods = _importPreview.Mods.Where(m => !TryResolveImportForgeResource(m, out _, out _)).ToList();
+                                            int forgeCount = _importPreview.Mods.Count - manualMods.Count;
+                                            <MudAlert Severity="Severity.Info" Variant="Variant.Outlined" Dense="true">
+                                                <strong>@_importFileName:</strong> @_importPreview.Mods.Count mod(s)
+                                                (@forgeCount from Forge, @manualMods.Count manual) &middot;
+                                                Strict Pruning: <strong>@(_importPreview.StrictPruning ? "On" : "Off")</strong> &middot;
+                                                Sync Server Mods: <strong>@(_importPreview.SyncServerModsToClients ? "On" : "Off")</strong>
+                                            </MudAlert>
+
+                                            @if (manualMods.Count > 0)
+                                            {
+                                                <MudAlert Severity="Severity.Warning" Variant="Variant.Outlined" Dense="true">
+                                                    <strong>Manual upload required (@manualMods.Count):</strong>
+                                                    @string.Join(", ", manualMods.Select(m => $"{m.Name} ({m.Version})")) — these have no Forge ID/URL and will be skipped.
+                                                </MudAlert>
+                                            }
+
+                                            <MudCheckBox T="bool"
+                                                         @bind-Value="_importSkipExisting"
+                                                         Color="Color.Primary"
+                                                         Dense="true"
+                                                         Disabled="@_isBusy"
+                                                         Label="Skip mods already installed at the same version (still applies Sync Type, Headless, and Config Policy)" />
+
+                                            <MudStack Row="true" Spacing="2">
+                                                <MudButton Variant="Variant.Filled"
+                                                           Color="Color.Success"
+                                                           StartIcon="@Icons.Material.Filled.Restore"
+                                                           Disabled="@_isBusy"
+                                                           OnClick="RunConfigImportAsync">
+                                                    Start Import
+                                                </MudButton>
+                                                <MudButton Variant="Variant.Text"
+                                                           Disabled="@_isBusy"
+                                                           OnClick="ClearImportPreview">
+                                                    Clear
+                                                </MudButton>
+                                            </MudStack>
+                                        }
+
+                                        @if (_importResults.Count > 0)
+                                        {
+                                            <div style="max-height: 320px; overflow-y: auto; border: 1px solid rgba(255,255,255,0.08); border-radius: 4px;">
+                                                <MudSimpleTable Dense="true" Hover="true" FixedHeader="true" Elevation="0">
+                                                    <thead>
+                                                        <tr>
+                                                            <th>Mod</th>
+                                                            <th style="width: 110px;">Version</th>
+                                                            <th style="width: 145px;">Status</th>
+                                                            <th>Details</th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody>
+                                                        @foreach (var item in _importResults)
+                                                        {
+                                                            <tr>
+                                                                <td>@item.Name <MudText Inline="true" Typo="Typo.caption" Color="Color.Secondary">(@item.ModId)</MudText></td>
+                                                                <td>@item.Version</td>
+                                                                <td>
+                                                                    <MudChip T="string" Size="Size.Small" Color="@item.Color" Variant="Variant.Outlined" Style="margin:0; height:20px;">
+                                                                        @item.Status
+                                                                    </MudChip>
+                                                                </td>
+                                                                <td><MudText Typo="Typo.caption" Color="Color.Secondary">@item.Detail</MudText></td>
+                                                            </tr>
+                                                        }
+                                                    </tbody>
+                                                </MudSimpleTable>
+                                            </div>
+                                        }
+                                    </MudStack>
+                                </MudStack>
+                            </MudCardContent>
+                        </MudCard>
                     </MudStack>
                 </MudTabPanel>
             </MudTabs>
@@ -682,10 +934,12 @@
     private string _busyDetail = string.Empty;
     private double? _busyPercent;
     private string? _pendingDeleteModId;
+    private string? _pendingBlockedUpdateModId;
 
     // Forge install state
     private string _forgeInput = string.Empty;
     private ForgeModInfo? _forgeLookup;
+    private IReadOnlyList<ForgeModInfo> _forgeAddons = [];
     private string _forgeSelectedVersion = string.Empty;
     private string _forgeTier = ModTiers.Enforced;
     private bool _forgeSyncToHeadless;
@@ -707,6 +961,14 @@
     private IReadOnlyList<LogBatchInfo> _logBatches = [];
     private string? _logPreviewTitle;
     private string _logPreviewBody = string.Empty;
+
+    // Config backup/restore state
+    private const long MaxImportFileBytes = 10 * 1024 * 1024; // 10 MiB (also supports raw manifest.json)
+    private ServerConfigExport? _importPreview;
+    private string _importFileName = string.Empty;
+    private bool _importSkipExisting = true;
+    private CancellationTokenSource? _importCts;
+    private List<ImportRowResult> _importResults = [];
 
     private IEnumerable<KeyValuePair<string, ModEntry>> FilteredMods =>
         _manifest.Mods
@@ -732,9 +994,14 @@
     {
         await RunBusyAsync("Checking Forge for updates...", async () =>
         {
+            _pendingBlockedUpdateModId = null;
             _updates = await ForgeClient.CheckUpdatesAsync(_manifest.Mods, _sptVersion, forceRefresh: force);
             int avail = _updates.Values.Count(u => u.Status == "update");
-            Snackbar.Add($"Checked {_updates.Count} Forge-linked mod(s): {avail} update(s) available.", Severity.Info);
+            int blocked = _updates.Values.Count(u => u.Status == "blocked");
+            string summary = blocked > 0
+                ? $"Checked {_updates.Count} Forge-linked mod(s): {avail} update(s), {blocked} blocked."
+                : $"Checked {_updates.Count} Forge-linked mod(s): {avail} update(s) available.";
+            Snackbar.Add(summary, Severity.Info);
         });
     }
 
@@ -793,10 +1060,41 @@
 
     private async Task ApplyForgeUpdateAsync(string modId, ModEntry existing, ForgeUpdateStatus update)
     {
+        _pendingBlockedUpdateModId = null;
         await RunBusyAsync($"Downloading {existing.Name} {update.LatestVersion}...", async () =>
         {
+            string downloadUrl = update.DownloadUrl;
+            string detailUrl = update.DetailUrl;
+            bool isAddon = ForgeClient.TryParseAddonId(existing.ForgeUrl, out int addonId) ||
+                           ForgeClient.TryParseAddonId(modId, out addonId);
+            if (string.IsNullOrWhiteSpace(downloadUrl))
+            {
+                int resourceId = isAddon ? addonId : (existing.ForgeId ?? update.ModId);
+                if (resourceId <= 0)
+                {
+                    throw new InvalidOperationException($"Cannot resolve download URL for '{existing.Name}': missing Forge ID.");
+                }
+
+                var info = isAddon
+                    ? await ForgeClient.GetAddonAsync(resourceId)
+                    : await ForgeClient.GetModAsync(resourceId);
+                var matched = info.Versions.FirstOrDefault(v =>
+                    v.Version.Equals(update.LatestVersion, StringComparison.OrdinalIgnoreCase))
+                    ?? info.Versions.FirstOrDefault();
+                if (matched is null || string.IsNullOrWhiteSpace(matched.DownloadUrl))
+                {
+                    throw new InvalidOperationException($"Forge did not return a download URL for {existing.Name} {update.LatestVersion}.");
+                }
+
+                downloadUrl = matched.DownloadUrl;
+                if (string.IsNullOrWhiteSpace(detailUrl))
+                {
+                    detailUrl = info.DetailUrl;
+                }
+            }
+
             string archivePath = await ForgeClient.DownloadArchiveAsync(
-                update.DownloadUrl, Paths.StagingRoot, progress: CreateDownloadProgress($"Downloading {existing.Name} {update.LatestVersion}..."));
+                downloadUrl, Paths.StagingRoot, progress: CreateDownloadProgress($"Downloading {existing.Name} {update.LatestVersion}..."));
             string? dlDir = Path.GetDirectoryName(archivePath);
             try
             {
@@ -807,8 +1105,8 @@
                     Tier = existing.Tier,
                     SyncToHeadless = existing.SyncToHeadless,
                     Version = update.LatestVersion,
-                    ForgeId = existing.ForgeId ?? (update.ModId > 0 ? update.ModId : null),
-                    ForgeUrl = existing.ForgeUrl ?? update.DetailUrl,
+                    ForgeId = isAddon ? null : (existing.ForgeId ?? (update.ModId > 0 ? update.ModId : null)),
+                    ForgeUrl = existing.ForgeUrl ?? detailUrl,
                     Description = existing.Description,
                     ConfigPolicy = existing.ConfigPolicy
                 }, progress: CreateInstallProgress());
@@ -851,58 +1149,86 @@
 
     private async Task LookupForgeModAsync()
     {
-        if (!ForgeClient.TryParseModId(_forgeInput, out int forgeId))
+        if (!ForgeClient.TryParseForgeResource(_forgeInput, out int resourceId, out bool isAddon))
         {
-            Snackbar.Add("Enter a valid sp-mod.com URL or numeric Forge Mod ID.", Severity.Warning);
+            Snackbar.Add("Enter a valid sp-mod.com mod/addon URL or numeric Forge Mod ID.", Severity.Warning);
             return;
         }
 
-        await RunBusyAsync($"Looking up Forge mod #{forgeId}...", async () =>
+        string label = isAddon ? $"Forge addon #{resourceId}" : $"Forge mod #{resourceId}";
+        await RunBusyAsync($"Looking up {label}...", async () =>
         {
-            _forgeLookup = await ForgeClient.GetModAsync(forgeId);
+            _forgeAddons = [];
+            _forgeLookup = isAddon
+                ? await ForgeClient.GetAddonAsync(resourceId)
+                : await ForgeClient.GetModAsync(resourceId);
             _forgeSelectedVersion = _forgeLookup.Versions.FirstOrDefault()?.Version ?? string.Empty;
+
+            if (!isAddon)
+            {
+                try
+                {
+                    _forgeAddons = await ForgeClient.GetAddonsForModAsync(resourceId);
+                }
+                catch
+                {
+                    // Addon discovery is best-effort and must not block base mod installation.
+                    _forgeAddons = [];
+                }
+            }
         });
     }
 
-    private async Task InstallForgeModAsync()
+    private void SelectForgeAddon(ForgeModInfo addon)
+    {
+        _forgeLookup = addon;
+        _forgeAddons = [];
+        _forgeSelectedVersion = addon.Versions.FirstOrDefault()?.Version ?? string.Empty;
+    }
+
+    private Task InstallForgeModAsync()
     {
         if (_forgeLookup is null)
         {
-            return;
+            return Task.CompletedTask;
         }
 
         var selected = _forgeLookup.Versions.FirstOrDefault(v => v.Version == _forgeSelectedVersion);
         if (selected is null || string.IsNullOrWhiteSpace(selected.DownloadUrl))
         {
             Snackbar.Add("Selected Forge version has no download URL.", Severity.Error);
-            return;
+            return Task.CompletedTask;
         }
 
-        await RunBusyAsync($"Downloading {_forgeLookup.Name} {selected.Version}...", async () =>
+        return InstallForgeItemAsync(_forgeLookup, selected);
+    }
+
+    private async Task InstallForgeItemAsync(ForgeModInfo item, ForgeModVersion selected)
+    {
+        await RunBusyAsync($"Downloading {item.Name} {selected.Version}...", async () =>
         {
             string archivePath = await ForgeClient.DownloadArchiveAsync(
-                selected.DownloadUrl, Paths.StagingRoot, progress: CreateDownloadProgress($"Downloading {_forgeLookup.Name} {selected.Version}..."));
+                selected.DownloadUrl, Paths.StagingRoot, progress: CreateDownloadProgress($"Downloading {item.Name} {selected.Version}..."));
             string? dlDir = Path.GetDirectoryName(archivePath);
             try
             {
-                string canonicalId = _forgeLookup.Id.ToString();
                 var result = await Installer.InstallOrUpdateFromArchiveAsync(archivePath, new ModInstallRequest
                 {
-                    ModId = canonicalId,
-                    Name = _forgeLookup.Name,
+                    ModId = item.CanonicalModId,
+                    Name = item.Name,
                     Tier = _forgeTier,
                     SyncToHeadless = _forgeTier == ModTiers.Enforced && _forgeSyncToHeadless,
                     Version = selected.Version,
-                    ForgeId = _forgeLookup.Id,
-                    ForgeUrl = _forgeLookup.DetailUrl,
-                    Description = _forgeLookup.Description,
+                    ForgeId = item.IsAddon ? null : item.Id,
+                    ForgeUrl = item.DetailUrl,
+                    Description = item.Description,
                     ConfigPolicy = _forgeConfigPolicy
                 }, progress: CreateInstallProgress());
 
                 ForgeClient.InvalidateUpdateCache();
                 _manifest = ManifestStore.GetSnapshot();
                 Snackbar.Add(
-                    $"Installed {_forgeLookup.Name} {selected.Version} ({result.AddedOrUpdatedCount} files, {result.DiscardedClutterCount} clutter discarded).",
+                    $"Installed {item.Name} {selected.Version} ({result.AddedOrUpdatedCount} files, {result.DiscardedClutterCount} clutter discarded).",
                     Severity.Success);
             }
             finally
@@ -1019,10 +1345,10 @@
             _ = InvokeAsync(StateHasChanged);
         });
 
-    private IProgress<ModInstallProgress> CreateInstallProgress() =>
+    private IProgress<ModInstallProgress> CreateInstallProgress(string? prefix = null) =>
         new Progress<ModInstallProgress>(p =>
         {
-            _busyMessage = p.Phase;
+            _busyMessage = string.IsNullOrEmpty(prefix) ? p.Phase : $"{prefix} — {p.Phase}";
             if (p.Total > 0)
             {
                 _busyPercent = Math.Clamp(p.Completed * 100.0 / p.Total, 0, 100);
@@ -1132,6 +1458,246 @@
         }
         return $"{value:0.##} {units[idx]}";
     }
+
+    private async Task OnImportFileSelectedAsync(InputFileChangeEventArgs e)
+    {
+        _importResults = [];
+        var file = e.File;
+        if (file is null)
+        {
+            return;
+        }
+
+        try
+        {
+            using var stream = file.OpenReadStream(MaxImportFileBytes);
+            using var reader = new StreamReader(stream);
+            string json = await reader.ReadToEndAsync();
+            _importPreview = ServerConfigExport.Parse(json);
+            _importFileName = file.Name;
+            Snackbar.Add($"Loaded '{file.Name}' ({_importPreview.Mods.Count} mod(s)).", Severity.Info);
+        }
+        catch (Exception ex)
+        {
+            _importPreview = null;
+            _importFileName = string.Empty;
+            Snackbar.Add($"Could not read config export: {ex.Message}", Severity.Error);
+        }
+    }
+
+    private void ClearImportPreview()
+    {
+        _importPreview = null;
+        _importFileName = string.Empty;
+        _importResults = [];
+    }
+
+    private void CancelConfigImport()
+    {
+        _importCts?.Cancel();
+        Snackbar.Add("Cancelling import...", Severity.Warning);
+    }
+
+    private static bool TryResolveImportForgeResource(ExportedModEntry entry, out int resourceId, out bool isAddon)
+    {
+        if (entry.IsAddon ||
+            ForgeClient.TryParseAddonId(entry.ForgeUrl, out _) ||
+            ForgeClient.TryParseAddonId(entry.ModId, out _))
+        {
+            isAddon = true;
+            if (ForgeClient.TryParseAddonId(entry.ForgeUrl, out resourceId) ||
+                ForgeClient.TryParseAddonId(entry.ModId, out resourceId))
+            {
+                return true;
+            }
+
+            resourceId = 0;
+            return false;
+        }
+
+        isAddon = false;
+        if (entry.ForgeId is > 0)
+        {
+            resourceId = entry.ForgeId.Value;
+            return true;
+        }
+
+        if (ForgeClient.TryParseModId(entry.ForgeUrl, out resourceId) ||
+            ForgeClient.TryParseModId(entry.ModId, out resourceId))
+        {
+            return true;
+        }
+
+        resourceId = 0;
+        return false;
+    }
+
+    private async Task RunConfigImportAsync()
+    {
+        if (_importPreview is null)
+        {
+            return;
+        }
+
+        var snapshotToImport = _importPreview;
+        _importResults = [];
+        _importCts = new CancellationTokenSource();
+        var ct = _importCts.Token;
+
+        int installed = 0;
+        int synced = 0;
+        int manual = 0;
+        int failed = 0;
+
+        await RunBusyAsync("Applying server sync options...", async () =>
+        {
+            try
+            {
+                _manifest = await ManifestStore.SetStrictPruningAsync(snapshotToImport.StrictPruning, ct);
+                _manifest = await ManifestStore.SetSyncServerModsToClientsAsync(snapshotToImport.SyncServerModsToClients, ct);
+
+                var ordered = snapshotToImport.Mods
+                    .OrderBy(m => m.IsAddon || ForgeClient.TryParseAddonId(m.ForgeUrl, out _) || ForgeClient.TryParseAddonId(m.ModId, out _) ? 1 : 0)
+                    .ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                int total = ordered.Count;
+                for (int i = 0; i < total; i++)
+                {
+                    var m = ordered[i];
+                    if (ct.IsCancellationRequested)
+                    {
+                        _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Cancelled", Color.Default, "Import cancelled by user."));
+                        continue;
+                    }
+
+                    string normTier = string.Equals(m.Tier, ModTiers.Headless, StringComparison.OrdinalIgnoreCase)
+                        ? ModTiers.Enforced
+                        : (ModTiers.IsValid(m.Tier) ? m.Tier : ModTiers.Enforced);
+                    bool normHeadless = normTier == ModTiers.Enforced &&
+                                        (m.SyncToHeadless || string.Equals(m.Tier, ModTiers.Headless, StringComparison.OrdinalIgnoreCase));
+                    string normPolicy = ConfigPolicies.IsValid(m.ConfigPolicy) ? m.ConfigPolicy : ConfigPolicies.SeedIfMissing;
+
+                    if (_importSkipExisting &&
+                        _manifest.Mods.TryGetValue(m.ModId, out var existing) &&
+                        string.Equals(existing.Version, m.Version, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!string.Equals(existing.Tier, normTier, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _manifest = await ManifestStore.SetModTierAsync(m.ModId, normTier, ct);
+                        }
+                        if (existing.SyncToHeadless != normHeadless && normTier == ModTiers.Enforced)
+                        {
+                            _manifest = await ManifestStore.SetSyncToHeadlessAsync(m.ModId, normHeadless, ct);
+                        }
+                        if (!string.Equals(existing.ConfigPolicy, normPolicy, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _manifest = await ManifestStore.SetConfigPolicyAsync(m.ModId, normPolicy, ct);
+                        }
+
+                        synced++;
+                        _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Synced", Color.Info, "Already installed; settings updated."));
+                        StateHasChanged();
+                        continue;
+                    }
+
+                    if (!TryResolveImportForgeResource(m, out int resourceId, out bool isAddon))
+                    {
+                        manual++;
+                        _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Manual", Color.Warning, "No Forge ID/URL — upload archive manually."));
+                        StateHasChanged();
+                        continue;
+                    }
+
+                    string stepPrefix = $"[{i + 1}/{total}] {m.Name}";
+                    string? dlDir = null;
+                    try
+                    {
+                        _busyMessage = $"{stepPrefix} — Looking up on Forge...";
+                        _busyPercent = null;
+                        _busyDetail = string.Empty;
+                        StateHasChanged();
+
+                        var info = isAddon
+                            ? await ForgeClient.GetAddonAsync(resourceId, ct)
+                            : await ForgeClient.GetModAsync(resourceId, ct);
+
+                        var matched = info.Versions.FirstOrDefault(v =>
+                            v.Version.Equals(m.Version, StringComparison.OrdinalIgnoreCase));
+                        bool usedFallbackVersion = matched is null;
+                        matched ??= info.Versions.FirstOrDefault();
+
+                        if (matched is null || string.IsNullOrWhiteSpace(matched.DownloadUrl))
+                        {
+                            failed++;
+                            _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Failed", Color.Error, "No downloadable version found on Forge."));
+                            StateHasChanged();
+                            continue;
+                        }
+
+                        string archivePath = await ForgeClient.DownloadArchiveAsync(
+                            matched.DownloadUrl,
+                            Paths.StagingRoot,
+                            cancellationToken: ct,
+                            progress: CreateDownloadProgress($"{stepPrefix} — Downloading {matched.Version}..."));
+                        dlDir = Path.GetDirectoryName(archivePath);
+
+                        string canonicalId = string.IsNullOrWhiteSpace(m.ModId) ? info.CanonicalModId : m.ModId;
+                        var res = await Installer.InstallOrUpdateFromArchiveAsync(archivePath, new ModInstallRequest
+                        {
+                            ModId = canonicalId,
+                            Name = string.IsNullOrWhiteSpace(m.Name) ? info.Name : m.Name,
+                            Tier = normTier,
+                            SyncToHeadless = normHeadless,
+                            Version = matched.Version,
+                            ForgeId = isAddon ? null : info.Id,
+                            ForgeUrl = string.IsNullOrWhiteSpace(m.ForgeUrl) ? info.DetailUrl : m.ForgeUrl,
+                            Description = string.IsNullOrWhiteSpace(m.Description) ? info.Description : m.Description,
+                            ConfigPolicy = normPolicy
+                        }, ct, CreateInstallProgress(stepPrefix));
+
+                        _manifest = ManifestStore.GetSnapshot();
+                        installed++;
+                        string detail = usedFallbackVersion
+                            ? $"Exported v{m.Version} unavailable; installed v{matched.Version} ({res.AddedOrUpdatedCount} files)."
+                            : $"Installed ({res.AddedOrUpdatedCount} files).";
+                        _importResults.Add(new ImportRowResult(canonicalId, m.Name, matched.Version, "Installed", Color.Success, detail));
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Cancelled", Color.Default, "Import cancelled by user."));
+                    }
+                    catch (Exception ex)
+                    {
+                        failed++;
+                        _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Failed", Color.Error, ex.Message));
+                    }
+                    finally
+                    {
+                        if (!string.IsNullOrEmpty(dlDir))
+                        {
+                            try { Directory.Delete(dlDir, recursive: true); } catch { /* ignore */ }
+                        }
+                        StateHasChanged();
+                    }
+                }
+
+                ForgeClient.InvalidateUpdateCache();
+                _manifest = ManifestStore.GetSnapshot();
+                Severity sev = failed > 0 ? Severity.Warning : Severity.Success;
+                Snackbar.Add(
+                    $"Import finished: {installed} installed, {synced} already up to date, {manual} manual, {failed} failed.",
+                    sev);
+            }
+            finally
+            {
+                _importCts?.Dispose();
+                _importCts = null;
+            }
+        });
+    }
+
+    private sealed record ImportRowResult(string ModId, string Name, string Version, string Status, Color Color, string Detail);
 
     private sealed record UploadJsResult(bool Ok, string Message);
 }

@@ -154,6 +154,165 @@ public sealed class ForgeClientTests
     }
 
     [Fact]
+    public async Task CheckUpdates_PopulatesBlockedReasonAndDownloadUrl()
+    {
+        const string updatesJson = """
+        {
+          "success": true,
+          "data": {
+            "updates": [],
+            "up_to_date": [],
+            "blocked_updates": [
+              {
+                "current_version": { "mod_id": 500, "name": "ModA", "slug": "mod-a", "version": "1.0.0" },
+                "latest_version": { "version": "2.0.0", "link": "https://sp-mod.com/dl/500/2.0.0" },
+                "block_reason": "major_version_change"
+              },
+              {
+                "current_version": { "mod_id": 501, "name": "ModB", "slug": "mod-b", "version": "1.0.0" },
+                "latest_version": { "version": "1.5.0" },
+                "block_reason": "dependency_conflict"
+              }
+            ],
+            "incompatible_with_spt": []
+          }
+        }
+        """;
+
+        using var http = new HttpClient(new StubHttpHandler(_ => JsonResponse(updatesJson)));
+        using var client = new ForgeClient(
+            "https://sp-mod.com/api/v0", "https://sp-mod.com", http, http, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
+
+        var mods = new Dictionary<string, ModEntry>
+        {
+            ["500"] = new() { Name = "ModA", ForgeId = 500, Version = "1.0.0" },
+            ["501"] = new() { Name = "ModB", ForgeId = 501, Version = "1.0.0" }
+        };
+
+        var result = await client.CheckUpdatesAsync(mods, "4.0.0");
+
+        Assert.Equal("blocked", result["500"].Status);
+        Assert.Equal("2.0.0", result["500"].LatestVersion);
+        Assert.Equal("https://sp-mod.com/dl/500/2.0.0", result["500"].DownloadUrl);
+        Assert.Equal("major_version_change", result["500"].Reason);
+
+        Assert.Equal("blocked", result["501"].Status);
+        Assert.Equal("1.5.0", result["501"].LatestVersion);
+        Assert.Equal("https://sp-mod.com/mod/download/501/mod-b/1.5.0", result["501"].DownloadUrl);
+        Assert.Equal("dependency_conflict", result["501"].Reason);
+    }
+
+    [Fact]
+    public async Task AddonParsing_Lookup_Discovery_AndUpdateCheck()
+    {
+        Assert.True(ForgeClient.TryParseForgeResource("https://sp-mod.com/addon/243/bot-traversal-fikasync", out int id1, out bool isAddon1));
+        Assert.Equal(243, id1);
+        Assert.True(isAddon1);
+
+        Assert.True(ForgeClient.TryParseForgeResource("addon-243", out int id2, out bool isAddon2));
+        Assert.Equal(243, id2);
+        Assert.True(isAddon2);
+
+        Assert.True(ForgeClient.TryParseForgeResource("https://sp-mod.com/mod/3312/bot-traversal", out int id3, out bool isAddon3));
+        Assert.Equal(3312, id3);
+        Assert.False(isAddon3);
+
+        const string addonJson = """
+        {
+          "success": true,
+          "data": {
+            "id": 243,
+            "mod_id": 3312,
+            "name": "Bot Traversal FikaSync",
+            "slug": "bot-traversal-fikasync",
+            "teaser": "For Fika and Headless users.",
+            "detail_url": "https://sp-mod.com/addon/243/bot-traversal-fikasync",
+            "versions": [
+              {
+                "id": 512,
+                "version": "2.0.1",
+                "link": "https://sp-mod.com/addon/download/243/bot-traversal-fikasync/2.0.1",
+                "content_length": 4324,
+                "mod_version_constraint": "~2.0.1"
+              }
+            ]
+          }
+        }
+        """;
+
+        const string addonsListJson = """
+        {
+          "success": true,
+          "data": [
+            {
+              "id": 243,
+              "mod_id": 3312,
+              "name": "Bot Traversal FikaSync",
+              "slug": "bot-traversal-fikasync",
+              "teaser": "For Fika and Headless users.",
+              "detail_url": "https://sp-mod.com/addon/243/bot-traversal-fikasync",
+              "versions": [
+                {
+                  "id": 512,
+                  "version": "2.0.1",
+                  "link": "https://sp-mod.com/addon/download/243/bot-traversal-fikasync/2.0.1",
+                  "content_length": 4324,
+                  "mod_version_constraint": "~2.0.1"
+                }
+              ]
+            }
+          ]
+        }
+        """;
+
+        bool hitModsUpdates = false;
+        using var http = new HttpClient(new StubHttpHandler(req =>
+        {
+            string pq = req.RequestUri!.PathAndQuery;
+            if (pq.Contains("/mods/updates", StringComparison.Ordinal))
+            {
+                hitModsUpdates = true;
+                return JsonResponse("""{"success":true,"data":{"updates":[],"up_to_date":[],"blocked_updates":[],"incompatible_with_spt":[]}}""");
+            }
+            if (pq.Contains("/addon/243?", StringComparison.Ordinal))
+            {
+                return JsonResponse(addonJson);
+            }
+            if (pq.Contains("/addons?filter%5Bmod_id%5D=3312", StringComparison.Ordinal))
+            {
+                return JsonResponse(addonsListJson);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        using var client = new ForgeClient(
+            "https://sp-mod.com/api/v0", "https://sp-mod.com", http, http, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
+
+        var addons = await client.GetAddonsForModAsync(3312);
+        Assert.Single(addons);
+        Assert.True(addons[0].IsAddon);
+        Assert.Equal("addon-243", addons[0].CanonicalModId);
+        Assert.Equal(3312, addons[0].ParentModId);
+        Assert.Equal("Mod ~2.0.1", addons[0].Versions[0].SptVersionConstraint);
+
+        var updates = await client.CheckUpdatesAsync(new Dictionary<string, ModEntry>
+        {
+            ["addon-243"] = new()
+            {
+                Name = "Bot Traversal FikaSync",
+                Version = "2.0.0",
+                ForgeUrl = "https://sp-mod.com/addon/243/bot-traversal-fikasync"
+            }
+        }, "4.1.6");
+
+        Assert.False(hitModsUpdates); // Addons must not collide with /mods/updates mod IDs!
+        Assert.Equal("update", updates["addon-243"].Status);
+        Assert.Equal("2.0.1", updates["addon-243"].LatestVersion);
+        Assert.Equal("https://sp-mod.com/addon/download/243/bot-traversal-fikasync/2.0.1", updates["addon-243"].DownloadUrl);
+    }
+
+    [Fact]
     public async Task DownloadArchive_RejectsInsecureRemoteHttp()
     {
         using var http = new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)));

@@ -144,7 +144,7 @@ public sealed class EbiFetchHttpListener : IHttpListener
 
     private async Task HandleManifestAsync(HttpContext context, CancellationToken cancellationToken)
     {
-        var manifest = _manifestStore.GetSnapshot();
+        var manifest = await _manifestStore.RehashModifiedFilesAsync(cancellationToken);
         context.Response.Headers["X-EbiFetch-Spt-Version"] = _sptVersionProvider();
         await WriteJsonAsync(context, StatusCodes.Status200OK, manifest, cancellationToken);
     }
