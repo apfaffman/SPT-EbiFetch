@@ -194,3 +194,93 @@ func normalizePaths(items []string) []string {
 func normalizeRelPath(p string) string {
 	return strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"), "/")
 }
+
+// LauncherDefaults holds auto-discovered settings from SPT's LauncherSettings.json.
+type LauncherDefaults struct {
+	ServerUrl  string
+	ProfileId  string
+	PrefixPath string
+}
+
+type launcherSettingsFile struct {
+	Servers []struct {
+		Name      string `json:"Name"`
+		IpAddress string `json:"IpAddress"`
+		ServerId  string `json:"ServerId"`
+	} `json:"Servers"`
+	Server *struct {
+		Url string `json:"Url"`
+	} `json:"Server"`
+	PreferredProfile *struct {
+		ServerId  string `json:"ServerId"`
+		ProfileId string `json:"ProfileId"`
+	} `json:"PreferredProfile"`
+	LinuxSettings *struct {
+		PrefixPath string `json:"PrefixPath"`
+	} `json:"LinuxSettings"`
+}
+
+// ReadLauncherDefaults reads Server URL, Profile ID, and Linux Wine prefix from
+// SPT_Runtime/user/Launcher/LauncherSettings.json (or SPT/user/Launcher/LauncherSettings.json).
+func ReadLauncherDefaults(sptRoot string) LauncherDefaults {
+	var out LauncherDefaults
+	for _, serverDir := range []string{"SPT_Runtime", "SPT"} {
+		settingsPath := filepath.Join(sptRoot, serverDir, "user", "Launcher", "LauncherSettings.json")
+		raw, err := os.ReadFile(settingsPath)
+		if err != nil {
+			continue
+		}
+
+		var cfg launcherSettingsFile
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			continue
+		}
+
+		var preferredServerID string
+		if cfg.PreferredProfile != nil {
+			out.ProfileId = strings.TrimSpace(cfg.PreferredProfile.ProfileId)
+			preferredServerID = strings.TrimSpace(cfg.PreferredProfile.ServerId)
+		}
+
+		if cfg.LinuxSettings != nil {
+			out.PrefixPath = strings.TrimSpace(cfg.LinuxSettings.PrefixPath)
+		}
+
+		var rawAddr string
+		if preferredServerID != "" {
+			for _, srv := range cfg.Servers {
+				if strings.TrimSpace(srv.ServerId) == preferredServerID && strings.TrimSpace(srv.IpAddress) != "" {
+					rawAddr = strings.TrimSpace(srv.IpAddress)
+					break
+				}
+			}
+		}
+		if rawAddr == "" && len(cfg.Servers) > 0 {
+			rawAddr = strings.TrimSpace(cfg.Servers[0].IpAddress)
+		}
+		if rawAddr == "" && cfg.Server != nil {
+			rawAddr = strings.TrimSpace(cfg.Server.Url)
+		}
+		if rawAddr == "" && out.ProfileId != "" {
+			// Local SPT launcher installs leave Servers empty when connecting to localhost.
+			rawAddr = "https://127.0.0.1:6969"
+		}
+
+		if rawAddr != "" {
+			out.ServerUrl = normalizeServerURL(rawAddr)
+		}
+		return out
+	}
+	return out
+}
+
+func normalizeServerURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "https://" + trimmed
+	}
+	return trimmed
+}

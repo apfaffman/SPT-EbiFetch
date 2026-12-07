@@ -14,6 +14,7 @@
         <p id="spt-root" class="muted">Detecting SPT folder…</p>
       </div>
       <div class="header-actions">
+        <button id="btn-upload-logs" class="btn btn-secondary">Upload Logs</button>
         <button id="btn-reload" class="btn btn-secondary">Reload Manifest</button>
         <button id="btn-sync" class="btn btn-primary">Save &amp; Sync Now</button>
       </div>
@@ -26,11 +27,11 @@
       </label>
       <label class="field">
         <span>Profile ID (for log uploads)</span>
-        <input id="profile-id" type="text" placeholder="Auto-filled on first SPT launch" />
+        <input id="profile-id" type="text" placeholder="Auto-filled from LauncherSettings.json" />
       </label>
       <label class="checkbox-field">
         <input id="upload-logs" type="checkbox" />
-        <span>Upload client logs on startup</span>
+        <span>Upload client logs automatically</span>
       </label>
     </section>
 

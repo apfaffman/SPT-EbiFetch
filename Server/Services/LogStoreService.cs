@@ -26,8 +26,12 @@ public sealed partial class LogStoreService(
         {
             ["LogOutput.log"] = "LogOutput.log",
             ["LogOutput.log.gz"] = "LogOutput.log",
+            ["LogOutput-prev.log"] = "LogOutput-prev.log",
+            ["LogOutput-prev.log.gz"] = "LogOutput-prev.log",
             ["Player.log"] = "Player.log",
-            ["Player.log.gz"] = "Player.log"
+            ["Player.log.gz"] = "Player.log",
+            ["Player-prev.log"] = "Player-prev.log",
+            ["Player-prev.log.gz"] = "Player-prev.log"
         };
 
     private readonly SemaphoreSlim _gate = new(1, 1);

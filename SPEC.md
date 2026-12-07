@@ -15,13 +15,14 @@ Build **EbiFetch**, a lightweight, deterministic mod synchronization system for 
   - `BepInEx/plugins`
   - `BepInEx/config`
   - `BepInEx/patchers`
+  - `EscapeFromTarkov_Data` (strictly ledger-only on clients — never subject to Strict Client Pruning so vanilla game files are never touched)
 - **Unified `manifest.json` Schema:**
   - Keyed by canonical `modId` (Forge ID or slug).
-  - Fields per mod: `name`, `tier` (`"enforced" | "optional" | "headless"`), `version` (Forge version string or manual override), `forgeUrl`, `description`, `configPolicy` (`"seed_if_missing" | "overwrite"`), and `files` (array of `{ relativePath, sha256, side: "server" | "client" }`).
+  - Fields per mod: `name`, `tier` (`"enforced" | "optional"`), `syncToHeadless` (bool, valid on `enforced` mods to also deliver them to Fika headless hosts), `version` (Forge version string or manual override), `forgeUrl`, `description`, `configPolicy` (`"seed_if_missing" | "overwrite"`), and `files` (array of `{ relativePath, sha256, side: "server" | "client" }`).
 - **Archive Ingestion & Normalization:**
   - Support `.zip` and `.7z` archives via direct file upload or Forge Mod ID / URL fetch.
   - Normalize Windows backslashes (`\`) to POSIX forward slashes (`/`).
-  - Auto-detect and strip arbitrary top-level wrapper folders until reaching standard `BepInEx/` or `user/` roots.
+  - Auto-detect and strip arbitrary top-level wrapper folders until reaching standard `BepInEx/`, `EscapeFromTarkov_Data/`, or `user/` roots.
   - Discard non-runtime clutter (`LICENSE*`, `*.md`, `README*`, `.git*`, `.DS_Store`).
   - Record every extracted file's normalized path and SHA-256 hash into `manifest.json`.
 - **Versioning, Updates & Clean Removal:**
@@ -31,8 +32,9 @@ Build **EbiFetch**, a lightweight, deterministic mod synchronization system for 
 - **Admin Web Interface (Integrated with SPT `:6969` SIC interface):**
   - Install mods via Forge link/ID or archive upload.
   - View all installed mods with Forge links, descriptions, current vs. available Forge versions, and a one-click update button.
-  - Change mod tier (`enforced`, `optional`, `headless`) via simple radio/dropdown selectors.
+  - Change mod tier (`enforced` in blue, `optional` in green) via dropdown selectors, with a per-mod `Headless` checkbox beside `enforced` mods.
   - Delete mods with a server-restart warning banner when server-side files were modified.
+  - Configure server-wide sync options (including `strictPruning` and `syncServerModsToClients` toggles persisted in `manifest.json`, both off by default) in an Options tab.
 - **Client Log Receiver Endpoint:**
   - Expose an authenticated/scoped upload endpoint accepting gzipped client logs (`BepInEx/LogOutput.log`, `Player.log`) tagged with `profileId`.
   - Store logs on the server organized by `logs/<profileId>/<timestamp>/`, retaining the 5 most recent uploads per profile, viewable/downloadable in the admin UI.
@@ -45,12 +47,12 @@ Build **EbiFetch**, a lightweight, deterministic mod synchronization system for 
   - Stores only: `serverUrl`, `profileId`, `uploadLogs` (bool), and `enabledOptionalMods` (array of canonical `modId` strings).
 - **Startup Sync & In-Game `F12` Integration (`EbiFetch.dll`):**
   - Runs at SPT launch before game initialization completes.
-  - Fetches the server's `manifest.json` and computes the desired client state: all `side == "client"` files for `tier == "enforced"` mods, PLUS `tier == "optional"` mods whose `modId` is present in `ebifetch-prefs.json`. (Ignores `headless` mods).
+  - Fetches the server's `manifest.json` and computes the desired client state: on standard player clients, all `side == "client"` files for `tier == "enforced"` mods PLUS `tier == "optional"` mods whose `modId` is present in `ebifetch-prefs.json`; on Fika headless hosts (auto-detected via `Fika.Headless.dll` / `com.fika.headless`), only `tier == "enforced"` mods with `syncToHeadless: true`.
   - Compares local files against desired SHA-256 hashes:
     - Downloads missing or mismatched files (respecting `configPolicy: "seed_if_missing"` if a `.cfg` already exists locally).
-    - Removes previously synced managed files no longer in the desired set using a local `.ebifetch-ledger.json` so unmanaged user mods are never touched.
+    - Removes previously synced managed files no longer in the desired set using a local `.ebifetch-ledger.json` so unmanaged user mods are never touched when `strictPruning` is off; when `strictPruning` is enabled in `manifest.json`, also prunes unmanaged `.dll`/`.exe` files and untracked mod folders under `BepInEx/plugins/` and `BepInEx/patchers/` while preserving SPT core files, `EbiFetch.dll`, `BepInEx/config/`, and runtime data inside approved mod folders.
   - **BepInEx `F12` ConfigurationManager Support:** Dynamically registers a boolean toggle (`ConfigEntry<bool>`) under the `EbiFetch - Optional Mods` category for every `optional` mod in `manifest.json` (with the mod's description and Forge URL in the tooltip). Toggling a setting in-game updates `ebifetch-prefs.json` immediately and displays a notification prompting the user to restart SPT to apply the file changes.
-  - If any `.dll` or patcher file was added, updated, or removed during startup sync, display a clear UI/console prompt instructing the user to exit and restart SPT.
+  - If any `.dll`, patcher, or `EscapeFromTarkov_Data/` file was added, updated, or removed during startup sync, display a clear UI/console prompt instructing the user to exit and restart SPT.
   - Optionally gzip-compress and upload client logs (`LogOutput.log`, `Player.log`) tagged with `profileId` (configurable via both `F12` and `ebifetch-ui`).
 - **Standalone Local Client Go WebApp (`ebifetch-ui`):**
   - Single-binary Go executable placed in the user's SPT root directory for fast pre-flight staging before launching SPT.

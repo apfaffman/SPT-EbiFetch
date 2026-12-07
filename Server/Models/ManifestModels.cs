@@ -45,6 +45,8 @@ public sealed record ManifestDocument
 {
     public int SchemaVersion { get; init; } = 1;
     public DateTimeOffset UpdatedAt { get; init; } = DateTimeOffset.UtcNow;
+    public bool StrictPruning { get; init; }
+    public bool SyncServerModsToClients { get; init; }
     public Dictionary<string, ModEntry> Mods { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 
     public static readonly JsonSerializerOptions JsonOptions = new()
@@ -60,6 +62,7 @@ public sealed record ModEntry
 {
     public required string Name { get; init; }
     public string Tier { get; init; } = ModTiers.Enforced;
+    public bool SyncToHeadless { get; init; }
     public string Version { get; init; } = "0.0.0";
     public int? ForgeId { get; init; }
     public string? ForgeUrl { get; init; }

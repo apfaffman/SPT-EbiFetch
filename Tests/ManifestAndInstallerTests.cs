@@ -150,15 +150,83 @@ public sealed class ManifestAndInstallerTests : IDisposable
         Assert.False(result.RestartRequired);
         Assert.False(_store.RestartRequired);
 
+        await _store.SetSyncToHeadlessAsync("hud-tweaks", true);
+        Assert.True(_store.GetSnapshot().Mods["hud-tweaks"].SyncToHeadless);
+
+        // Switching from enforced -> optional clears SyncToHeadless automatically.
         await _store.SetModTierAsync("hud-tweaks", ModTiers.Optional);
         await _store.SetConfigPolicyAsync("hud-tweaks", ConfigPolicies.Overwrite);
+        await _store.SetStrictPruningAsync(true);
+        await _store.SetSyncServerModsToClientsAsync(true);
 
         var reloaded = new ManifestStore(_paths, NullLogger<ManifestStore>.Instance);
         await reloaded.LoadAsync();
+        Assert.True(reloaded.GetSnapshot().StrictPruning);
+        Assert.True(reloaded.GetSnapshot().SyncServerModsToClients);
         Assert.Equal(ModTiers.Optional, reloaded.GetSnapshot().Mods["hud-tweaks"].Tier);
+        Assert.False(reloaded.GetSnapshot().Mods["hud-tweaks"].SyncToHeadless);
         Assert.Equal(ConfigPolicies.Overwrite, reloaded.GetSnapshot().Mods["hud-tweaks"].ConfigPolicy);
         Assert.NotNull(reloaded.FindClientFile("BepInEx/plugins/HudTweaks.dll"));
         Assert.Null(reloaded.FindClientFile("BepInEx/plugins/NotManaged.dll"));
+
+        // Verify FindClientFile respects SyncServerModsToClients for server-side files.
+        string mixedZip = CreateZip("mixed-server-toggle.zip", new Dictionary<string, string>
+        {
+            ["SPT_Runtime/user/mods/ServerOnly/ServerMod.dll"] = "srv-mod"
+        });
+        await _installer.InstallOrUpdateFromArchiveAsync(mixedZip, new ModInstallRequest
+        {
+            ModId = "srv-only",
+            Name = "Server Only",
+            Tier = ModTiers.Enforced,
+            Version = "1.0.0"
+        });
+        Assert.NotNull(_store.FindClientFile("SPT_Runtime/user/mods/ServerOnly/ServerMod.dll"));
+        await _store.SetSyncServerModsToClientsAsync(false);
+        Assert.Null(_store.FindClientFile("SPT_Runtime/user/mods/ServerOnly/ServerMod.dll"));
+    }
+
+    [Fact]
+    public async Task EscapeFromTarkovData_TracksModFilesAndPreservesVanillaFilesOnDelete()
+    {
+        await _store.LoadAsync();
+
+        string vanillaManagedDir = Path.Combine(_tempRoot, "EscapeFromTarkov_Data", "Managed");
+        Directory.CreateDirectory(vanillaManagedDir);
+        string vanillaDll = Path.Combine(vanillaManagedDir, "Assembly-CSharp.dll");
+        await File.WriteAllTextAsync(vanillaDll, "vanilla-game-assembly");
+
+        string zip = CreateZip("dynamic-maps.zip", new Dictionary<string, string>
+        {
+            ["Wrapper/EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll"] = "vec-gfx",
+            ["Wrapper/EscapeFromTarkov_Data/StreamingAssets/CustomPack/map.bundle"] = "bundle-bytes",
+            ["Wrapper/BepInEx/plugins/DynamicMaps/DynamicMaps.dll"] = "dyn-maps"
+        });
+
+        var installed = await _installer.InstallOrUpdateFromArchiveAsync(zip, new ModInstallRequest
+        {
+            ModId = "dynamic-maps",
+            Name = "Dynamic Maps",
+            Tier = ModTiers.Enforced,
+            Version = "1.0.0"
+        });
+
+        Assert.False(installed.RestartRequired);
+        string modManagedDll = Path.Combine(vanillaManagedDir, "Unity.VectorGraphics.dll");
+        string modBundle = Path.Combine(_tempRoot, "EscapeFromTarkov_Data", "StreamingAssets", "CustomPack", "map.bundle");
+        Assert.True(File.Exists(modManagedDll));
+        Assert.True(File.Exists(modBundle));
+        Assert.NotNull(_store.FindClientFile("EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll"));
+        Assert.NotNull(_store.FindClientFile("EscapeFromTarkov_Data/StreamingAssets/CustomPack/map.bundle"));
+
+        await _installer.DeleteModAsync("dynamic-maps");
+
+        Assert.False(File.Exists(modManagedDll));
+        Assert.False(File.Exists(modBundle));
+        Assert.False(Directory.Exists(Path.Combine(_tempRoot, "EscapeFromTarkov_Data", "StreamingAssets", "CustomPack")));
+        Assert.True(File.Exists(vanillaDll));
+        Assert.True(Directory.Exists(vanillaManagedDir));
+        Assert.True(Directory.Exists(Path.Combine(_tempRoot, "EscapeFromTarkov_Data", "StreamingAssets")));
     }
 
     private string CreateZip(string fileName, Dictionary<string, string> entries)

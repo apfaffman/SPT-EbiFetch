@@ -122,6 +122,38 @@ public sealed class ForgeClientTests
     }
 
     [Fact]
+    public async Task GetModAsync_HandlesNullAndStringContentLength()
+    {
+        const string modJson = """
+        {
+          "success": true,
+          "data": {
+            "id": 1745,
+            "name": "Discarder",
+            "slug": "discarder",
+            "versions": [
+              { "id": 1, "version": "5.0.0", "link": "https://sp-mod.com/dl/1745/5.0.0", "content_length": 12345 },
+              { "id": 2, "version": "4.0.0", "link": "https://sp-mod.com/dl/1745/4.0.0", "content_length": "4096" },
+              { "id": 3, "version": "3.0.0", "link": "https://sp-mod.com/dl/1745/3.0.0", "content_length": null }
+            ]
+          }
+        }
+        """;
+
+        using var http = new HttpClient(new StubHttpHandler(_ => JsonResponse(modJson)));
+        using var client = new ForgeClient(
+            "https://sp-mod.com/api/v0", "https://sp-mod.com", http, http, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
+
+        var info = await client.GetModAsync(1745);
+
+        Assert.Equal("Discarder", info.Name);
+        Assert.Equal(3, info.Versions.Count);
+        Assert.Equal(12345, info.Versions[0].ContentLength);
+        Assert.Equal(4096, info.Versions[1].ContentLength);
+        Assert.Equal(0, info.Versions[2].ContentLength);
+    }
+
+    [Fact]
     public async Task DownloadArchive_RejectsInsecureRemoteHttp()
     {
         using var http = new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)));

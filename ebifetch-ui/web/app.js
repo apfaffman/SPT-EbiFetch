@@ -8,6 +8,7 @@ const els = {
   enforcedList: document.getElementById('enforced-list'),
   optionalCount: document.getElementById('optional-count'),
   enforcedCount: document.getElementById('enforced-count'),
+  btnUploadLogs: document.getElementById('btn-upload-logs'),
   btnReload: document.getElementById('btn-reload'),
   btnSync: document.getElementById('btn-sync'),
   alertBox: document.getElementById('alert-box'),
@@ -174,6 +175,7 @@ async function runSync() {
 
   els.btnSync.disabled = true;
   els.btnReload.disabled = true;
+  els.btnUploadLogs.disabled = true;
   els.progressPanel.classList.remove('hidden');
   els.progressPhase.textContent = 'Starting sync…';
   els.progressCount.textContent = '';
@@ -219,7 +221,13 @@ async function runSync() {
           els.progressFill.style.width = '100%';
           els.progressPhase.textContent = 'Sync complete';
           const r = ev.result;
-          showAlert('ok', `Sync complete: +${r.added} added, ~${r.updated} updated, -${r.removed} removed, ${r.skippedConfig} config(s) preserved.`);
+          let msg = `Sync complete: +${r.added} added, ~${r.updated} updated, -${r.removed} removed, ${r.skippedConfig} config(s) preserved.`;
+          if (r.uploadedLogs && r.uploadedLogs.length > 0) {
+            msg += ` Uploaded ${r.uploadedLogs.length} log(s).`;
+          } else if (r.logUploadError) {
+            msg += ` (Log upload warning: ${r.logUploadError})`;
+          }
+          showAlert('ok', msg);
         }
       }
     }
@@ -230,10 +238,52 @@ async function runSync() {
   } finally {
     els.btnSync.disabled = false;
     els.btnReload.disabled = false;
+    els.btnUploadLogs.disabled = false;
+  }
+}
+
+async function uploadLogsNow() {
+  clearAlert();
+  const payload = buildPrefsPayload();
+  if (!payload.serverUrl) {
+    showAlert('err', 'Enter your SPT server URL before uploading logs.');
+    return;
+  }
+  if (!payload.profileId) {
+    showAlert('err', 'Profile ID is required to upload logs.');
+    return;
+  }
+
+  els.btnUploadLogs.disabled = true;
+  els.btnSync.disabled = true;
+  els.btnReload.disabled = true;
+  try {
+    const res = await fetch('/api/upload-logs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    const uploaded = data.uploaded || [];
+    if (uploaded.length === 0) {
+      showAlert('err', 'No client log files (LogOutput.log / Player.log) were found to upload.');
+    } else {
+      showAlert('ok', `Uploaded ${uploaded.length} log file(s): ${uploaded.join(', ')}.`);
+    }
+  } catch (err) {
+    showAlert('err', `Log upload failed: ${err.message}`);
+  } finally {
+    els.btnUploadLogs.disabled = false;
+    els.btnSync.disabled = false;
+    els.btnReload.disabled = false;
   }
 }
 
 els.search.addEventListener('input', renderLists);
+els.btnUploadLogs.addEventListener('click', uploadLogsNow);
 els.btnReload.addEventListener('click', () => loadState(true));
 els.btnSync.addEventListener('click', runSync);
 

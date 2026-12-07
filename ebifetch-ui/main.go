@@ -56,11 +56,15 @@ func main() {
 	portFlag := flag.Int("port", 0, "Localhost port to listen on (0 = auto free port)")
 	noBrowser := flag.Bool("no-browser", false, "Do not automatically open the browser")
 	strictTLS := flag.Bool("strict-tls", false, "Verify server TLS certificates instead of accepting SPT's self-signed cert")
+	headlessFlag := flag.Bool("headless", false, "Sync as a Fika headless host (auto-detected if Fika.Headless.dll is present)")
 	flag.Parse()
 
 	sptRoot := resolveSPTRoot(*rootFlag)
 	store := NewStateStore(sptRoot)
 	engine := NewSyncEngine(sptRoot, store, NewSPTHTTPClient(*strictTLS))
+	if *headlessFlag {
+		engine.isHeadless = true
+	}
 	app := &AppServer{sptRoot: sptRoot, store: store, engine: engine}
 
 	addr := fmt.Sprintf("127.0.0.1:%d", *portFlag)
@@ -86,6 +90,7 @@ func (a *AppServer) Routes() http.Handler {
 	mux.HandleFunc("/api/state", a.handleState)
 	mux.HandleFunc("/api/prefs", a.handleSavePrefs)
 	mux.HandleFunc("/api/sync", a.handleSync)
+	mux.HandleFunc("/api/upload-logs", a.handleUploadLogs)
 
 	sub, err := fs.Sub(webFS, "web")
 	if err != nil {
@@ -107,8 +112,23 @@ func (a *AppServer) handleState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Auto-populate missing serverUrl / profileId from SPT's LauncherSettings.json.
+	defaults := ReadLauncherDefaults(a.sptRoot)
+	learned := false
+	if prefs.ServerUrl == "" && defaults.ServerUrl != "" {
+		prefs.ServerUrl = defaults.ServerUrl
+		learned = true
+	}
+	if prefs.ProfileId == "" && defaults.ProfileId != "" {
+		prefs.ProfileId = defaults.ProfileId
+		learned = true
+	}
+	if learned {
+		_ = a.store.SavePrefs(prefs)
+	}
+
 	if override := strings.TrimSpace(r.URL.Query().Get("serverUrl")); override != "" {
-		prefs.ServerUrl = strings.TrimRight(override, "/")
+		prefs.ServerUrl = normalizeServerURL(override)
 	}
 
 	resp := StateResponse{
@@ -135,15 +155,22 @@ func (a *AppServer) handleState(w http.ResponseWriter, r *http.Request) {
 
 			for modID, mod := range manifest.Mods {
 				tier := strings.ToLower(strings.TrimSpace(mod.Tier))
-				if tier != "enforced" && tier != "optional" {
-					continue // headless mods are ignored by client
+				if a.engine.isHeadless {
+					if !((tier == "enforced" && mod.SyncToHeadless) || tier == "headless") {
+						continue
+					}
+					tier = "enforced"
+				} else if tier != "enforced" && tier != "optional" {
+					continue // legacy headless-only mods are ignored by regular clients
 				}
 
 				var clientFiles int
 				var clientBytes int64
 				managed := false
 				for _, f := range mod.Files {
-					if !strings.EqualFold(f.Side, "client") {
+					sideAllowed := strings.EqualFold(f.Side, "client") ||
+						(manifest.SyncServerModsToClients && strings.EqualFold(f.Side, "server"))
+					if !sideAllowed {
 						continue
 					}
 					clientFiles++
@@ -248,7 +275,40 @@ func (a *AppServer) handleSync(w http.ResponseWriter, r *http.Request) {
 		send(SyncEvent{Type: "error", Message: err.Error()})
 		return
 	}
+	if prefs.UploadLogs && strings.TrimSpace(prefs.ProfileId) != "" {
+		send(SyncEvent{Type: "progress", Phase: "Uploading client logs..."})
+		uploaded, logErr := a.engine.UploadLogs(r.Context(), prefs, "")
+		if logErr != nil {
+			res.LogUploadErr = logErr.Error()
+		} else {
+			res.UploadedLogs = uploaded
+		}
+	}
 	send(SyncEvent{Type: "done", Result: &res})
+}
+
+func (a *AppServer) handleUploadLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var prefs ClientPrefs
+	if err := json.NewDecoder(r.Body).Decode(&prefs); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if err := a.store.SavePrefs(prefs); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	uploaded, err := a.engine.UploadLogs(r.Context(), prefs, "")
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"uploaded": uploaded})
 }
 
 func resolveSPTRoot(explicit string) string {

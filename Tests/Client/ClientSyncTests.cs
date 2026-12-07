@@ -146,6 +146,198 @@ public sealed class ClientSyncTests : IDisposable
     }
 
     [Fact]
+    public async Task SyncEngine_StrictPruning_RemovesUnmanagedModsWhileProtectingCoreAndRuntimeData()
+    {
+        // Protected SPT core + EbiFetch + user config
+        string sptCore = Path.Combine(_tempRoot, "BepInEx", "plugins", "spt", "spt-core.dll");
+        Directory.CreateDirectory(Path.GetDirectoryName(sptCore)!);
+        await File.WriteAllTextAsync(sptCore, "spt-core");
+        string sptPrepatch = Path.Combine(_tempRoot, "BepInEx", "patchers", "spt-prepatch.dll");
+        await File.WriteAllTextAsync(sptPrepatch, "prepatch");
+        string selfDll = Path.Combine(_tempRoot, "BepInEx", "plugins", "EbiFetch.dll");
+        await File.WriteAllTextAsync(selfDll, "ebifetch");
+        string userCfg = Path.Combine(_configDir, "player.cfg");
+        await File.WriteAllTextAsync(userCfg, "keep=1");
+
+        // Approved mod with runtime JSON + rogue DLL dropped inside its folder
+        byte[] approvedBytes = Encoding.UTF8.GetBytes("approved-mod-v1");
+        string approvedDir = Path.Combine(_tempRoot, "BepInEx", "plugins", "ApprovedMod");
+        Directory.CreateDirectory(approvedDir);
+        string runtimeJson = Path.Combine(approvedDir, "presets.json");
+        await File.WriteAllTextAsync(runtimeJson, "{}");
+        string rogueInsideApproved = Path.Combine(approvedDir, "Cheat.dll");
+        await File.WriteAllTextAsync(rogueInsideApproved, "cheat");
+
+        // Unmanaged loose DLL + unmanaged mod folder + unmanaged patcher
+        string looseCheat = Path.Combine(_tempRoot, "BepInEx", "plugins", "Wallhack.dll");
+        await File.WriteAllTextAsync(looseCheat, "wallhack");
+        string unmanagedDir = Path.Combine(_tempRoot, "BepInEx", "plugins", "UnapprovedPack");
+        Directory.CreateDirectory(unmanagedDir);
+        string unmanagedNestedDll = Path.Combine(unmanagedDir, "Pack.dll");
+        string unmanagedNestedAsset = Path.Combine(unmanagedDir, "assets.bundle");
+        await File.WriteAllTextAsync(unmanagedNestedDll, "pack");
+        await File.WriteAllTextAsync(unmanagedNestedAsset, "bundle");
+        string roguePatcher = Path.Combine(_tempRoot, "BepInEx", "patchers", "RoguePatcher.dll");
+        await File.WriteAllTextAsync(roguePatcher, "patcher");
+        string leftoverOldDir = Path.Combine(_tempRoot, "BepInEx", "plugins", "OldLockedMod");
+        Directory.CreateDirectory(leftoverOldDir);
+        await File.WriteAllTextAsync(Path.Combine(leftoverOldDir, "Old.dll.abc.ebifetch-old"), "old");
+        string emptyRemnantDir = Path.Combine(_tempRoot, "BepInEx", "plugins", "EmptyRemnant", "Sub");
+        Directory.CreateDirectory(emptyRemnantDir);
+
+        var serverFiles = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["BepInEx/plugins/ApprovedMod/Approved.dll"] = approvedBytes
+        };
+
+        var manifest = new ManifestDto
+        {
+            SchemaVersion = 1,
+            StrictPruning = true,
+            Mods = new Dictionary<string, ManifestModDto>
+            {
+                ["approved"] = new()
+                {
+                    Name = "Approved",
+                    Tier = "enforced",
+                    Version = "1.0.0",
+                    Files = [MakeFile("BepInEx/plugins/ApprovedMod/Approved.dll", approvedBytes, "client")]
+                }
+            }
+        };
+
+        using var http = new HttpClient(new StubHandler(manifest, serverFiles));
+        using var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+
+        var res = await engine.SyncAsync(new ClientPrefs { ServerUrl = "https://127.0.0.1:6969" });
+
+        Assert.Equal(1, res.Added);
+        Assert.Equal(5, res.Removed); // Cheat.dll, Wallhack.dll, Pack.dll, assets.bundle, RoguePatcher.dll
+        Assert.True(res.RestartRequired);
+
+        // Unmanaged files and empty remnant folders removed
+        Assert.False(File.Exists(rogueInsideApproved));
+        Assert.False(File.Exists(looseCheat));
+        Assert.False(Directory.Exists(unmanagedDir));
+        Assert.False(File.Exists(roguePatcher));
+        Assert.False(Directory.Exists(leftoverOldDir));
+        Assert.False(Directory.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "EmptyRemnant")));
+
+        // Protected core, self, config, and runtime data inside approved folder preserved
+        Assert.True(File.Exists(sptCore));
+        Assert.True(File.Exists(sptPrepatch));
+        Assert.True(File.Exists(selfDll));
+        Assert.True(File.Exists(userCfg));
+        Assert.True(File.Exists(runtimeJson));
+    }
+
+    [Fact]
+    public async Task SyncEngine_HeadlessMode_SyncsOnlyHeadlessTaggedEnforcedModsAndProtectsFikaHeadless()
+    {
+        string fikaHeadless = Path.Combine(_tempRoot, "BepInEx", "plugins", "Fika", "Fika.Headless.dll");
+        Directory.CreateDirectory(Path.GetDirectoryName(fikaHeadless)!);
+        await File.WriteAllTextAsync(fikaHeadless, "fika-headless");
+
+        byte[] sharedBytes = Encoding.UTF8.GetBytes("sain-shared");
+        byte[] uiOnlyBytes = Encoding.UTF8.GetBytes("ui-only");
+        byte[] optBytes = Encoding.UTF8.GetBytes("opt-fx");
+
+        var serverFiles = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["BepInEx/plugins/SAIN/SAIN.dll"] = sharedBytes,
+            ["BepInEx/plugins/UIFixes.dll"] = uiOnlyBytes,
+            ["BepInEx/plugins/OptFX.dll"] = optBytes
+        };
+
+        var manifest = new ManifestDto
+        {
+            SchemaVersion = 1,
+            StrictPruning = true,
+            Mods = new Dictionary<string, ManifestModDto>
+            {
+                ["sain"] = new()
+                {
+                    Name = "SAIN",
+                    Tier = "enforced",
+                    SyncToHeadless = true,
+                    Files = [MakeFile("BepInEx/plugins/SAIN/SAIN.dll", sharedBytes, "client")]
+                },
+                ["uifixes"] = new()
+                {
+                    Name = "UI Fixes",
+                    Tier = "enforced",
+                    SyncToHeadless = false,
+                    Files = [MakeFile("BepInEx/plugins/UIFixes.dll", uiOnlyBytes, "client")]
+                },
+                ["optfx"] = new()
+                {
+                    Name = "Opt FX",
+                    Tier = "optional",
+                    Files = [MakeFile("BepInEx/plugins/OptFX.dll", optBytes, "client")]
+                }
+            }
+        };
+
+        using var http = new HttpClient(new StubHandler(manifest, serverFiles));
+        using var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+
+        // Auto-detects headless from Fika.Headless.dll
+        Assert.True(SyncEngine.DetectHeadless(_tempRoot));
+        var res = await engine.SyncAsync(new ClientPrefs
+        {
+            ServerUrl = "https://127.0.0.1:6969",
+            EnabledOptionalMods = ["optfx"]
+        });
+
+        Assert.Equal(1, res.Added);
+        Assert.True(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "SAIN", "SAIN.dll")));
+        Assert.False(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "UIFixes.dll")));
+        Assert.False(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "OptFX.dll")));
+        Assert.True(File.Exists(fikaHeadless));
+    }
+
+    [Fact]
+    public async Task SyncEngine_SyncServerModsToClients_RespectsToggleAndCleansUpOnDisable()
+    {
+        byte[] srvBytes = Encoding.UTF8.GetBytes("server-mod-dll");
+        var serverFiles = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["SPT_Runtime/user/mods/MyServerMod/Server.dll"] = srvBytes
+        };
+
+        var manifest = new ManifestDto
+        {
+            SchemaVersion = 1,
+            SyncServerModsToClients = true,
+            Mods = new Dictionary<string, ManifestModDto>
+            {
+                ["srv-mod"] = new()
+                {
+                    Name = "My Server Mod",
+                    Tier = "enforced",
+                    Files = [MakeFile("SPT_Runtime/user/mods/MyServerMod/Server.dll", srvBytes, "server")]
+                }
+            }
+        };
+
+        using var http = new HttpClient(new StubHandler(manifest, serverFiles));
+        using var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+
+        var r1 = await engine.SyncAsync(new ClientPrefs { ServerUrl = "https://127.0.0.1:6969" });
+        Assert.Equal(1, r1.Added);
+        Assert.False(r1.RestartRequired); // server-side DLLs don't require BepInEx client restart
+        string expectedPath = Path.Combine(_tempRoot, "SPT_Runtime", "user", "mods", "MyServerMod", "Server.dll");
+        Assert.True(File.Exists(expectedPath));
+
+        // Turn toggle off -> ledger removes the synced server mod file & empty parent dir
+        manifest.SyncServerModsToClients = false;
+        var r2 = await engine.SyncAsync(new ClientPrefs { ServerUrl = "https://127.0.0.1:6969" });
+        Assert.Equal(1, r2.Removed);
+        Assert.False(File.Exists(expectedPath));
+        Assert.False(Directory.Exists(Path.GetDirectoryName(expectedPath)!));
+    }
+
+    [Fact]
     public async Task SyncEngine_AbortsOnSha256Mismatch()
     {
         var serverFiles = new Dictionary<string, byte[]>
@@ -183,6 +375,70 @@ public sealed class ClientSyncTests : IDisposable
     }
 
     [Fact]
+    public async Task SyncAsync_SyncsEscapeFromTarkovData_TriggersRestart_NeverStrictPrunesVanilla()
+    {
+        string vanillaManagedDir = Path.Combine(_tempRoot, "EscapeFromTarkov_Data", "Managed");
+        Directory.CreateDirectory(vanillaManagedDir);
+        string vanillaAssembly = Path.Combine(vanillaManagedDir, "Assembly-CSharp.dll");
+        await File.WriteAllTextAsync(vanillaAssembly, "vanilla-eft");
+
+        byte[] vecBytes = Encoding.UTF8.GetBytes("vector-graphics-dll");
+        byte[] bundleBytes = Encoding.UTF8.GetBytes("custom-bundle");
+        var serverFiles = new Dictionary<string, byte[]>
+        {
+            ["EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll"] = vecBytes,
+            ["EscapeFromTarkov_Data/StreamingAssets/CustomPack/map.bundle"] = bundleBytes
+        };
+
+        var manifest = new ManifestDto
+        {
+            SchemaVersion = 1,
+            StrictPruning = true,
+            Mods = new Dictionary<string, ManifestModDto>
+            {
+                ["dynamic-maps"] = new()
+                {
+                    Name = "Dynamic Maps",
+                    Tier = "enforced",
+                    Files =
+                    [
+                        MakeFile("EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll", vecBytes, "client"),
+                        MakeFile("EscapeFromTarkov_Data/StreamingAssets/CustomPack/map.bundle", bundleBytes, "client")
+                    ]
+                }
+            }
+        };
+
+        using var http = new HttpClient(new StubHandler(manifest, serverFiles));
+        using var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+        var prefs = new ClientPrefs { ServerUrl = "https://127.0.0.1:6969" };
+
+        var r1 = await engine.SyncAsync(prefs);
+        Assert.Equal(2, r1.Added);
+        Assert.Equal(0, r1.Removed);
+        Assert.True(r1.RestartRequired);
+        Assert.Contains("EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll", r1.RestartTriggerFiles);
+
+        string modDll = Path.Combine(vanillaManagedDir, "Unity.VectorGraphics.dll");
+        string modBundle = Path.Combine(_tempRoot, "EscapeFromTarkov_Data", "StreamingAssets", "CustomPack", "map.bundle");
+        Assert.True(File.Exists(modDll));
+        Assert.True(File.Exists(modBundle));
+        Assert.True(File.Exists(vanillaAssembly));
+
+        // Remove mod from manifest: ledger cleans up mod files, while vanilla EscapeFromTarkov_Data stays intact.
+        manifest.Mods.Clear();
+        var r2 = await engine.SyncAsync(prefs);
+        Assert.Equal(2, r2.Removed);
+        Assert.True(r2.RestartRequired);
+        Assert.False(File.Exists(modDll));
+        Assert.False(File.Exists(modBundle));
+        Assert.False(Directory.Exists(Path.Combine(_tempRoot, "EscapeFromTarkov_Data", "StreamingAssets", "CustomPack")));
+        Assert.True(File.Exists(vanillaAssembly));
+        Assert.True(Directory.Exists(vanillaManagedDir));
+        Assert.True(Directory.Exists(Path.Combine(_tempRoot, "EscapeFromTarkov_Data", "StreamingAssets")));
+    }
+
+    [Fact]
     public async Task LogUploader_ResolvesWindowsAndProtonPlayerLogAndUploadsGzippedMultipart()
     {
         // Case 1: Native Windows AppData\LocalLow layout
@@ -209,9 +465,11 @@ public sealed class ClientSyncTests : IDisposable
         string? resolvedProton = LogUploader.ResolvePlayerLogPath(sptDir, null, null, _ => null);
         Assert.Equal(Path.GetFullPath(protonPlayerLog), resolvedProton);
 
-        // Case 3: Upload both LogOutput.log and Player.log gzipped with token header
+        // Case 3: Snapshot LogOutput.log -> LogOutput-prev.log and upload current + previous logs gzipped with token header
         string bepRoot = Path.Combine(_tempRoot, "BepInEx");
         await File.WriteAllTextAsync(Path.Combine(bepRoot, "LogOutput.log"), "bepinex-log-contents");
+        Assert.True(LogUploader.SnapshotLogOutput(bepRoot));
+        await File.WriteAllTextAsync(Path.Combine(Path.GetDirectoryName(protonPlayerLog)!, "Player-prev.log"), "prev-crash-log");
 
         string? capturedToken = null;
         string? capturedPath = null;
@@ -237,7 +495,9 @@ public sealed class ClientSyncTests : IDisposable
         Assert.Equal("/ebifetch/api/logs/670000000000000000000001", capturedPath);
         Assert.Equal("my-secret", capturedToken);
         Assert.Contains("LogOutput.log.gz", uploaded);
+        Assert.Contains("LogOutput-prev.log.gz", uploaded);
         Assert.Contains("Player.log.gz", uploaded);
+        Assert.Contains("Player-prev.log.gz", uploaded);
         Assert.NotNull(capturedBody);
         Assert.True(capturedBody!.Length > 0);
     }

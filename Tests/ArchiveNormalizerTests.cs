@@ -20,6 +20,8 @@ public sealed class ArchiveNormalizerTests
             new(@"MyMod-v1.2.3\bepinex\PLUGINS\CoolMod\CoolMod.dll", 1024, 512, false, false),
             new(@"MyMod-v1.2.3\BepInEx\Config\com.cool.mod.cfg", 256, 128, false, false),
             new(@"MyMod-v1.2.3\BepInEx\Patchers\CoolPatcher.dll", 512, 256, false, false),
+            new(@"MyMod-v1.2.3\escapefromtarkov_data\Managed\Unity.VectorGraphics.dll", 768, 384, false, false),
+            new(@"MyMod-v1.2.3\EscapeFromTarkov_Data\StreamingAssets\Windows\custom.bundle", 4096, 2048, false, false),
             new(@"MyMod-v1.2.3\SPT\user\mods\CoolServer\CoolServer.dll", 2048, 1024, false, false),
             new(@"user\mods\CoolServer\config.json", 64, 32, false, false),
             new(@"MyMod-v1.2.3\SPT\user\mods\CoolServer\CHANGELOG.md", 120, 60, false, false),
@@ -30,11 +32,13 @@ public sealed class ArchiveNormalizerTests
         Assert.Null(error);
         Assert.NotNull(plan);
         Assert.Equal(5, plan.DiscardedClutter.Count);
-        Assert.Equal(5, plan.Files.Count);
+        Assert.Equal(7, plan.Files.Count);
 
         Assert.Contains(plan.Files, f => f.RelativePath == "BepInEx/plugins/CoolMod/CoolMod.dll" && f.Side == FileSides.Client);
         Assert.Contains(plan.Files, f => f.RelativePath == "BepInEx/config/com.cool.mod.cfg" && f.Side == FileSides.Client);
         Assert.Contains(plan.Files, f => f.RelativePath == "BepInEx/patchers/CoolPatcher.dll" && f.Side == FileSides.Client);
+        Assert.Contains(plan.Files, f => f.RelativePath == "EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll" && f.Side == FileSides.Client);
+        Assert.Contains(plan.Files, f => f.RelativePath == "EscapeFromTarkov_Data/StreamingAssets/Windows/custom.bundle" && f.Side == FileSides.Client);
         Assert.Contains(plan.Files, f => f.RelativePath == "SPT_Runtime/user/mods/CoolServer/CoolServer.dll" && f.Side == FileSides.Server);
         Assert.Contains(plan.Files, f => f.RelativePath == "SPT_Runtime/user/mods/CoolServer/config.json" && f.Side == FileSides.Server);
     }
@@ -85,5 +89,60 @@ public sealed class ArchiveNormalizerTests
             new("b/bepinex/plugins/dup.dll", 100, 50, false, false)
         };
         Assert.Contains("duplicate", ArchiveNormalizer.BuildPlan(duplicate, NeverProtected, out _), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ForEachPlannedFile_ExtractsSolidSevenZipWithClutterSinglePass()
+    {
+        if (!File.Exists("/usr/bin/7z"))
+        {
+            return;
+        }
+
+        string dir = Path.Combine(Path.GetTempPath(), $"ebifetch-7z-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string src = Path.Combine(dir, "src");
+            Directory.CreateDirectory(Path.Combine(src, "BepInEx", "plugins", "SolidMod"));
+            File.WriteAllText(Path.Combine(src, "README.md"), "clutter-to-skip");
+            File.WriteAllText(Path.Combine(src, "BepInEx", "plugins", "SolidMod", "a.bin"), new string('A', 65536));
+            File.WriteAllText(Path.Combine(src, "BepInEx", "plugins", "SolidMod", "b.bin"), new string('B', 65536));
+            File.WriteAllText(Path.Combine(src, "BepInEx", "plugins", "SolidMod", "c.bin"), new string('C', 65536));
+
+            string archivePath = Path.Combine(dir, "solid.7z");
+            var psi = new System.Diagnostics.ProcessStartInfo("/usr/bin/7z", $"a -ms=on \"{archivePath}\" .")
+            {
+                WorkingDirectory = src,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using var proc = System.Diagnostics.Process.Start(psi)!;
+            proc.WaitForExit();
+            Assert.Equal(0, proc.ExitCode);
+
+            var entries = ArchiveNormalizer.ListEntries(archivePath);
+            string? err = ArchiveNormalizer.BuildPlan(entries, NeverProtected, out var plan);
+            Assert.Null(err);
+            Assert.NotNull(plan);
+            Assert.Equal(3, plan!.Files.Count);
+            Assert.Single(plan.DiscardedClutter);
+
+            var extracted = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            ArchiveNormalizer.ForEachPlannedFile(archivePath, plan, (planned, stream) =>
+            {
+                using var sr = new StreamReader(stream);
+                extracted[planned.RelativePath] = sr.ReadToEnd();
+            });
+
+            Assert.Equal(3, extracted.Count);
+            Assert.Equal(new string('A', 65536), extracted["BepInEx/plugins/SolidMod/a.bin"]);
+            Assert.Equal(new string('B', 65536), extracted["BepInEx/plugins/SolidMod/b.bin"]);
+            Assert.Equal(new string('C', 65536), extracted["BepInEx/plugins/SolidMod/c.bin"]);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* ignore */ }
+        }
     }
 }

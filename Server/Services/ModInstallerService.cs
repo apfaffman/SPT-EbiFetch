@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using EbiFetch.Server.Models;
@@ -11,12 +12,20 @@ public sealed record ModInstallRequest
     public required string ModId { get; init; }
     public required string Name { get; init; }
     public string Tier { get; init; } = ModTiers.Enforced;
+    public bool SyncToHeadless { get; init; }
     public string Version { get; init; } = "0.0.0";
     public int? ForgeId { get; init; }
     public string? ForgeUrl { get; init; }
     public string Description { get; init; } = string.Empty;
     public string ConfigPolicy { get; init; } = ConfigPolicies.SeedIfMissing;
 }
+
+public sealed record ModInstallProgress(
+    string Phase,
+    int Completed,
+    int Total,
+    string CurrentFile,
+    long BytesWritten);
 
 public sealed record ModInstallResult(
     string ModId,
@@ -56,7 +65,8 @@ public sealed partial class ModInstallerService(
     public async Task<ModInstallResult> InstallOrUpdateFromArchiveAsync(
         string archivePath,
         ModInstallRequest request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IProgress<ModInstallProgress>? progress = null)
     {
         ValidateRequest(request);
         if (!File.Exists(archivePath))
@@ -64,20 +74,42 @@ public sealed partial class ModInstallerService(
             throw new FileNotFoundException("Archive file not found.", archivePath);
         }
 
-        var entries = ArchiveNormalizer.ListEntries(archivePath);
-        string? refusal = ArchiveNormalizer.BuildPlan(entries, paths.IsProtectedSelfPath, out var plan);
-        if (refusal is not null || plan is null)
+        var sw = Stopwatch.StartNew();
+        string archiveName = Path.GetFileName(archivePath);
+        progress?.Report(new ModInstallProgress($"Inspecting {archiveName}...", 0, 0, string.Empty, 0));
+        logger.LogInformation("EbiFetch: inspecting archive '{Archive}' for mod '{ModId}' ({Name} {Version})",
+            archiveName, request.ModId, request.Name, request.Version);
+
+        var plan = await Task.Run(() =>
         {
-            throw new InvalidDataException(refusal ?? "Archive validation failed.");
-        }
+            var entries = ArchiveNormalizer.ListEntries(archivePath);
+            string? refusal = ArchiveNormalizer.BuildPlan(entries, paths.IsProtectedSelfPath, out var built);
+            if (refusal is not null || built is null)
+            {
+                throw new InvalidDataException(refusal ?? "Archive validation failed.");
+            }
+            return built;
+        }, cancellationToken);
+
+        logger.LogInformation(
+            "EbiFetch: extracting '{ModId}' — {FileCount} file(s) planned ({ClutterCount} clutter discarded)",
+            request.ModId, plan.Files.Count, plan.DiscardedClutter.Count);
 
         string stagingDir = Path.Combine(paths.StagingRoot, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stagingDir);
 
         try
         {
-            // Extract into staging and hash every file in one streaming pass before touching live game files.
-            var stagedFiles = ExtractAndHashToStaging(archivePath, plan, stagingDir, cancellationToken);
+            // Extract into staging and hash every file in one streaming pass on a background thread
+            // so Blazor SignalR stays responsive and live progress updates reach the browser.
+            var stagedFiles = await Task.Run(
+                () => ExtractAndHashToStaging(archivePath, plan, stagingDir, request.ModId, progress, cancellationToken),
+                cancellationToken);
+
+            logger.LogInformation(
+                "EbiFetch: extracted & hashed {Count} file(s) for '{ModId}' in {Sec:F1}s; applying to disk...",
+                stagedFiles.Count, request.ModId, sw.Elapsed.TotalSeconds);
+            progress?.Report(new ModInstallProgress("Installing files to SPT directories...", 0, stagedFiles.Count, string.Empty, 0));
 
             await _opGate.WaitAsync(cancellationToken);
             try
@@ -99,12 +131,18 @@ public sealed partial class ModInstallerService(
                                      orphans.Any(f => f.Side == FileSides.Server);
 
                 // 1. Place new / updated files from staging into live SPT directories.
+                int placed = 0;
                 foreach (var (entry, stagedFullPath) in stagedFiles)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     string destPath = paths.ResolveSafeFullPath(entry.RelativePath);
                     Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
                     MoveIntoPlace(stagedFullPath, destPath);
+                    placed++;
+                    if (placed == stagedFiles.Count || placed % 50 == 0)
+                    {
+                        progress?.Report(new ModInstallProgress("Installing files to SPT directories...", placed, stagedFiles.Count, entry.RelativePath, 0));
+                    }
                 }
 
                 // 2. Delete orphaned files from the previous version and prune empty parent directories.
@@ -117,6 +155,7 @@ public sealed partial class ModInstallerService(
                 {
                     Name = request.Name.Trim(),
                     Tier = request.Tier,
+                    SyncToHeadless = request.Tier == ModTiers.Enforced && request.SyncToHeadless,
                     Version = request.Version.Trim(),
                     ForgeId = request.ForgeId,
                     ForgeUrl = string.IsNullOrWhiteSpace(request.ForgeUrl) ? null : request.ForgeUrl.Trim(),
@@ -238,15 +277,24 @@ public sealed partial class ModInstallerService(
         }
     }
 
-    private static List<(ModFileEntry Entry, string StagedPath)> ExtractAndHashToStaging(
+    private List<(ModFileEntry Entry, string StagedPath)> ExtractAndHashToStaging(
         string archivePath,
         NormalizedArchivePlan plan,
         string stagingDir,
+        string modId,
+        IProgress<ModInstallProgress>? progress,
         CancellationToken cancellationToken)
     {
         var results = new List<(ModFileEntry, string)>(plan.Files.Count);
         long totalWritten = 0;
+        int completed = 0;
+        int totalFiles = plan.Files.Count;
         var buffer = new byte[81920];
+        var sw = Stopwatch.StartNew();
+        long lastUiMs = -1000;
+        long lastLogMs = 0;
+
+        progress?.Report(new ModInstallProgress("Extracting & hashing archive...", 0, totalFiles, string.Empty, 0));
 
         ArchiveNormalizer.ForEachPlannedFile(archivePath, plan, (planned, stream) =>
         {
@@ -271,6 +319,14 @@ public sealed partial class ModInstallerService(
 
                     hasher.AppendData(buffer, 0, read);
                     output.Write(buffer, 0, read);
+
+                    long nowMs = sw.ElapsedMilliseconds;
+                    if (nowMs - lastUiMs >= 250)
+                    {
+                        lastUiMs = nowMs;
+                        progress?.Report(new ModInstallProgress(
+                            "Extracting & hashing archive...", completed, totalFiles, planned.RelativePath, totalWritten));
+                    }
                 }
             }
 
@@ -283,6 +339,24 @@ public sealed partial class ModInstallerService(
                 Side = planned.Side
             };
             results.Add((entry, stagedPath));
+            completed++;
+
+            long elapsedMs = sw.ElapsedMilliseconds;
+            if (completed == totalFiles || elapsedMs - lastUiMs >= 250)
+            {
+                lastUiMs = elapsedMs;
+                progress?.Report(new ModInstallProgress(
+                    "Extracting & hashing archive...", completed, totalFiles, planned.RelativePath, totalWritten));
+            }
+
+            if (elapsedMs - lastLogMs >= 5000)
+            {
+                lastLogMs = elapsedMs;
+                double pct = totalFiles > 0 ? completed * 100.0 / totalFiles : 0;
+                logger.LogInformation(
+                    "EbiFetch: extracting '{ModId}' — {Done}/{Total} files ({Pct:F0}%, {Size:F1} MiB unpacked)",
+                    modId, completed, totalFiles, pct, totalWritten / (1024.0 * 1024.0));
+            }
         });
 
         return results;
@@ -376,7 +450,11 @@ public sealed partial class ModInstallerService(
                 Path.GetFullPath(Path.Combine(paths.GameRoot, "BepInEx")),
                 Path.GetFullPath(Path.Combine(paths.GameRoot, "BepInEx", "plugins")),
                 Path.GetFullPath(Path.Combine(paths.GameRoot, "BepInEx", "config")),
-                Path.GetFullPath(Path.Combine(paths.GameRoot, "BepInEx", "patchers"))
+                Path.GetFullPath(Path.Combine(paths.GameRoot, "BepInEx", "patchers")),
+                Path.GetFullPath(Path.Combine(paths.GameRoot, "EscapeFromTarkov_Data")),
+                Path.GetFullPath(Path.Combine(paths.GameRoot, "EscapeFromTarkov_Data", "Managed")),
+                Path.GetFullPath(Path.Combine(paths.GameRoot, "EscapeFromTarkov_Data", "StreamingAssets")),
+                Path.GetFullPath(Path.Combine(paths.GameRoot, "EscapeFromTarkov_Data", "Plugins"))
             ],
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 

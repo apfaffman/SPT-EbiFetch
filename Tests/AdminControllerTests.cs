@@ -69,7 +69,7 @@ public sealed class AdminControllerTests : IDisposable
         // Unsupported file extension -> 400
         using var badMs = new MemoryStream(Encoding.UTF8.GetBytes("nope"));
         var badFile = new FormFile(badMs, 0, badMs.Length, "file", "mod.rar");
-        var badRes = await controller.UploadModArchiveAsync(badFile, null, null, null, null, null, null, null, default);
+        var badRes = await controller.UploadModArchiveAsync(badFile, null, null, null, null, false, null, null, null, default);
         Assert.IsType<BadRequestObjectResult>(badRes);
 
         // Valid zip -> 200 & stored in manifest.json
@@ -83,7 +83,7 @@ public sealed class AdminControllerTests : IDisposable
 
         var goodFile = new FormFile(zipMs, 0, zipMs.Length, "file", "SampleMod.zip");
         var okRes = await controller.UploadModArchiveAsync(
-            goodFile, "sample-mod", "Sample Mod", "1.2.3", ModTiers.Optional, ConfigPolicies.SeedIfMissing,
+            goodFile, "sample-mod", "Sample Mod", "1.2.3", ModTiers.Optional, false, ConfigPolicies.SeedIfMissing,
             "https://sp-mod.com/mod/555/sample-mod", "A sample mod", default);
 
         var ok = Assert.IsType<OkObjectResult>(okRes);

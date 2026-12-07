@@ -100,7 +100,7 @@ public sealed class SyncEngine : IDisposable
 
     public void SweepOldFiles()
     {
-        foreach (string sub in new[] { "BepInEx/plugins", "BepInEx/config", "BepInEx/patchers" })
+        foreach (string sub in new[] { "BepInEx/plugins", "BepInEx/config", "BepInEx/patchers", "EscapeFromTarkov_Data/Managed", "EscapeFromTarkov_Data/Plugins", "SPT_Runtime/user/mods" })
         {
             string dir = Path.Combine(_sptRoot, sub.Replace('/', Path.DirectorySeparatorChar));
             if (!Directory.Exists(dir)) continue;
@@ -109,7 +109,12 @@ public sealed class SyncEngine : IDisposable
             {
                 foreach (string old in Directory.EnumerateFiles(dir, "*" + OldFileSuffix, SearchOption.AllDirectories))
                 {
-                    try { File.Delete(old); } catch { /* ignore still-locked files */ }
+                    try
+                    {
+                        File.Delete(old);
+                        PruneEmptyParents(Path.GetDirectoryName(old));
+                    }
+                    catch { /* ignore still-locked files */ }
                 }
             }
             catch
@@ -128,7 +133,13 @@ public sealed class SyncEngine : IDisposable
         return JsonConvert.DeserializeObject<ManifestDto>(json) ?? new ManifestDto();
     }
 
-    public static Dictionary<string, DesiredClientFile> ComputeDesiredFiles(ManifestDto manifest, ClientPrefs prefs)
+    public static bool DetectHeadless(string sptRoot) =>
+        File.Exists(Path.Combine(sptRoot, "BepInEx", "plugins", "Fika", "Fika.Headless.dll"));
+
+    public static Dictionary<string, DesiredClientFile> ComputeDesiredFiles(
+        ManifestDto manifest,
+        ClientPrefs prefs,
+        bool isHeadless = false)
     {
         var enabledOptional = new HashSet<string>(
             prefs.EnabledOptionalMods ?? Enumerable.Empty<string>(),
@@ -143,17 +154,25 @@ public sealed class SyncEngine : IDisposable
             ManifestModDto mod = kv.Value;
             if (mod == null || mod.Files == null) continue;
 
-            bool include =
-                string.Equals(mod.Tier, "enforced", StringComparison.OrdinalIgnoreCase) ||
-                (string.Equals(mod.Tier, "optional", StringComparison.OrdinalIgnoreCase) && enabledOptional.Contains(modId));
+            bool isEnforced = string.Equals(mod.Tier, "enforced", StringComparison.OrdinalIgnoreCase);
+            bool isOptional = string.Equals(mod.Tier, "optional", StringComparison.OrdinalIgnoreCase);
+            bool isLegacyHeadless = string.Equals(mod.Tier, "headless", StringComparison.OrdinalIgnoreCase);
 
-            if (!include) continue; // ignores headless and opted-out optional mods
+            bool include = isHeadless
+                ? (isEnforced && mod.SyncToHeadless) || isLegacyHeadless
+                : isEnforced || (isOptional && enabledOptional.Contains(modId));
+
+            if (!include) continue;
 
             foreach (var file in mod.Files)
             {
-                if (!string.Equals(file.Side, "client", StringComparison.OrdinalIgnoreCase)) continue;
+                bool sideAllowed =
+                    string.Equals(file.Side, "client", StringComparison.OrdinalIgnoreCase) ||
+                    (manifest.SyncServerModsToClients && string.Equals(file.Side, "server", StringComparison.OrdinalIgnoreCase));
+                if (!sideAllowed) continue;
+
                 string norm = NormalizeRelativePath(file.RelativePath);
-                if (!IsAllowedClientRelativePath(norm)) continue;
+                if (!IsAllowedClientRelativePath(norm, manifest.SyncServerModsToClients)) continue;
 
                 desired[norm] = new DesiredClientFile
                 {
@@ -172,20 +191,22 @@ public sealed class SyncEngine : IDisposable
     public async Task<SyncResult> SyncAsync(
         ClientPrefs prefs,
         IProgress<SyncProgress>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool? isHeadless = null)
     {
         if (string.IsNullOrWhiteSpace(prefs.ServerUrl))
         {
             throw new InvalidOperationException("serverUrl is not configured.");
         }
 
+        bool headlessMode = isHeadless ?? DetectHeadless(_sptRoot);
         string baseUrl = NormalizeServerUrl(prefs.ServerUrl);
         SweepOldFiles();
 
         progress?.Report(new SyncProgress { Phase = "Fetching server manifest..." });
         ManifestDto manifest = await FetchManifestAsync(baseUrl, cancellationToken).ConfigureAwait(false);
 
-        var desired = ComputeDesiredFiles(manifest, prefs);
+        var desired = ComputeDesiredFiles(manifest, prefs, headlessMode);
         var prevLedger = _prefsStore.LoadLedger();
         var prevManaged = new HashSet<string>(prevLedger.ManagedFiles, StringComparer.OrdinalIgnoreCase);
 
@@ -199,7 +220,7 @@ public sealed class SyncEngine : IDisposable
         foreach (var entry in desired.Values.OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            string fullPath = ResolveSafeClientPath(entry.RelativePath);
+            string fullPath = ResolveSafeClientPath(entry.RelativePath, manifest.SyncServerModsToClients);
             bool exists = File.Exists(fullPath);
 
             if (exists && IsSeedIfMissingConfig(entry))
@@ -231,10 +252,23 @@ public sealed class SyncEngine : IDisposable
             });
         }
 
-        var toRemove = prevManaged
-            .Where(p => !desired.ContainsKey(p) &&
-                        IsAllowedClientRelativePath(p) &&
-                        !p.Equals(SelfPluginRelativePath, StringComparison.OrdinalIgnoreCase))
+        bool isColocated = IsColocatedServerRoot();
+        var removeSet = new HashSet<string>(
+            prevManaged.Where(p => !desired.ContainsKey(p) &&
+                                   IsAllowedClientRelativePath(p, allowServerMods: true) &&
+                                   !(isColocated && IsServerModPath(p)) &&
+                                   !p.Equals(SelfPluginRelativePath, StringComparison.OrdinalIgnoreCase)),
+            StringComparer.OrdinalIgnoreCase);
+
+        if (manifest.StrictPruning)
+        {
+            foreach (string extra in FindUnmanagedRemovals(manifest, desired))
+            {
+                removeSet.Add(extra);
+            }
+        }
+
+        var toRemove = removeSet
             .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
@@ -254,7 +288,7 @@ public sealed class SyncEngine : IDisposable
             await sem.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                await DownloadAndVerifyFileAsync(baseUrl, item.File, cancellationToken).ConfigureAwait(false);
+                await DownloadAndVerifyFileAsync(baseUrl, item.File, manifest.SyncServerModsToClients, cancellationToken).ConfigureAwait(false);
                 lock (dlLock)
                 {
                     nextManaged.Add(item.File.RelativePath);
@@ -285,11 +319,11 @@ public sealed class SyncEngine : IDisposable
 
         await Task.WhenAll(tasks).ConfigureAwait(false);
 
-        // Remove previously managed files that are no longer desired.
+        // Remove previously managed files (and unmanaged files in strict mode) that are no longer desired.
         foreach (string rel in toRemove)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            string fullPath = ResolveSafeClientPath(rel);
+            string fullPath = ResolveSafeClientPath(rel, allowServerMods: true);
             if (!File.Exists(fullPath)) continue;
 
             DeleteOrStageOld(fullPath);
@@ -301,6 +335,11 @@ public sealed class SyncEngine : IDisposable
                 result.RestartRequired = true;
                 result.RestartTriggerFiles.Add(rel);
             }
+        }
+
+        if (manifest.StrictPruning)
+        {
+            PruneEmptyUnmanagedDirs();
         }
 
         _prefsStore.SaveLedger(nextManaged);
@@ -317,29 +356,143 @@ public sealed class SyncEngine : IDisposable
     public static bool TriggersRestart(string relativePath)
     {
         string norm = NormalizeRelativePath(relativePath);
-        return norm.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
-               norm.StartsWith("BepInEx/patchers/", StringComparison.OrdinalIgnoreCase);
+        if (norm.StartsWith("EscapeFromTarkov_Data/", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return norm.StartsWith("BepInEx/", StringComparison.OrdinalIgnoreCase) &&
+               (norm.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith("BepInEx/patchers/", StringComparison.OrdinalIgnoreCase));
     }
 
-    public static bool IsAllowedClientRelativePath(string relativePath)
+    public static bool IsAllowedClientRelativePath(string relativePath, bool allowServerMods = false)
     {
         string norm = NormalizeRelativePath(relativePath);
         if (norm.Length == 0 || norm.Contains("..") || norm.Contains('\0')) return false;
         if (norm.Length >= 2 && char.IsLetter(norm[0]) && norm[1] == ':') return false;
 
-        return norm.StartsWith("BepInEx/plugins/", StringComparison.OrdinalIgnoreCase) ||
-               norm.StartsWith("BepInEx/config/", StringComparison.OrdinalIgnoreCase) ||
-               norm.StartsWith("BepInEx/patchers/", StringComparison.OrdinalIgnoreCase);
+        if (norm.StartsWith("BepInEx/plugins/", StringComparison.OrdinalIgnoreCase) ||
+            norm.StartsWith("BepInEx/config/", StringComparison.OrdinalIgnoreCase) ||
+            norm.StartsWith("BepInEx/patchers/", StringComparison.OrdinalIgnoreCase) ||
+            norm.StartsWith("EscapeFromTarkov_Data/", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return allowServerMods && IsServerModPath(norm);
     }
+
+    private static bool IsServerModPath(string normPath) =>
+        normPath.StartsWith("SPT_Runtime/user/mods/", StringComparison.OrdinalIgnoreCase) &&
+        !normPath.StartsWith("SPT_Runtime/user/mods/EbiFetch/", StringComparison.OrdinalIgnoreCase);
+
+    private IEnumerable<string> FindUnmanagedRemovals(
+        ManifestDto manifest,
+        Dictionary<string, DesiredClientFile> desired)
+    {
+        var desiredTopDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string rel in desired.Keys)
+        {
+            string? top = TryGetTopModDir(rel);
+            if (top is not null) desiredTopDirs.Add(top);
+        }
+
+        bool isColocated = IsColocatedServerRoot();
+        var serverHostedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var serverHostedTopDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (isColocated && manifest.Mods is not null)
+        {
+            foreach (var mod in manifest.Mods.Values)
+            {
+                if (mod?.Files is null) continue;
+                foreach (var f in mod.Files)
+                {
+                    if (!string.Equals(f.Side, "client", StringComparison.OrdinalIgnoreCase)) continue;
+                    string norm = NormalizeRelativePath(f.RelativePath);
+                    if (!IsAllowedClientRelativePath(norm)) continue;
+                    serverHostedFiles.Add(norm);
+                    string? top = TryGetTopModDir(norm);
+                    if (top is not null) serverHostedTopDirs.Add(top);
+                }
+            }
+        }
+
+        foreach (string sub in new[] { "BepInEx/plugins", "BepInEx/patchers" })
+        {
+            string dir = Path.Combine(_sptRoot, sub.Replace('/', Path.DirectorySeparatorChar));
+            if (!Directory.Exists(dir)) continue;
+
+            IEnumerable<string> files;
+            try
+            {
+                files = Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (string fullPath in files)
+            {
+                string rel = NormalizeRelativePath(fullPath.Substring(_sptRoot.Length));
+                if (!IsAllowedClientRelativePath(rel)) continue;
+                if (desired.ContainsKey(rel) || IsProtectedStrictPath(rel)) continue;
+                if (isColocated && serverHostedFiles.Contains(rel)) continue;
+
+                string? top = TryGetTopModDir(rel);
+                bool isExecutable = rel.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                                    rel.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+                bool inOwnedDir = top is not null &&
+                                  (desiredTopDirs.Contains(top) || (isColocated && serverHostedTopDirs.Contains(top)));
+
+                if (isExecutable || (top is not null && !inOwnedDir))
+                {
+                    yield return rel;
+                }
+            }
+        }
+    }
+
+    private bool IsColocatedServerRoot() =>
+        File.Exists(Path.Combine(_sptRoot, "SPT_Runtime", "user", "mods", "EbiFetch", "data", "manifest.json")) ||
+        File.Exists(Path.Combine(_sptRoot, "SPT", "user", "mods", "EbiFetch", "data", "manifest.json"));
+
+    private static string? TryGetTopModDir(string normPath)
+    {
+        var parts = normPath.Split('/');
+        if (parts.Length >= 4 &&
+            parts[0].Equals("BepInEx", StringComparison.OrdinalIgnoreCase) &&
+            (parts[1].Equals("plugins", StringComparison.OrdinalIgnoreCase) ||
+             parts[1].Equals("patchers", StringComparison.OrdinalIgnoreCase)))
+        {
+            return $"{parts[0]}/{parts[1]}/{parts[2]}";
+        }
+
+        return null;
+    }
+
+    private static bool IsProtectedStrictPath(string normPath) =>
+        normPath.Equals(SelfPluginRelativePath, StringComparison.OrdinalIgnoreCase) ||
+        normPath.StartsWith("BepInEx/plugins/spt/", StringComparison.OrdinalIgnoreCase) ||
+        normPath.Equals("BepInEx/patchers/spt-prepatch.dll", StringComparison.OrdinalIgnoreCase) ||
+        normPath.StartsWith("BepInEx/plugins/Fika/Fika.Headless", StringComparison.OrdinalIgnoreCase) ||
+        normPath.StartsWith("BepInEx/plugins/Fika/LICENSE-HEADLESS", StringComparison.OrdinalIgnoreCase) ||
+        normPath.EndsWith(OldFileSuffix, StringComparison.OrdinalIgnoreCase) ||
+        normPath.EndsWith(PartFileSuffix, StringComparison.OrdinalIgnoreCase);
 
     private static bool IsSeedIfMissingConfig(DesiredClientFile file) =>
         string.Equals(file.ConfigPolicy, "seed_if_missing", StringComparison.OrdinalIgnoreCase) &&
         (file.RelativePath.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase) ||
          file.RelativePath.StartsWith("BepInEx/config/", StringComparison.OrdinalIgnoreCase));
 
-    private async Task DownloadAndVerifyFileAsync(string baseUrl, DesiredClientFile file, CancellationToken cancellationToken)
+    private async Task DownloadAndVerifyFileAsync(
+        string baseUrl,
+        DesiredClientFile file,
+        bool allowServerMods,
+        CancellationToken cancellationToken)
     {
-        string destPath = ResolveSafeClientPath(file.RelativePath);
+        string destPath = ResolveSafeClientPath(file.RelativePath, allowServerMods);
         string destDir = Path.GetDirectoryName(destPath)!;
         Directory.CreateDirectory(destDir);
 
@@ -416,6 +569,47 @@ public sealed class SyncEngine : IDisposable
         }
     }
 
+    private void PruneEmptyUnmanagedDirs()
+    {
+        foreach (string sub in new[] { "BepInEx/plugins", "BepInEx/patchers" })
+        {
+            string root = Path.Combine(_sptRoot, sub.Replace('/', Path.DirectorySeparatorChar));
+            if (!Directory.Exists(root)) continue;
+
+            IEnumerable<string> dirs;
+            try
+            {
+                // Deepest-first so nested empty folders collapse cleanly to their parent.
+                dirs = Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories)
+                    .OrderByDescending(d => d.Length)
+                    .ToList();
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (string dir in dirs)
+            {
+                string rel = NormalizeRelativePath(dir.Substring(_sptRoot.Length));
+                if (rel.Equals("BepInEx/plugins/spt", StringComparison.OrdinalIgnoreCase) ||
+                    rel.StartsWith("BepInEx/plugins/spt/", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
+                    {
+                        Directory.Delete(dir);
+                    }
+                }
+                catch { /* ignore locked or race-modified folders */ }
+            }
+        }
+    }
+
     private void PruneEmptyParents(string? dirPath)
     {
         var protectedRoots = new HashSet<string>(
@@ -425,7 +619,14 @@ public sealed class SyncEngine : IDisposable
                 Path.GetFullPath(Path.Combine(_sptRoot, "BepInEx")),
                 Path.GetFullPath(Path.Combine(_sptRoot, "BepInEx", "plugins")),
                 Path.GetFullPath(Path.Combine(_sptRoot, "BepInEx", "config")),
-                Path.GetFullPath(Path.Combine(_sptRoot, "BepInEx", "patchers"))
+                Path.GetFullPath(Path.Combine(_sptRoot, "BepInEx", "patchers")),
+                Path.GetFullPath(Path.Combine(_sptRoot, "EscapeFromTarkov_Data")),
+                Path.GetFullPath(Path.Combine(_sptRoot, "EscapeFromTarkov_Data", "Managed")),
+                Path.GetFullPath(Path.Combine(_sptRoot, "EscapeFromTarkov_Data", "StreamingAssets")),
+                Path.GetFullPath(Path.Combine(_sptRoot, "EscapeFromTarkov_Data", "Plugins")),
+                Path.GetFullPath(Path.Combine(_sptRoot, "SPT_Runtime")),
+                Path.GetFullPath(Path.Combine(_sptRoot, "SPT_Runtime", "user")),
+                Path.GetFullPath(Path.Combine(_sptRoot, "SPT_Runtime", "user", "mods"))
             },
             StringComparer.OrdinalIgnoreCase);
 
@@ -444,10 +645,10 @@ public sealed class SyncEngine : IDisposable
         }
     }
 
-    private string ResolveSafeClientPath(string relativePath)
+    private string ResolveSafeClientPath(string relativePath, bool allowServerMods = false)
     {
         string norm = NormalizeRelativePath(relativePath);
-        if (!IsAllowedClientRelativePath(norm))
+        if (!IsAllowedClientRelativePath(norm, allowServerMods))
         {
             throw new InvalidOperationException($"Refusing unsafe client path '{relativePath}'.");
         }

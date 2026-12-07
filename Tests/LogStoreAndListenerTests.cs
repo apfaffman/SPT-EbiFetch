@@ -59,6 +59,16 @@ public sealed class LogStoreAndListenerTests : IDisposable
         Assert.NotNull(latestPath);
         Assert.Equal("log-entry-7", await File.ReadAllTextAsync(latestPath!));
 
+        // Previous-session rotated logs are also accepted
+        using var prevOut = GzipString("prev-bepinex");
+        using var prevPlayer = GzipString("prev-unity");
+        var prevBatch = await store.SaveBatchAsync("670000000000000000000001",
+        [
+            new UploadedLogPart("LogOutput-prev.log.gz", prevOut, IsGzipped: true),
+            new UploadedLogPart("Player-prev.log.gz", prevPlayer, IsGzipped: true)
+        ]);
+        Assert.Equal(["LogOutput-prev.log", "Player-prev.log"], prevBatch.Files.Select(f => f.FileName));
+
         // Disallowed filename rejected
         using var badStream = new MemoryStream(Encoding.UTF8.GetBytes("bad"));
         await Assert.ThrowsAsync<InvalidDataException>(() =>

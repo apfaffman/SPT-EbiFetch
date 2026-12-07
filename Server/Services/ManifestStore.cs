@@ -51,6 +51,8 @@ public sealed class ManifestStore(ServerPathService paths, ILogger<ManifestStore
             {
                 SchemaVersion = loaded?.SchemaVersion is > 0 ? loaded.SchemaVersion : 1,
                 UpdatedAt = loaded?.UpdatedAt ?? DateTimeOffset.UtcNow,
+                StrictPruning = loaded?.StrictPruning ?? false,
+                SyncServerModsToClients = loaded?.SyncServerModsToClients ?? false,
                 Mods = mods
             };
 
@@ -107,10 +109,35 @@ public sealed class ManifestStore(ServerPathService paths, ILogger<ManifestStore
                 throw new KeyNotFoundException($"Mod '{modId}' is not in manifest.");
             }
 
-            doc.Mods[modId] = mod with { Tier = tier };
+            doc.Mods[modId] = mod with
+            {
+                Tier = tier,
+                SyncToHeadless = tier == ModTiers.Enforced && mod.SyncToHeadless
+            };
             return doc;
         }, cancellationToken);
     }
+
+    public Task<ManifestDocument> SetSyncToHeadlessAsync(string modId, bool syncToHeadless, CancellationToken cancellationToken = default) =>
+        UpdateAsync(doc =>
+        {
+            if (!doc.Mods.TryGetValue(modId, out var mod))
+            {
+                throw new KeyNotFoundException($"Mod '{modId}' is not in manifest.");
+            }
+
+            doc.Mods[modId] = mod with
+            {
+                SyncToHeadless = mod.Tier == ModTiers.Enforced && syncToHeadless
+            };
+            return doc;
+        }, cancellationToken);
+
+    public Task<ManifestDocument> SetStrictPruningAsync(bool enabled, CancellationToken cancellationToken = default) =>
+        UpdateAsync(doc => doc with { StrictPruning = enabled }, cancellationToken);
+
+    public Task<ManifestDocument> SetSyncServerModsToClientsAsync(bool enabled, CancellationToken cancellationToken = default) =>
+        UpdateAsync(doc => doc with { SyncServerModsToClients = enabled }, cancellationToken);
 
     public Task<ManifestDocument> SetConfigPolicyAsync(string modId, string policy, CancellationToken cancellationToken = default)
     {
@@ -131,18 +158,29 @@ public sealed class ManifestStore(ServerPathService paths, ILogger<ManifestStore
         }, cancellationToken);
     }
 
-    /// <summary>Returns the matching client-side ModFileEntry if and only if it is tracked in manifest.json.</summary>
+    /// <summary>
+    /// Returns the matching ModFileEntry if it is tracked in manifest.json and allowed for client download
+    /// (side == "client", or side == "server" when SyncServerModsToClients is enabled).
+    /// </summary>
     public ModFileEntry? FindClientFile(string canonicalRelativePath)
     {
         string normalized = canonicalRelativePath.Replace('\\', '/').TrimStart('/');
+        if (paths.IsProtectedSelfPath(normalized))
+        {
+            return null;
+        }
+
         _gate.Wait();
         try
         {
+            bool allowServer = _current.SyncServerModsToClients;
             foreach (var mod in _current.Mods.Values)
             {
                 foreach (var file in mod.Files)
                 {
-                    if (file.Side == FileSides.Client &&
+                    bool sideAllowed = file.Side == FileSides.Client ||
+                                       (allowServer && file.Side == FileSides.Server);
+                    if (sideAllowed &&
                         file.RelativePath.Equals(normalized, StringComparison.OrdinalIgnoreCase))
                     {
                         return file;

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
@@ -48,7 +49,11 @@ public sealed class ForgeClient : IDisposable
     private const int BatchSize = 25;
     private const long MaxDownloadBytes = 8L * 1024 * 1024 * 1024; // 8 GiB
     private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(5);
-    private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        NumberHandling = JsonNumberHandling.AllowReadingFromString
+    };
 
     private readonly string _apiBaseUrl;
     private readonly string _siteUrl;
@@ -187,7 +192,7 @@ public sealed class ForgeClient : IDisposable
                 v.Id,
                 v.Version ?? string.Empty,
                 !string.IsNullOrWhiteSpace(v.Link) ? v.Link : $"{_siteUrl}/mod/download/{raw.Id}/{raw.Slug}/{v.Version}",
-                v.ContentLength,
+                v.ContentLength ?? 0,
                 v.SptVersionConstraint ?? string.Empty,
                 v.FikaCompatibility ?? string.Empty,
                 v.SptVersions ?? [],
@@ -355,7 +360,8 @@ public sealed class ForgeClient : IDisposable
     public async Task<string> DownloadArchiveAsync(
         string downloadUrl,
         string stagingRoot,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IProgress<(long BytesDownloaded, long? TotalBytes)>? progress = null)
     {
         if (!Uri.TryCreate(downloadUrl.Trim(), UriKind.Absolute, out var uri) ||
             (uri.Scheme != Uri.UriSchemeHttps &&
@@ -364,12 +370,16 @@ public sealed class ForgeClient : IDisposable
             throw new ArgumentException($"Refusing invalid or insecure download URL '{downloadUrl}'.", nameof(downloadUrl));
         }
 
+        var sw = Stopwatch.StartNew();
+        _logger.LogInformation("EbiFetch: starting Forge download from {Url}", uri);
+
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
         req.Headers.UserAgent.ParseAdd("EbiFetch/0.1");
 
         using var resp = await _dlHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         resp.EnsureSuccessStatusCode();
 
+        long? totalBytes = resp.Content.Headers.ContentLength;
         string fileName = ResolveArchiveFileName(resp);
         string subDir = Path.Combine(stagingRoot, $"forge-{Guid.NewGuid():N}");
         Directory.CreateDirectory(subDir);
@@ -382,7 +392,11 @@ public sealed class ForgeClient : IDisposable
 
             var buffer = new byte[81920];
             long total = 0;
+            long lastUiMs = -1000;
+            long lastLogMs = 0;
             int read;
+            progress?.Report((0, totalBytes));
+
             while ((read = await src.ReadAsync(buffer, cancellationToken)) > 0)
             {
                 total += read;
@@ -392,8 +406,37 @@ public sealed class ForgeClient : IDisposable
                 }
 
                 await dst.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+
+                long elapsedMs = sw.ElapsedMilliseconds;
+                if (elapsedMs - lastUiMs >= 250)
+                {
+                    lastUiMs = elapsedMs;
+                    progress?.Report((total, totalBytes));
+                }
+
+                if (elapsedMs - lastLogMs >= 5000)
+                {
+                    lastLogMs = elapsedMs;
+                    if (totalBytes is > 0)
+                    {
+                        double pct = total * 100.0 / totalBytes.Value;
+                        _logger.LogInformation(
+                            "EbiFetch: downloading '{File}' — {Done:F1} / {Total:F1} MiB ({Pct:F0}%)",
+                            fileName, total / (1024.0 * 1024.0), totalBytes.Value / (1024.0 * 1024.0), pct);
+                    }
+                    else
+                    {
+                        _logger.LogInformation(
+                            "EbiFetch: downloading '{File}' — {Done:F1} MiB",
+                            fileName, total / (1024.0 * 1024.0));
+                    }
+                }
             }
 
+            progress?.Report((total, totalBytes ?? total));
+            _logger.LogInformation(
+                "EbiFetch: downloaded '{File}' ({Size:F1} MiB) in {Sec:F1}s",
+                fileName, total / (1024.0 * 1024.0), sw.Elapsed.TotalSeconds);
             return destPath;
         }
         catch
@@ -741,7 +784,7 @@ public sealed class ForgeClient : IDisposable
         public int Id { get; set; }
         public string? Version { get; set; }
         public string? Link { get; set; }
-        [JsonPropertyName("content_length")] public long ContentLength { get; set; }
+        [JsonPropertyName("content_length")] public long? ContentLength { get; set; }
         [JsonPropertyName("spt_version_constraint")] public string? SptVersionConstraint { get; set; }
         [JsonPropertyName("fika_compatibility")] public string? FikaCompatibility { get; set; }
         [JsonPropertyName("spt_versions")] public List<string>? SptVersions { get; set; }

@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using BepInEx;
+using BepInEx.Bootstrap;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using EFT.Communications;
@@ -57,6 +58,12 @@ public sealed class Plugin : BaseUnityPlugin
         _overlay.Draw();
     }
 
+    private void OnApplicationQuit()
+    {
+        // Snapshot live LogOutput.log before exit so the next boot can upload it before BepInEx truncates it.
+        LogUploader.SnapshotLogOutput(BepInEx.Paths.BepInExRootPath);
+    }
+
     private void OnDestroy()
     {
         _cts.Cancel();
@@ -73,9 +80,9 @@ public sealed class Plugin : BaseUnityPlugin
             "Upload Logs",
             prefs.UploadLogs,
             new ConfigDescription(
-                "Automatically gzip and upload LogOutput.log and Player.log to the EbiFetch server at startup.",
+                "Automatically gzip and upload LogOutput.log, LogOutput-prev.log, Player.log, and Player-prev.log at startup.",
                 null,
-                new ConfigurationManagerAttributes { Order = 2 }));
+                new ConfigurationManagerAttributes { Order = 3 }));
 
         _suppressConfigEvents = true;
         _uploadLogsEntry.Value = prefs.UploadLogs;
@@ -89,6 +96,35 @@ public sealed class Plugin : BaseUnityPlugin
             _prefsStore.SavePrefs(current);
             NotifyUser($"EbiFetch: Client log upload {(current.UploadLogs ? "enabled" : "disabled")} (saved to ebifetch-prefs.json).");
         };
+
+        Config.Bind(
+            "General",
+            "Upload Logs Now",
+            string.Empty,
+            new ConfigDescription(
+                "Immediately compress and upload current and previous session logs to the EbiFetch server.",
+                null,
+                new ConfigurationManagerAttributes
+                {
+                    Order = 2,
+                    HideDefaultButton = true,
+                    CustomDrawer = _ =>
+                    {
+                        if (GUILayout.Button("Upload Logs Now", GUILayout.ExpandWidth(true)))
+                        {
+                            ClientPrefs current = ResolveAndPersistRuntimePrefs();
+                            if (string.IsNullOrWhiteSpace(current.ServerUrl) || string.IsNullOrWhiteSpace(current.ProfileId))
+                            {
+                                NotifyUser("EbiFetch: Cannot upload logs — serverUrl or profileId is missing.");
+                            }
+                            else
+                            {
+                                NotifyUser("EbiFetch: Uploading client logs...");
+                                StartBackgroundLogUpload(current, notifyUser: true);
+                            }
+                        }
+                    }
+                }));
 
         _uploadTokenEntry = Config.Bind(
             "General",
@@ -109,7 +145,14 @@ public sealed class Plugin : BaseUnityPlugin
             yield break;
         }
 
-        _overlay.IsSyncing = true;
+        bool isHeadless = Chainloader.PluginInfos.ContainsKey("com.fika.headless") ||
+                          SyncEngine.DetectHeadless(BepInEx.Paths.GameRootPath);
+        if (isHeadless)
+        {
+            Logger.LogInfo("EbiFetch: Fika Headless detected — syncing enforced headless-tagged mods only.");
+        }
+
+        _overlay.IsSyncing = !isHeadless;
         _overlay.StatusText = "Contacting EbiFetch server...";
 
         string latestStatus = _overlay.StatusText;
@@ -120,7 +163,7 @@ public sealed class Plugin : BaseUnityPlugin
                 : p.Phase;
         });
 
-        Task<SyncResult> syncTask = Task.Run(() => _syncEngine.SyncAsync(prefs, progress, _cts.Token), _cts.Token);
+        Task<SyncResult> syncTask = Task.Run(() => _syncEngine.SyncAsync(prefs, progress, _cts.Token, isHeadless), _cts.Token);
 
         while (!syncTask.IsCompleted)
         {
@@ -148,16 +191,22 @@ public sealed class Plugin : BaseUnityPlugin
             $"EbiFetch sync complete: {result.Added} added, {result.Updated} updated, " +
             $"{result.Removed} removed, {result.SkippedConfig} config(s) preserved.");
 
-        BindOptionalModToggles(result.Manifest, prefs);
+        if (!isHeadless)
+        {
+            BindOptionalModToggles(result.Manifest, prefs);
+        }
 
         if (result.RestartRequired)
         {
             Logger.LogWarning(
                 $"EbiFetch modified {result.RestartTriggerFiles.Count} DLL/patcher file(s). Please exit and restart SPT.");
-            _overlay.RestartSummary =
-                $"Changes: +{result.Added} added, ~{result.Updated} updated, -{result.Removed} removed.";
-            _overlay.RestartFiles = result.RestartTriggerFiles;
-            _overlay.ShowRestartModal = true;
+            if (!isHeadless)
+            {
+                _overlay.RestartSummary =
+                    $"Changes: +{result.Added} added, ~{result.Updated} updated, -{result.Removed} removed.";
+                _overlay.RestartFiles = result.RestartTriggerFiles;
+                _overlay.ShowRestartModal = true;
+            }
         }
 
         if (prefs.UploadLogs && !string.IsNullOrWhiteSpace(prefs.ProfileId))
@@ -263,7 +312,7 @@ public sealed class Plugin : BaseUnityPlugin
         NotifyUser($"EbiFetch: {verb} '{modName}'. Restart SPT to apply file changes.");
     }
 
-    private void StartBackgroundLogUpload(ClientPrefs prefs)
+    private void StartBackgroundLogUpload(ClientPrefs prefs, bool notifyUser = false)
     {
         string serverUrl = prefs.ServerUrl;
         string profileId = prefs.ProfileId;
@@ -284,11 +333,17 @@ public sealed class Plugin : BaseUnityPlugin
                 if (uploaded.Count > 0)
                 {
                     Logger.LogInfo($"EbiFetch: uploaded client log(s) for profile {profileId}: {string.Join(", ", uploaded)}");
+                    if (notifyUser) _overlay.ShowToast($"EbiFetch: Uploaded {uploaded.Count} log file(s).");
+                }
+                else if (notifyUser)
+                {
+                    _overlay.ShowToast("EbiFetch: No log files found to upload.");
                 }
             }
             catch (Exception ex)
             {
                 Logger.LogWarning($"EbiFetch: client log upload failed: {ex.Message}");
+                if (notifyUser) _overlay.ShowToast($"EbiFetch: Log upload failed ({ex.Message}).", 8f);
             }
         }, _cts.Token);
     }

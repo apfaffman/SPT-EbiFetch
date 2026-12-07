@@ -11,7 +11,8 @@ namespace PFAFFO.EbiFetch.Services;
 internal sealed class SyncOverlay
 {
     private const int RestartWindowId = 0xEB1F01;
-    private Rect _restartRect = new Rect(0, 0, 520, 260);
+    private Rect _restartRect = new Rect(0, 0, 580, 380);
+    private Vector2 _restartScroll;
     private bool _rectCentered;
 
     public bool IsSyncing { get; set; }
@@ -43,6 +44,8 @@ internal sealed class SyncOverlay
         {
             if (!_rectCentered)
             {
+                _restartRect.width = Mathf.Min(580f, Screen.width - 40f);
+                _restartRect.height = Mathf.Min(380f, Screen.height - 40f);
                 _restartRect.x = (Screen.width - _restartRect.width) * 0.5f;
                 _restartRect.y = (Screen.height - _restartRect.height) * 0.5f;
                 _rectCentered = true;
@@ -75,20 +78,20 @@ internal sealed class SyncOverlay
 
         if (RestartFiles.Count > 0)
         {
-            GUILayout.Space(4);
-            int shown = Math.Min(RestartFiles.Count, 5);
-            for (int i = 0; i < shown; i++)
+            GUILayout.Space(6);
+            _restartScroll = GUILayout.BeginScrollView(_restartScroll, GUILayout.ExpandHeight(true));
+            for (int i = 0; i < RestartFiles.Count; i++)
             {
                 GUILayout.Label($"  • {RestartFiles[i]}");
             }
-
-            if (RestartFiles.Count > shown)
-            {
-                GUILayout.Label($"  … and {RestartFiles.Count - shown} more file(s)");
-            }
+            GUILayout.EndScrollView();
+        }
+        else
+        {
+            GUILayout.FlexibleSpace();
         }
 
-        GUILayout.FlexibleSpace();
+        GUILayout.Space(8);
         GUILayout.BeginHorizontal();
         if (GUILayout.Button("Exit SPT Now", GUILayout.Height(30)))
         {
@@ -99,6 +102,7 @@ internal sealed class SyncOverlay
             ShowRestartModal = false;
         }
         GUILayout.EndHorizontal();
-        GUI.DragWindow();
+        GUILayout.Space(4);
+        GUI.DragWindow(new Rect(0, 0, 10000, 24));
     }
 }

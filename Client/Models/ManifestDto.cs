@@ -8,6 +8,12 @@ public sealed class ManifestDto
     [JsonProperty("schemaVersion")]
     public int SchemaVersion { get; set; } = 1;
 
+    [JsonProperty("strictPruning")]
+    public bool StrictPruning { get; set; }
+
+    [JsonProperty("syncServerModsToClients")]
+    public bool SyncServerModsToClients { get; set; }
+
     [JsonProperty("mods")]
     public Dictionary<string, ManifestModDto> Mods { get; set; } = new Dictionary<string, ManifestModDto>();
 }
@@ -19,6 +25,9 @@ public sealed class ManifestModDto
 
     [JsonProperty("tier")]
     public string Tier { get; set; } = "enforced";
+
+    [JsonProperty("syncToHeadless")]
+    public bool SyncToHeadless { get; set; }
 
     [JsonProperty("version")]
     public string Version { get; set; } = string.Empty;

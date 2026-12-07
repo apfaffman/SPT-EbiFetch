@@ -26,15 +26,18 @@ const (
 )
 
 type ManifestDocument struct {
-	SchemaVersion int                    `json:"schemaVersion"`
-	UpdatedAt     string                 `json:"updatedAt,omitempty"`
-	Mods          map[string]ManifestMod `json:"mods"`
+	SchemaVersion           int                    `json:"schemaVersion"`
+	UpdatedAt               string                 `json:"updatedAt,omitempty"`
+	StrictPruning           bool                   `json:"strictPruning"`
+	SyncServerModsToClients bool                   `json:"syncServerModsToClients"`
+	Mods                    map[string]ManifestMod `json:"mods"`
 }
 
 type ManifestMod struct {
-	Name         string         `json:"name"`
-	Tier         string         `json:"tier"`
-	Version      string         `json:"version"`
+	Name           string         `json:"name"`
+	Tier           string         `json:"tier"`
+	SyncToHeadless bool           `json:"syncToHeadless"`
+	Version        string         `json:"version"`
 	ForgeId      *int           `json:"forgeId,omitempty"`
 	ForgeUrl     string         `json:"forgeUrl,omitempty"`
 	Description  string         `json:"description"`
@@ -68,16 +71,19 @@ type SyncEvent struct {
 }
 
 type SyncResult struct {
-	Added         int `json:"added"`
-	Updated       int `json:"updated"`
-	Removed       int `json:"removed"`
-	SkippedConfig int `json:"skippedConfig"`
+	Added         int      `json:"added"`
+	Updated       int      `json:"updated"`
+	Removed       int      `json:"removed"`
+	SkippedConfig int      `json:"skippedConfig"`
+	UploadedLogs  []string `json:"uploadedLogs,omitempty"`
+	LogUploadErr  string   `json:"logUploadError,omitempty"`
 }
 
 type SyncEngine struct {
-	sptRoot string
-	store   *StateStore
-	http    *http.Client
+	sptRoot    string
+	store      *StateStore
+	http       *http.Client
+	isHeadless bool
 }
 
 func NewSPTHTTPClient(strictTLS bool) *http.Client {
@@ -94,11 +100,19 @@ func NewSyncEngine(sptRoot string, store *StateStore, client *http.Client) *Sync
 	if client == nil {
 		client = NewSPTHTTPClient(false)
 	}
+	cleanRoot := filepath.Clean(sptRoot)
 	return &SyncEngine{
-		sptRoot: filepath.Clean(sptRoot),
-		store:   store,
-		http:    client,
+		sptRoot:    cleanRoot,
+		store:      store,
+		http:       client,
+		isHeadless: DetectHeadless(cleanRoot),
 	}
+}
+
+func DetectHeadless(sptRoot string) bool {
+	p := filepath.Join(sptRoot, "BepInEx", "plugins", "Fika", "Fika.Headless.dll")
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
 }
 
 func (e *SyncEngine) FetchManifest(ctx context.Context, serverURL string) (ManifestDocument, error) {
@@ -132,6 +146,10 @@ func (e *SyncEngine) FetchManifest(ctx context.Context, serverURL string) (Manif
 }
 
 func ComputeDesiredFiles(manifest ManifestDocument, prefs ClientPrefs) map[string]DesiredFile {
+	return ComputeDesiredFilesForMode(manifest, prefs, false)
+}
+
+func ComputeDesiredFilesForMode(manifest ManifestDocument, prefs ClientPrefs, isHeadless bool) map[string]DesiredFile {
 	enabled := make(map[string]struct{}, len(prefs.EnabledOptionalMods))
 	for _, id := range prefs.EnabledOptionalMods {
 		enabled[strings.ToLower(strings.TrimSpace(id))] = struct{}{}
@@ -140,9 +158,14 @@ func ComputeDesiredFiles(manifest ManifestDocument, prefs ClientPrefs) map[strin
 	desired := make(map[string]DesiredFile)
 	for modID, mod := range manifest.Mods {
 		tier := strings.ToLower(strings.TrimSpace(mod.Tier))
-		include := tier == "enforced"
-		if tier == "optional" {
-			_, include = enabled[strings.ToLower(strings.TrimSpace(modID))]
+		var include bool
+		if isHeadless {
+			include = (tier == "enforced" && mod.SyncToHeadless) || tier == "headless"
+		} else {
+			include = tier == "enforced"
+			if tier == "optional" {
+				_, include = enabled[strings.ToLower(strings.TrimSpace(modID))]
+			}
 		}
 		if !include {
 			continue
@@ -154,11 +177,13 @@ func ComputeDesiredFiles(manifest ManifestDocument, prefs ClientPrefs) map[strin
 		}
 
 		for _, f := range mod.Files {
-			if !strings.EqualFold(f.Side, "client") {
+			sideAllowed := strings.EqualFold(f.Side, "client") ||
+				(manifest.SyncServerModsToClients && strings.EqualFold(f.Side, "server"))
+			if !sideAllowed {
 				continue
 			}
 			norm := normalizeRelPath(f.RelativePath)
-			if !isAllowedClientRelPath(norm) {
+			if !isAllowedClientRelPath(norm, manifest.SyncServerModsToClients) {
 				continue
 			}
 			desired[strings.ToLower(norm)] = DesiredFile{
@@ -182,13 +207,15 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 		return SyncResult{}, errors.New("serverUrl is required")
 	}
 
+	e.sweepOldFiles()
+
 	emit(SyncEvent{Type: "progress", Phase: "Fetching server manifest..."})
 	manifest, err := e.FetchManifest(ctx, base)
 	if err != nil {
 		return SyncResult{}, err
 	}
 
-	desired := ComputeDesiredFiles(manifest, prefs)
+	desired := ComputeDesiredFilesForMode(manifest, prefs, e.isHeadless)
 	ledger, err := e.store.LoadLedger()
 	if err != nil {
 		return SyncResult{}, err
@@ -220,7 +247,7 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 			return SyncResult{}, err
 		}
 		entry := desired[k]
-		fullPath, err := e.resolveSafePath(entry.RelativePath)
+		fullPath, err := e.resolveSafePath(entry.RelativePath, manifest.SyncServerModsToClients)
 		if err != nil {
 			return SyncResult{}, err
 		}
@@ -276,7 +303,7 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 				return
 			}
 
-			if err := e.downloadAndVerify(dlCtx, base, j.file); err != nil {
+			if err := e.downloadAndVerify(dlCtx, base, j.file, manifest.SyncServerModsToClients); err != nil {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err
@@ -310,21 +337,34 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 		return SyncResult{}, firstErr
 	}
 
-	// Remove previously managed files no longer desired (strictly scoped to ledger).
-	var toRemove []string
+	// Remove previously managed files no longer desired, plus unmanaged plugins/patchers when strictPruning is on.
+	colocated := e.isColocatedServerRoot()
+	removeMap := make(map[string]string)
 	for lower, orig := range prevManaged {
 		if _, wanted := desired[lower]; wanted {
 			continue
 		}
-		if !isAllowedClientRelPath(orig) || strings.EqualFold(orig, selfPluginRelPath) {
+		if !isAllowedClientRelPath(orig, true) || strings.EqualFold(orig, selfPluginRelPath) {
 			continue
 		}
+		if colocated && isServerModRelPath(orig) {
+			continue
+		}
+		removeMap[lower] = orig
+	}
+	if manifest.StrictPruning {
+		for _, extra := range e.findUnmanagedRemovals(manifest, desired) {
+			removeMap[strings.ToLower(extra)] = extra
+		}
+	}
+	toRemove := make([]string, 0, len(removeMap))
+	for _, orig := range removeMap {
 		toRemove = append(toRemove, orig)
 	}
 	sort.Strings(toRemove)
 
 	for _, rel := range toRemove {
-		fullPath, err := e.resolveSafePath(rel)
+		fullPath, err := e.resolveSafePath(rel, true)
 		if err != nil {
 			continue
 		}
@@ -332,6 +372,10 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 			result.Removed++
 			e.pruneEmptyParents(filepath.Dir(fullPath))
 		}
+	}
+
+	if manifest.StrictPruning {
+		e.pruneEmptyUnmanagedDirs()
 	}
 
 	finalManaged := make([]string, 0, len(nextManaged))
@@ -345,8 +389,8 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 	return result, nil
 }
 
-func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL string, file DesiredFile) error {
-	destPath, err := e.resolveSafePath(file.RelativePath)
+func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL string, file DesiredFile, allowServerMods bool) error {
+	destPath, err := e.resolveSafePath(file.RelativePath, allowServerMods)
 	if err != nil {
 		return err
 	}
@@ -419,9 +463,9 @@ func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL string, file
 	return nil
 }
 
-func (e *SyncEngine) resolveSafePath(rel string) (string, error) {
+func (e *SyncEngine) resolveSafePath(rel string, allowServerMods bool) (string, error) {
 	norm := normalizeRelPath(rel)
-	if !isAllowedClientRelPath(norm) {
+	if !isAllowedClientRelPath(norm, allowServerMods) {
 		return "", fmt.Errorf("refusing unsafe client path %q", rel)
 	}
 	full := filepath.Join(e.sptRoot, filepath.FromSlash(norm))
@@ -433,13 +477,67 @@ func (e *SyncEngine) resolveSafePath(rel string) (string, error) {
 	return cleanFull, nil
 }
 
+func (e *SyncEngine) sweepOldFiles() {
+	for _, sub := range []string{"BepInEx/plugins", "BepInEx/config", "BepInEx/patchers", "EscapeFromTarkov_Data/Managed", "EscapeFromTarkov_Data/Plugins", "SPT_Runtime/user/mods"} {
+		rootDir := filepath.Join(e.sptRoot, filepath.FromSlash(sub))
+		_ = filepath.WalkDir(rootDir, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil || d.IsDir() {
+				return nil
+			}
+			if strings.HasSuffix(strings.ToLower(d.Name()), ".ebifetch-old") {
+				if err := os.Remove(path); err == nil {
+					e.pruneEmptyParents(filepath.Dir(path))
+				}
+			}
+			return nil
+		})
+	}
+}
+
+func (e *SyncEngine) pruneEmptyUnmanagedDirs() {
+	for _, sub := range []string{"BepInEx/plugins", "BepInEx/patchers"} {
+		rootDir := filepath.Join(e.sptRoot, filepath.FromSlash(sub))
+		var dirs []string
+		_ = filepath.WalkDir(rootDir, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil || !d.IsDir() || path == rootDir {
+				return nil
+			}
+			dirs = append(dirs, path)
+			return nil
+		})
+		// Deepest-first so nested empty folders collapse cleanly.
+		sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
+		for _, dir := range dirs {
+			relPath, err := filepath.Rel(e.sptRoot, dir)
+			if err != nil {
+				continue
+			}
+			lower := strings.ToLower(normalizeRelPath(relPath))
+			if lower == "bepinex/plugins/spt" || strings.HasPrefix(lower, "bepinex/plugins/spt/") {
+				continue
+			}
+			entries, err := os.ReadDir(dir)
+			if err == nil && len(entries) == 0 {
+				_ = os.Remove(dir)
+			}
+		}
+	}
+}
+
 func (e *SyncEngine) pruneEmptyParents(dir string) {
 	protected := map[string]struct{}{
 		strings.ToLower(e.sptRoot):                                          {},
 		strings.ToLower(filepath.Join(e.sptRoot, "BepInEx")):                {},
 		strings.ToLower(filepath.Join(e.sptRoot, "BepInEx", "plugins")):     {},
-		strings.ToLower(filepath.Join(e.sptRoot, "BepInEx", "config")):      {},
-		strings.ToLower(filepath.Join(e.sptRoot, "BepInEx", "patchers")):    {},
+		strings.ToLower(filepath.Join(e.sptRoot, "BepInEx", "config")):           {},
+		strings.ToLower(filepath.Join(e.sptRoot, "BepInEx", "patchers")):                    {},
+		strings.ToLower(filepath.Join(e.sptRoot, "EscapeFromTarkov_Data")):                    {},
+		strings.ToLower(filepath.Join(e.sptRoot, "EscapeFromTarkov_Data", "Managed")):         {},
+		strings.ToLower(filepath.Join(e.sptRoot, "EscapeFromTarkov_Data", "StreamingAssets")): {},
+		strings.ToLower(filepath.Join(e.sptRoot, "EscapeFromTarkov_Data", "Plugins")):         {},
+		strings.ToLower(filepath.Join(e.sptRoot, "SPT_Runtime")):                              {},
+		strings.ToLower(filepath.Join(e.sptRoot, "SPT_Runtime", "user")):         {},
+		strings.ToLower(filepath.Join(e.sptRoot, "SPT_Runtime", "user", "mods")): {},
 	}
 
 	cur := filepath.Clean(dir)
@@ -462,7 +560,114 @@ func (e *SyncEngine) pruneEmptyParents(dir string) {
 	}
 }
 
-func isAllowedClientRelPath(norm string) bool {
+func (e *SyncEngine) findUnmanagedRemovals(manifest ManifestDocument, desired map[string]DesiredFile) []string {
+	desiredTopDirs := make(map[string]struct{})
+	for _, d := range desired {
+		if top := topModDir(d.RelativePath); top != "" {
+			desiredTopDirs[strings.ToLower(top)] = struct{}{}
+		}
+	}
+
+	colocated := e.isColocatedServerRoot()
+	serverHostedFiles := make(map[string]struct{})
+	serverHostedTopDirs := make(map[string]struct{})
+	if colocated {
+		for _, mod := range manifest.Mods {
+			for _, f := range mod.Files {
+				if !strings.EqualFold(f.Side, "client") {
+					continue
+				}
+				norm := normalizeRelPath(f.RelativePath)
+				if !isAllowedClientRelPath(norm, false) {
+					continue
+				}
+				serverHostedFiles[strings.ToLower(norm)] = struct{}{}
+				if top := topModDir(norm); top != "" {
+					serverHostedTopDirs[strings.ToLower(top)] = struct{}{}
+				}
+			}
+		}
+	}
+
+	var extras []string
+	for _, sub := range []string{"BepInEx/plugins", "BepInEx/patchers"} {
+		rootDir := filepath.Join(e.sptRoot, filepath.FromSlash(sub))
+		_ = filepath.WalkDir(rootDir, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil || d.IsDir() {
+				return nil
+			}
+			relPath, err := filepath.Rel(e.sptRoot, path)
+			if err != nil {
+				return nil
+			}
+			norm := normalizeRelPath(relPath)
+			lower := strings.ToLower(norm)
+			if !isAllowedClientRelPath(norm, false) {
+				return nil
+			}
+			if _, ok := desired[lower]; ok || isProtectedStrictPath(norm) {
+				return nil
+			}
+			if colocated {
+				if _, ok := serverHostedFiles[lower]; ok {
+					return nil
+				}
+			}
+
+			top := topModDir(norm)
+			isExec := strings.HasSuffix(lower, ".dll") || strings.HasSuffix(lower, ".exe")
+			inOwnedDir := false
+			if top != "" {
+				topLower := strings.ToLower(top)
+				if _, ok := desiredTopDirs[topLower]; ok {
+					inOwnedDir = true
+				} else if colocated {
+					if _, ok := serverHostedTopDirs[topLower]; ok {
+						inOwnedDir = true
+					}
+				}
+			}
+			if isExec || (top != "" && !inOwnedDir) {
+				extras = append(extras, norm)
+			}
+			return nil
+		})
+	}
+	return extras
+}
+
+func (e *SyncEngine) isColocatedServerRoot() bool {
+	for _, dir := range []string{"SPT_Runtime", "SPT"} {
+		p := filepath.Join(e.sptRoot, dir, "user", "mods", "EbiFetch", "data", "manifest.json")
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func topModDir(norm string) string {
+	parts := strings.Split(norm, "/")
+	if len(parts) >= 4 &&
+		strings.EqualFold(parts[0], "BepInEx") &&
+		(strings.EqualFold(parts[1], "plugins") || strings.EqualFold(parts[1], "patchers")) {
+		return parts[0] + "/" + parts[1] + "/" + parts[2]
+	}
+	return ""
+}
+
+func isProtectedStrictPath(norm string) bool {
+	lower := strings.ToLower(norm)
+	return lower == strings.ToLower(selfPluginRelPath) ||
+		strings.HasPrefix(lower, "bepinex/plugins/spt/") ||
+		lower == "bepinex/patchers/spt-prepatch.dll" ||
+		strings.HasPrefix(lower, "bepinex/plugins/fika/fika.headless") ||
+		strings.HasPrefix(lower, "bepinex/plugins/fika/license-headless") ||
+		strings.HasSuffix(lower, ".ebifetch-old") ||
+		strings.HasSuffix(lower, ".ebifetch.part")
+}
+
+func isAllowedClientRelPath(norm string, allowServerMods bool) bool {
 	if norm == "" || strings.Contains(norm, "..") || strings.ContainsRune(norm, 0) {
 		return false
 	}
@@ -470,9 +675,19 @@ func isAllowedClientRelPath(norm string) bool {
 		return false
 	}
 	lower := strings.ToLower(norm)
-	return strings.HasPrefix(lower, "bepinex/plugins/") ||
+	if strings.HasPrefix(lower, "bepinex/plugins/") ||
 		strings.HasPrefix(lower, "bepinex/config/") ||
-		strings.HasPrefix(lower, "bepinex/patchers/")
+		strings.HasPrefix(lower, "bepinex/patchers/") ||
+		strings.HasPrefix(lower, "escapefromtarkov_data/") {
+		return true
+	}
+	return allowServerMods && isServerModRelPath(norm)
+}
+
+func isServerModRelPath(norm string) bool {
+	lower := strings.ToLower(norm)
+	return strings.HasPrefix(lower, "spt_runtime/user/mods/") &&
+		!strings.HasPrefix(lower, "spt_runtime/user/mods/ebifetch/")
 }
 
 func isSeedIfMissingConfig(f DesiredFile) bool {

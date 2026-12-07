@@ -7,12 +7,13 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Threading;
 using System.Threading.Tasks;
+using Newtonsoft.Json.Linq;
 
 namespace PFAFFO.EbiFetch.Services;
 
 /// <summary>
-/// Compresses and uploads BepInEx/LogOutput.log and Unity Player.log to the EbiFetch server
-/// under POST /ebifetch/api/logs/{profileId}.
+/// Compresses and uploads BepInEx/LogOutput.log, LogOutput-prev.log, Unity Player.log, and Player-prev.log
+/// to the EbiFetch server under POST /ebifetch/api/logs/{profileId}.
 /// </summary>
 public sealed class LogUploader
 {
@@ -24,6 +25,35 @@ public sealed class LogUploader
     public LogUploader(HttpClient httpClient)
     {
         _http = httpClient;
+    }
+
+    /// <summary>
+    /// Copies the live BepInEx/LogOutput.log to BepInEx/LogOutput-prev.log (called on quit) so the
+    /// next startup can upload the completed session before BepInEx truncates LogOutput.log.
+    /// </summary>
+    public static bool SnapshotLogOutput(string bepInExRoot)
+    {
+        try
+        {
+            string src = Path.Combine(bepInExRoot, "LogOutput.log");
+            if (!File.Exists(src)) return false;
+
+            string dst = Path.Combine(bepInExRoot, "LogOutput-prev.log");
+            using var inFs = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (inFs.Length == 0) return false;
+            if (inFs.Length > MaxLogReadBytes)
+            {
+                inFs.Seek(-MaxLogReadBytes, SeekOrigin.End);
+            }
+
+            using var outFs = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None);
+            inFs.CopyTo(outFs);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public async Task<IReadOnlyList<string>> UploadAsync(
@@ -41,6 +71,7 @@ public sealed class LogUploader
         }
 
         string logOutputPath = Path.Combine(bepInExRoot, "LogOutput.log");
+        string logOutputPrevPath = Path.Combine(bepInExRoot, "LogOutput-prev.log");
         string? playerLogPath = ResolvePlayerLogPath(
             sptRoot,
             unityConsoleLogPath,
@@ -53,9 +84,27 @@ public sealed class LogUploader
             attachments.Add(("LogOutput.log.gz", logOutGz));
         }
 
-        if (!string.IsNullOrEmpty(playerLogPath) && TryGzipFile(playerLogPath!, out byte[] playerGz))
+        if (TryGzipFile(logOutputPrevPath, out byte[] logOutPrevGz))
         {
-            attachments.Add(("Player.log.gz", playerGz));
+            attachments.Add(("LogOutput-prev.log.gz", logOutPrevGz));
+        }
+
+        if (!string.IsNullOrEmpty(playerLogPath))
+        {
+            if (TryGzipFile(playerLogPath!, out byte[] playerGz))
+            {
+                attachments.Add(("Player.log.gz", playerGz));
+            }
+
+            string? playerDir = Path.GetDirectoryName(playerLogPath);
+            if (!string.IsNullOrEmpty(playerDir))
+            {
+                string playerPrevPath = Path.Combine(playerDir, "Player-prev.log");
+                if (TryGzipFile(playerPrevPath, out byte[] playerPrevGz))
+                {
+                    attachments.Add(("Player-prev.log.gz", playerPrevGz));
+                }
+            }
         }
 
         if (attachments.Count == 0)
@@ -140,6 +189,8 @@ public sealed class LogUploader
 
         if (!string.IsNullOrWhiteSpace(sptRoot))
         {
+            AddIfNotEmpty(prefixRoots, ReadLauncherPrefixPath(sptRoot));
+
             var dir = new DirectoryInfo(Path.GetFullPath(sptRoot));
             for (int depth = 0; depth < 6 && dir != null; depth++, dir = dir.Parent)
             {
@@ -191,6 +242,31 @@ public sealed class LogUploader
 
         // Prefer the most recently written Player.log across candidate Wine users.
         return found.OrderByDescending(fi => fi.LastWriteTimeUtc).First().FullName;
+    }
+
+    private static string? ReadLauncherPrefixPath(string sptRoot)
+    {
+        foreach (string serverDir in new[] { "SPT_Runtime", "SPT" })
+        {
+            string settingsPath = Path.Combine(sptRoot, serverDir, "user", "Launcher", "LauncherSettings.json");
+            if (!File.Exists(settingsPath)) continue;
+
+            try
+            {
+                var obj = JObject.Parse(File.ReadAllText(settingsPath));
+                string? prefix = (string?)obj["LinuxSettings"]?["PrefixPath"];
+                if (!string.IsNullOrWhiteSpace(prefix))
+                {
+                    return prefix!.Trim();
+                }
+            }
+            catch
+            {
+                // Ignore malformed launcher settings.
+            }
+        }
+
+        return null;
     }
 
     private static void AddIfNotEmpty(List<string> list, string? path)

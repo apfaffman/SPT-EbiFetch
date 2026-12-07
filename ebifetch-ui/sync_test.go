@@ -246,6 +246,283 @@ func TestSyncEngine_SelfSignedTLS_Gzip_SeedIfMissing_LedgerCleanup(t *testing.T)
 	}
 }
 
+func TestSyncEngine_StrictPruning_RemovesUnmanagedWhileProtectingCoreAndColocatedServer(t *testing.T) {
+	sptRoot := t.TempDir()
+	write := func(rel, content string) string {
+		full := filepath.Join(sptRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return full
+	}
+
+	sptCore := write("BepInEx/plugins/spt/spt-core.dll", "core")
+	sptPrepatch := write("BepInEx/patchers/spt-prepatch.dll", "prepatch")
+	selfDll := write("BepInEx/plugins/EbiFetch.dll", "self")
+	runtimeJson := write("BepInEx/plugins/Approved/presets.json", "{}")
+	rogueInApproved := write("BepInEx/plugins/Approved/Cheat.dll", "cheat")
+	looseCheat := write("BepInEx/plugins/LooseCheat.dll", "cheat")
+	unmanagedFile := write("BepInEx/plugins/UnmanagedPack/data.bin", "bin")
+	emptyRemnant := filepath.Join(sptRoot, "BepInEx", "plugins", "EmptyRemnant", "Nested")
+	if err := os.MkdirAll(emptyRemnant, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	approvedBytes := []byte("approved-dll")
+	manifest := ManifestDocument{
+		SchemaVersion: 1,
+		StrictPruning: true,
+		Mods: map[string]ManifestMod{
+			"approved": {
+				Name: "Approved",
+				Tier: "enforced",
+				Files: []ManifestFile{
+					{RelativePath: "BepInEx/plugins/Approved/Approved.dll", Sha256: sha256Hex(approvedBytes), Size: int64(len(approvedBytes)), Side: "client"},
+				},
+			},
+		},
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ebifetch/api/manifest" {
+			_ = json.NewEncoder(w).Encode(manifest)
+			return
+		}
+		_, _ = w.Write(approvedBytes)
+	}))
+	defer ts.Close()
+
+	store := NewStateStore(sptRoot)
+	engine := NewSyncEngine(sptRoot, store, ts.Client())
+	res, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL}, nil)
+	if err != nil {
+		t.Fatalf("strict sync: %v", err)
+	}
+	if res.Added != 1 || res.Removed != 3 {
+		t.Fatalf("expected added=1 removed=3, got %+v", res)
+	}
+	for _, gone := range []string{rogueInApproved, looseCheat, unmanagedFile, filepath.Join(sptRoot, "BepInEx", "plugins", "EmptyRemnant")} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be pruned", gone)
+		}
+	}
+	for _, kept := range []string{sptCore, sptPrepatch, selfDll, runtimeJson} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Errorf("expected %s to be preserved: %v", kept, err)
+		}
+	}
+}
+
+func TestLauncherDefaultsAndUploadLogsEndpoint(t *testing.T) {
+	base := t.TempDir()
+	sptRoot := filepath.Join(base, "SPT")
+	prefixDir := filepath.Join(base, "SPT-Prefix")
+
+	// Write LauncherSettings.json with remote server (no scheme), PreferredProfile, and LinuxSettings.PrefixPath.
+	launcherDir := filepath.Join(sptRoot, "SPT_Runtime", "user", "Launcher")
+	if err := os.MkdirAll(launcherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	launcherJSON := `{
+		"Servers": [{ "Name": "Dentyland", "IpAddress": "fika-stack.tailf5a54.ts.net:6969", "ServerId": "1788241029" }],
+		"PreferredProfile": { "ServerId": "1788241029", "ProfileId": "6a89cd545e546d30d4d63e5d" },
+		"LinuxSettings": { "PrefixPath": ` + func() string { b, _ := json.Marshal(prefixDir); return string(b) }() + ` }
+	}`
+	if err := os.WriteFile(filepath.Join(launcherDir, "LauncherSettings.json"), []byte(launcherJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	defaults := ReadLauncherDefaults(sptRoot)
+	if defaults.ServerUrl != "https://fika-stack.tailf5a54.ts.net:6969" {
+		t.Fatalf("unexpected ServerUrl: %q", defaults.ServerUrl)
+	}
+	if defaults.ProfileId != "6a89cd545e546d30d4d63e5d" {
+		t.Fatalf("unexpected ProfileId: %q", defaults.ProfileId)
+	}
+	if defaults.PrefixPath != prefixDir {
+		t.Fatalf("unexpected PrefixPath: %q", defaults.PrefixPath)
+	}
+
+	// Create BepInEx/LogOutput.log and Player.log + Player-prev.log inside the Wine prefix.
+	bepDir := filepath.Join(sptRoot, "BepInEx")
+	if err := os.MkdirAll(bepDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bepDir, "LogOutput.log"), []byte("full-session-bepinex-log"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	playerDir := filepath.Join(prefixDir, "drive_c", "users", "steamuser", "AppData", "LocalLow", "Battlestate Games", "EscapeFromTarkov")
+	if err := os.MkdirAll(playerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(playerDir, "Player.log"), []byte("unity-log"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(playerDir, "Player-prev.log"), []byte("unity-crash-log"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotPath string
+	var gotFiles []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		mr, err := r.MultipartReader()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		for {
+			part, err := mr.NextPart()
+			if err != nil {
+				break
+			}
+			gotFiles = append(gotFiles, part.FileName())
+			_ = part.Close()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	store := NewStateStore(sptRoot)
+	engine := NewSyncEngine(sptRoot, store, ts.Client())
+	app := &AppServer{sptRoot: sptRoot, store: store, engine: engine}
+
+	reqBody, _ := json.Marshal(ClientPrefs{
+		ServerUrl: ts.URL,
+		ProfileId: defaults.ProfileId,
+	})
+	rec := httptest.NewRecorder()
+	app.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/upload-logs", bytes.NewReader(reqBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/upload-logs status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotPath != "/ebifetch/api/logs/6a89cd545e546d30d4d63e5d" {
+		t.Fatalf("unexpected upload path: %q", gotPath)
+	}
+	if len(gotFiles) != 3 {
+		t.Fatalf("expected 3 uploaded logs (LogOutput, Player, Player-prev), got %v", gotFiles)
+	}
+}
+
+func TestSyncEngine_HeadlessAutoDetectSyncsOnlyHeadlessEnforced(t *testing.T) {
+	sptRoot := t.TempDir()
+	fikaPath := filepath.Join(sptRoot, "BepInEx", "plugins", "Fika", "Fika.Headless.dll")
+	if err := os.MkdirAll(filepath.Dir(fikaPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fikaPath, []byte("fika-headless"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	shared := []byte("shared-sain")
+	uiOnly := []byte("ui-only")
+	files := map[string][]byte{
+		"BepInEx/plugins/SAIN/SAIN.dll": shared,
+		"BepInEx/plugins/UIFixes.dll":   uiOnly,
+	}
+	manifest := ManifestDocument{
+		SchemaVersion: 1,
+		StrictPruning: true,
+		Mods: map[string]ManifestMod{
+			"sain": {
+				Name:           "SAIN",
+				Tier:           "enforced",
+				SyncToHeadless: true,
+				Files:          []ManifestFile{{RelativePath: "BepInEx/plugins/SAIN/SAIN.dll", Sha256: sha256Hex(shared), Size: int64(len(shared)), Side: "client"}},
+			},
+			"uifixes": {
+				Name:           "UI Fixes",
+				Tier:           "enforced",
+				SyncToHeadless: false,
+				Files:          []ManifestFile{{RelativePath: "BepInEx/plugins/UIFixes.dll", Sha256: sha256Hex(uiOnly), Size: int64(len(uiOnly)), Side: "client"}},
+			},
+		},
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ebifetch/api/manifest" {
+			_ = json.NewEncoder(w).Encode(manifest)
+			return
+		}
+		rel := strings.TrimPrefix(r.URL.Path, "/ebifetch/api/files/")
+		_, _ = w.Write(files[rel])
+	}))
+	defer ts.Close()
+
+	store := NewStateStore(sptRoot)
+	engine := NewSyncEngine(sptRoot, store, ts.Client())
+	if !engine.isHeadless {
+		t.Fatalf("expected DetectHeadless to be true")
+	}
+	res, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL}, nil)
+	if err != nil {
+		t.Fatalf("headless sync: %v", err)
+	}
+	if res.Added != 1 {
+		t.Fatalf("expected 1 added file on headless, got %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(sptRoot, "BepInEx", "plugins", "SAIN", "SAIN.dll")); err != nil {
+		t.Fatalf("expected SAIN.dll on headless: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sptRoot, "BepInEx", "plugins", "UIFixes.dll")); !os.IsNotExist(err) {
+		t.Fatalf("expected UIFixes.dll to be skipped on headless")
+	}
+	if _, err := os.Stat(fikaPath); err != nil {
+		t.Fatalf("expected Fika.Headless.dll to be protected: %v", err)
+	}
+}
+
+func TestSyncEngine_SyncServerModsToClientsToggle(t *testing.T) {
+	sptRoot := t.TempDir()
+	srvBytes := []byte("srv-mod-bytes")
+	manifest := ManifestDocument{
+		SchemaVersion:           1,
+		SyncServerModsToClients: true,
+		Mods: map[string]ManifestMod{
+			"srv": {
+				Name: "Srv Mod",
+				Tier: "enforced",
+				Files: []ManifestFile{
+					{RelativePath: "SPT_Runtime/user/mods/SrvMod/Srv.dll", Sha256: sha256Hex(srvBytes), Size: int64(len(srvBytes)), Side: "server"},
+				},
+			},
+		},
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ebifetch/api/manifest" {
+			_ = json.NewEncoder(w).Encode(manifest)
+			return
+		}
+		_, _ = w.Write(srvBytes)
+	}))
+	defer ts.Close()
+
+	store := NewStateStore(sptRoot)
+	engine := NewSyncEngine(sptRoot, store, ts.Client())
+
+	r1, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL}, nil)
+	if err != nil || r1.Added != 1 {
+		t.Fatalf("expected added=1, got res=%+v err=%v", r1, err)
+	}
+	target := filepath.Join(sptRoot, "SPT_Runtime", "user", "mods", "SrvMod", "Srv.dll")
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("expected synced server mod at %s: %v", target, err)
+	}
+
+	manifest.SyncServerModsToClients = false
+	r2, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL}, nil)
+	if err != nil || r2.Removed != 1 {
+		t.Fatalf("expected removed=1 on disable, got res=%+v err=%v", r2, err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be removed when toggle disabled", target)
+	}
+}
+
 func TestSyncEngine_RejectsSha256Mismatch(t *testing.T) {
 	sptRoot := t.TempDir()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -276,5 +553,90 @@ func TestSyncEngine_RejectsSha256Mismatch(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(sptRoot, "BepInEx", "plugins", "Bad.dll")); !os.IsNotExist(statErr) {
 		t.Fatalf("corrupted file must not be installed")
+	}
+}
+
+func TestSyncEngine_EscapeFromTarkovDataLedgerOnlyPreservesVanilla(t *testing.T) {
+	sptRoot := t.TempDir()
+	vanillaDir := filepath.Join(sptRoot, "EscapeFromTarkov_Data", "Managed")
+	if err := os.MkdirAll(vanillaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	vanillaFile := filepath.Join(vanillaDir, "Assembly-CSharp.dll")
+	if err := os.WriteFile(vanillaFile, []byte("vanilla-eft"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	vecBytes := []byte("vector-graphics")
+	bundleBytes := []byte("custom-bundle")
+	files := map[string][]byte{
+		"EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll":       vecBytes,
+		"EscapeFromTarkov_Data/StreamingAssets/CustomPack/map.bundle": bundleBytes,
+	}
+
+	manifest := ManifestDocument{
+		SchemaVersion: 1,
+		StrictPruning: true,
+		Mods: map[string]ManifestMod{
+			"dynamic-maps": {
+				Name: "Dynamic Maps",
+				Tier: "enforced",
+				Files: []ManifestFile{
+					{RelativePath: "EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll", Sha256: sha256Hex(vecBytes), Size: int64(len(vecBytes)), Side: "client"},
+					{RelativePath: "EscapeFromTarkov_Data/StreamingAssets/CustomPack/map.bundle", Sha256: sha256Hex(bundleBytes), Size: int64(len(bundleBytes)), Side: "client"},
+				},
+			},
+		},
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ebifetch/api/manifest" {
+			_ = json.NewEncoder(w).Encode(manifest)
+			return
+		}
+		rel := strings.TrimPrefix(r.URL.Path, "/ebifetch/api/files/")
+		if b, ok := files[rel]; ok {
+			_, _ = w.Write(b)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	store := NewStateStore(sptRoot)
+	engine := NewSyncEngine(sptRoot, store, ts.Client())
+
+	r1, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL}, nil)
+	if err != nil || r1.Added != 2 || r1.Removed != 0 {
+		t.Fatalf("expected added=2 removed=0, got res=%+v err=%v", r1, err)
+	}
+	modDll := filepath.Join(vanillaDir, "Unity.VectorGraphics.dll")
+	modBundle := filepath.Join(sptRoot, "EscapeFromTarkov_Data", "StreamingAssets", "CustomPack", "map.bundle")
+	if _, err := os.Stat(modDll); err != nil {
+		t.Fatalf("expected %s to exist: %v", modDll, err)
+	}
+	if _, err := os.Stat(modBundle); err != nil {
+		t.Fatalf("expected %s to exist: %v", modBundle, err)
+	}
+	if _, err := os.Stat(vanillaFile); err != nil {
+		t.Fatalf("vanilla file must survive strictPruning: %v", err)
+	}
+
+	manifest.Mods = map[string]ManifestMod{}
+	r2, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL}, nil)
+	if err != nil || r2.Removed != 2 {
+		t.Fatalf("expected removed=2, got res=%+v err=%v", r2, err)
+	}
+	if _, err := os.Stat(modDll); !os.IsNotExist(err) {
+		t.Fatalf("expected mod dll removed")
+	}
+	if _, err := os.Stat(modBundle); !os.IsNotExist(err) {
+		t.Fatalf("expected mod bundle removed")
+	}
+	if _, err := os.Stat(vanillaFile); err != nil {
+		t.Fatalf("vanilla file must survive mod uninstall: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sptRoot, "EscapeFromTarkov_Data", "StreamingAssets")); err != nil {
+		t.Fatalf("StreamingAssets dir must not be pruned: %v", err)
 	}
 }

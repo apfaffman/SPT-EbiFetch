@@ -12,6 +12,27 @@
 
 <PageTitle>EbiFetch — Mod Sync Manager</PageTitle>
 
+<style>
+    /* Hide BaseMudBlazorLayout's floating top-left home button; it is rendered in the page header instead. */
+    .spt-home-button-container {
+        display: none !important;
+    }
+
+    .ebi-tier-enforced,
+    .ebi-tier-enforced .mud-input-slot,
+    .ebi-tier-enforced input {
+        color: #60a5fa !important;
+        font-weight: 600;
+    }
+
+    .ebi-tier-optional,
+    .ebi-tier-optional .mud-input-slot,
+    .ebi-tier-optional input {
+        color: #4ade80 !important;
+        font-weight: 600;
+    }
+</style>
+
 <div class="spt-page">
     <MudContainer MaxWidth="MaxWidth.ExtraLarge" Class="pa-6">
         <MudStack Spacing="4">
@@ -22,7 +43,14 @@
                         SPT @_sptVersion &middot; @_manifest.Mods.Count managed mod(s)
                     </MudText>
                 </div>
-                <MudStack Row="true" Spacing="2">
+                <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
+                    <MudTooltip Text="Return to landing page">
+                        <MudIconButton Icon="@Icons.Material.Filled.Home"
+                                       Variant="Variant.Outlined"
+                                       Color="Color.Default"
+                                       Href="/"
+                                       aria-label="Return to landing page" />
+                    </MudTooltip>
                     <MudButton Variant="Variant.Outlined"
                                Color="Color.Info"
                                StartIcon="@Icons.Material.Filled.Refresh"
@@ -51,9 +79,26 @@
             @if (_isBusy && !string.IsNullOrEmpty(_busyMessage))
             {
                 <MudPaper Elevation="0" Class="spt-card pa-3">
-                    <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="3">
-                        <MudProgressCircular Size="Size.Small" Indeterminate="true" Color="Color.Primary" />
-                        <MudText Typo="Typo.body2">@_busyMessage</MudText>
+                    <MudStack Spacing="2">
+                        <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Spacing="3">
+                            <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2">
+                                <MudProgressCircular Size="Size.Small" Indeterminate="true" Color="Color.Primary" />
+                                <MudText Typo="Typo.body2"><strong>@_busyMessage</strong></MudText>
+                            </MudStack>
+                            @if (_busyPercent.HasValue)
+                            {
+                                <MudText Typo="Typo.caption" Color="Color.Secondary">@($"{_busyPercent.Value:F0}%")</MudText>
+                            }
+                        </MudStack>
+                        <MudProgressLinear Color="Color.Primary"
+                                           Indeterminate="@(!_busyPercent.HasValue)"
+                                           Value="@(_busyPercent ?? 0)"
+                                           Rounded="true"
+                                           Size="Size.Medium" />
+                        @if (!string.IsNullOrEmpty(_busyDetail))
+                        {
+                            <MudText Typo="Typo.caption" Color="Color.Secondary" Style="word-break:break-all;">@_busyDetail</MudText>
+                        }
                     </MudStack>
                 </MudPaper>
             }
@@ -80,13 +125,38 @@
                         }
                         else
                         {
-                            <MudTable Items="@FilteredMods" Dense="true" Hover="true" Striped="true" Elevation="0" Class="spt-card">
+                            <MudTable T="KeyValuePair<string, ModEntry>" Items="@FilteredMods" Dense="true" Hover="true" Striped="true" Elevation="0" Class="spt-card">
                                 <HeaderContent>
-                                    <MudTh>Mod</MudTh>
-                                    <MudTh>Version &amp; Forge</MudTh>
-                                    <MudTh>Files</MudTh>
-                                    <MudTh>Tier</MudTh>
-                                    <MudTh>Config Policy</MudTh>
+                                    <MudTh>
+                                        <MudTableSortLabel InitialDirection="SortDirection.Ascending" SortBy="@(new Func<KeyValuePair<string, ModEntry>, object>(x => x.Value.Name.ToLowerInvariant()))">
+                                            Mod
+                                        </MudTableSortLabel>
+                                    </MudTh>
+                                    <MudTh>
+                                        <MudTableSortLabel SortBy="@(new Func<KeyValuePair<string, ModEntry>, object>(x => x.Value.Version))">
+                                            Version
+                                        </MudTableSortLabel>
+                                    </MudTh>
+                                    <MudTh>
+                                        <MudTableSortLabel SortBy="@(new Func<KeyValuePair<string, ModEntry>, object>(x => x.Value.Files.Count))">
+                                            Files
+                                        </MudTableSortLabel>
+                                    </MudTh>
+                                    <MudTh>
+                                        <MudTableSortLabel SortBy="@(new Func<KeyValuePair<string, ModEntry>, object>(x => x.Value.Tier))">
+                                            Sync Type
+                                        </MudTableSortLabel>
+                                    </MudTh>
+                                    <MudTh>
+                                        <MudTableSortLabel SortBy="@(new Func<KeyValuePair<string, ModEntry>, object>(x => x.Value.Tier == ModTiers.Enforced && x.Value.SyncToHeadless))">
+                                            Headless
+                                        </MudTableSortLabel>
+                                    </MudTh>
+                                    <MudTh>
+                                        <MudTableSortLabel SortBy="@(new Func<KeyValuePair<string, ModEntry>, object>(x => x.Value.ConfigPolicy))">
+                                            Config Policy
+                                        </MudTableSortLabel>
+                                    </MudTh>
                                     <MudTh Style="text-align:right">Actions</MudTh>
                                 </HeaderContent>
                                 <RowTemplate>
@@ -154,24 +224,48 @@
                                     </MudTd>
 
                                     <MudTd DataLabel="Files">
-                                        <MudText Typo="Typo.caption">
-                                            @serverCount srv / @clientCount cli<br />
-                                            @FormatBytes(totalBytes)
-                                        </MudText>
+                                        @{
+                                            bool isExpanded = string.Equals(_expandedModId, modId, StringComparison.OrdinalIgnoreCase);
+                                        }
+                                        <MudButton Variant="Variant.Text"
+                                                   Size="Size.Small"
+                                                   Color="Color.Inherit"
+                                                   EndIcon="@(isExpanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
+                                                   OnClick="@(() => ToggleModFiles(modId))"
+                                                   Style="text-transform:none; text-align:left; padding:2px 6px;">
+                                            <MudText Typo="Typo.caption">
+                                                @serverCount srv / @clientCount cli<br />
+                                                @FormatBytes(totalBytes)
+                                            </MudText>
+                                        </MudButton>
                                     </MudTd>
 
-                                    <MudTd DataLabel="Tier" Style="min-width:140px">
+                                    <MudTd DataLabel="Sync Type" Style="min-width:130px">
                                         <MudSelect T="string"
                                                    Value="@mod.Tier"
                                                    ValueChanged="@(t => ChangeTierAsync(modId, t))"
                                                    Dense="true"
                                                    Margin="Margin.Dense"
                                                    Variant="Variant.Outlined"
-                                                   Disabled="@_isBusy">
-                                            <MudSelectItem Value="@ModTiers.Enforced">enforced</MudSelectItem>
-                                            <MudSelectItem Value="@ModTiers.Optional">optional</MudSelectItem>
-                                            <MudSelectItem Value="@ModTiers.Headless">headless</MudSelectItem>
+                                                   Disabled="@_isBusy"
+                                                   Class="@GetTierClass(mod.Tier)">
+                                            <MudSelectItem Value="@ModTiers.Enforced"><span class="ebi-tier-enforced">enforced</span></MudSelectItem>
+                                            <MudSelectItem Value="@ModTiers.Optional"><span class="ebi-tier-optional">optional</span></MudSelectItem>
                                         </MudSelect>
+                                    </MudTd>
+
+                                    <MudTd DataLabel="Headless" Style="width:90px; text-align:center">
+                                        @if (mod.Tier == ModTiers.Enforced)
+                                        {
+                                            <MudTooltip Text="Also sync this enforced mod to Fika headless hosts">
+                                                <MudCheckBox T="bool"
+                                                             Value="@mod.SyncToHeadless"
+                                                             ValueChanged="@(v => ChangeSyncToHeadlessAsync(modId, v))"
+                                                             Color="Color.Info"
+                                                             Dense="true"
+                                                             Disabled="@_isBusy" />
+                                            </MudTooltip>
+                                        }
                                     </MudTd>
 
                                     <MudTd DataLabel="Config Policy" Style="min-width:165px">
@@ -229,6 +323,92 @@
                                         }
                                     </MudTd>
                                 </RowTemplate>
+                                <ChildRowContent>
+                                    @if (string.Equals(_expandedModId, context.Key, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        var modFiles = context.Value.Files;
+                                        var rootBuckets = GetRootBreakdown(modFiles);
+                                        var filteredFiles = modFiles
+                                            .Where(f => string.IsNullOrWhiteSpace(_fileFilter) ||
+                                                        f.RelativePath.Contains(_fileFilter, StringComparison.OrdinalIgnoreCase) ||
+                                                        f.Side.Contains(_fileFilter, StringComparison.OrdinalIgnoreCase))
+                                            .OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)
+                                            .ToList();
+                                        <MudTr>
+                                            <td colspan="7" style="padding: 8px 16px 14px 16px; background: rgba(0,0,0,0.18);">
+                                                <MudStack Spacing="2">
+                                                    <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
+                                                        <MudStack Row="true" AlignItems="AlignItems.Center" Wrap="Wrap.Wrap" Spacing="1">
+                                                            <MudText Typo="Typo.caption" Color="Color.Secondary" Class="mr-1">
+                                                                Tracked roots (@modFiles.Count files):
+                                                            </MudText>
+                                                            @foreach (var bucket in rootBuckets)
+                                                            {
+                                                                bool activeRoot = string.Equals(_fileFilter, bucket.Root, StringComparison.OrdinalIgnoreCase);
+                                                                <MudChip T="string"
+                                                                         Size="Size.Small"
+                                                                         Color="@(activeRoot ? Color.Primary : Color.Default)"
+                                                                         Variant="@(activeRoot ? Variant.Filled : Variant.Outlined)"
+                                                                         OnClick="@(() => ToggleRootFilter(bucket.Root))">
+                                                                    @bucket.Root (@bucket.Count)
+                                                                </MudChip>
+                                                            }
+                                                        </MudStack>
+                                                        <MudTextField @bind-Value="_fileFilter"
+                                                                      Placeholder="Filter paths or side..."
+                                                                      Adornment="Adornment.Start"
+                                                                      AdornmentIcon="@Icons.Material.Filled.Search"
+                                                                      Immediate="true"
+                                                                      Clearable="true"
+                                                                      Margin="Margin.Dense"
+                                                                      Variant="Variant.Outlined"
+                                                                      Style="max-width: 280px;" />
+                                                    </MudStack>
+
+                                                    <div style="max-height: 320px; overflow-y: auto; border: 1px solid rgba(255,255,255,0.08); border-radius: 4px;">
+                                                        <MudSimpleTable Dense="true" Hover="true" FixedHeader="true" Elevation="0">
+                                                            <thead>
+                                                                <tr>
+                                                                    <th style="width: 78px;">Side</th>
+                                                                    <th>Relative Path</th>
+                                                                    <th style="width: 95px; text-align:right;">Size</th>
+                                                                    <th style="width: 120px;">SHA-256</th>
+                                                                </tr>
+                                                            </thead>
+                                                            <tbody>
+                                                                @foreach (var f in filteredFiles.Take(MaxVisibleTrackedFiles))
+                                                                {
+                                                                    string shortHash = f.Sha256.Length > 12 ? f.Sha256[..12] : f.Sha256;
+                                                                    <tr>
+                                                                        <td>
+                                                                            <MudChip T="string"
+                                                                                     Size="Size.Small"
+                                                                                     Color="@(f.Side == FileSides.Client ? Color.Info : Color.Secondary)"
+                                                                                     Variant="Variant.Text"
+                                                                                     Style="margin:0; height:20px;">
+                                                                                @f.Side
+                                                                            </MudChip>
+                                                                        </td>
+                                                                        <td><code style="font-size: 0.78rem; word-break: break-all;">@f.RelativePath</code></td>
+                                                                        <td style="text-align:right; white-space:nowrap;">@FormatBytes(f.Size)</td>
+                                                                        <td title="@f.Sha256"><code style="font-size: 0.75rem;">@shortHash</code></td>
+                                                                    </tr>
+                                                                }
+                                                            </tbody>
+                                                        </MudSimpleTable>
+                                                    </div>
+
+                                                    @if (filteredFiles.Count > MaxVisibleTrackedFiles)
+                                                    {
+                                                        <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                                            Showing first @MaxVisibleTrackedFiles of @filteredFiles.Count matching files — use the filter box or root chips above to narrow results.
+                                                        </MudText>
+                                                    }
+                                                </MudStack>
+                                            </td>
+                                        </MudTr>
+                                    }
+                                </ChildRowContent>
                             </MudTable>
                         }
                     </MudStack>
@@ -284,17 +464,20 @@
                                                     }
                                                 </MudSelect>
 
-                                                <MudStack Row="true" Spacing="2">
-                                                    <MudSelect T="string" Label="Tier" @bind-Value="_forgeTier" Variant="Variant.Outlined" Margin="Margin.Dense">
-                                                        <MudSelectItem Value="@ModTiers.Enforced">enforced</MudSelectItem>
-                                                        <MudSelectItem Value="@ModTiers.Optional">optional</MudSelectItem>
-                                                        <MudSelectItem Value="@ModTiers.Headless">headless</MudSelectItem>
+                                                <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
+                                                    <MudSelect T="string" Label="Sync Type" @bind-Value="_forgeTier" Variant="Variant.Outlined" Margin="Margin.Dense" Class="@GetTierClass(_forgeTier)">
+                                                        <MudSelectItem Value="@ModTiers.Enforced"><span class="ebi-tier-enforced">enforced</span></MudSelectItem>
+                                                        <MudSelectItem Value="@ModTiers.Optional"><span class="ebi-tier-optional">optional</span></MudSelectItem>
                                                     </MudSelect>
                                                     <MudSelect T="string" Label="Config Policy" @bind-Value="_forgeConfigPolicy" Variant="Variant.Outlined" Margin="Margin.Dense">
                                                         <MudSelectItem Value="@ConfigPolicies.SeedIfMissing">seed_if_missing</MudSelectItem>
                                                         <MudSelectItem Value="@ConfigPolicies.Overwrite">overwrite</MudSelectItem>
                                                     </MudSelect>
                                                 </MudStack>
+                                                @if (_forgeTier == ModTiers.Enforced)
+                                                {
+                                                    <MudCheckBox T="bool" @bind-Value="_forgeSyncToHeadless" Color="Color.Info" Dense="true" Label="Sync to Headless" />
+                                                }
 
                                                 <MudButton Variant="Variant.Filled"
                                                            Color="Color.Success"
@@ -330,17 +513,20 @@
                                         </MudStack>
                                         <MudTextField @bind-Value="_uploadForgeUrl" Label="Forge URL (optional)" Variant="Variant.Outlined" Margin="Margin.Dense" />
                                         <MudTextField @bind-Value="_uploadDescription" Label="Description (optional)" Variant="Variant.Outlined" Margin="Margin.Dense" />
-                                        <MudStack Row="true" Spacing="2">
-                                            <MudSelect T="string" Label="Tier" @bind-Value="_uploadTier" Variant="Variant.Outlined" Margin="Margin.Dense">
-                                                <MudSelectItem Value="@ModTiers.Enforced">enforced</MudSelectItem>
-                                                <MudSelectItem Value="@ModTiers.Optional">optional</MudSelectItem>
-                                                <MudSelectItem Value="@ModTiers.Headless">headless</MudSelectItem>
+                                        <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
+                                            <MudSelect T="string" Label="Sync Type" @bind-Value="_uploadTier" Variant="Variant.Outlined" Margin="Margin.Dense" Class="@GetTierClass(_uploadTier)">
+                                                <MudSelectItem Value="@ModTiers.Enforced"><span class="ebi-tier-enforced">enforced</span></MudSelectItem>
+                                                <MudSelectItem Value="@ModTiers.Optional"><span class="ebi-tier-optional">optional</span></MudSelectItem>
                                             </MudSelect>
                                             <MudSelect T="string" Label="Config Policy" @bind-Value="_uploadConfigPolicy" Variant="Variant.Outlined" Margin="Margin.Dense">
                                                 <MudSelectItem Value="@ConfigPolicies.SeedIfMissing">seed_if_missing</MudSelectItem>
                                                 <MudSelectItem Value="@ConfigPolicies.Overwrite">overwrite</MudSelectItem>
                                             </MudSelect>
                                         </MudStack>
+                                        @if (_uploadTier == ModTiers.Enforced)
+                                        {
+                                            <MudCheckBox T="bool" @bind-Value="_uploadSyncToHeadless" Color="Color.Info" Dense="true" Label="Sync to Headless" />
+                                        }
 
                                         <input id="ebifetch-archive-input" type="file" accept=".zip,.7z" style="margin-top:8px; color:#f8fafc;" />
 
@@ -432,6 +618,50 @@
                         }
                     </MudStack>
                 </MudTabPanel>
+
+                <MudTabPanel Text="Options" Icon="@Icons.Material.Filled.Settings">
+                    <MudStack Spacing="3" Class="pt-4">
+                        <MudCard Elevation="0" Class="spt-card">
+                            <MudCardHeader>
+                                <CardHeaderContent>
+                                    <MudText Typo="Typo.h6">Client Sync Policy</MudText>
+                                </CardHeaderContent>
+                            </MudCardHeader>
+                            <MudCardContent>
+                                <MudStack Spacing="2">
+                                    <MudSwitch T="bool"
+                                               Value="@_manifest.StrictPruning"
+                                               ValueChanged="ToggleStrictPruningAsync"
+                                               Color="Color.Error"
+                                               Disabled="@_isBusy"
+                                               Label="Strict Client Pruning (remove untracked mods in BepInEx/plugins and BepInEx/patchers)" />
+                                    <MudText Typo="Typo.body2" Color="Color.Secondary">
+                                        When enabled, clients automatically remove any unmanaged <code>.dll</code>/<code>.exe</code> files and
+                                        untracked mod folders under <code>BepInEx/plugins</code> and <code>BepInEx/patchers</code> that are not
+                                        part of their desired manifest set. SPT core files, <code>EbiFetch.dll</code>, <code>BepInEx/config</code>,
+                                        and runtime data inside approved mod folders are always preserved.
+                                    </MudText>
+                                    <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                        When disabled, clients only remove files previously installed by EbiFetch (tracked in <code>.ebifetch-ledger.json</code>).
+                                    </MudText>
+
+                                    <MudDivider Class="my-2" />
+
+                                    <MudSwitch T="bool"
+                                               Value="@_manifest.SyncServerModsToClients"
+                                               ValueChanged="ToggleSyncServerModsAsync"
+                                               Color="Color.Info"
+                                               Disabled="@_isBusy"
+                                               Label="Sync Server Mods to Clients (SPT_Runtime/user/mods)" />
+                                    <MudText Typo="Typo.body2" Color="Color.Secondary">
+                                        Off by default. When enabled, clients also download <code>SPT_Runtime/user/mods</code> files for their
+                                        active mods (useful for mirroring a server's modpack to standalone/offline client installs).
+                                    </MudText>
+                                </MudStack>
+                            </MudCardContent>
+                        </MudCard>
+                    </MudStack>
+                </MudTabPanel>
             </MudTabs>
         </MudStack>
     </MudContainer>
@@ -439,13 +669,18 @@
 
 @code {
     private const int MaxPreviewBytes = 256 * 1024; // 256 KiB tail preview to keep SignalR snappy
+    private const int MaxVisibleTrackedFiles = 200;
 
     private ManifestDocument _manifest = new();
     private Dictionary<string, ForgeUpdateStatus> _updates = new(StringComparer.OrdinalIgnoreCase);
     private string _sptVersion = string.Empty;
     private string _modFilter = string.Empty;
+    private string? _expandedModId;
+    private string _fileFilter = string.Empty;
     private bool _isBusy;
     private string _busyMessage = string.Empty;
+    private string _busyDetail = string.Empty;
+    private double? _busyPercent;
     private string? _pendingDeleteModId;
 
     // Forge install state
@@ -453,6 +688,7 @@
     private ForgeModInfo? _forgeLookup;
     private string _forgeSelectedVersion = string.Empty;
     private string _forgeTier = ModTiers.Enforced;
+    private bool _forgeSyncToHeadless;
     private string _forgeConfigPolicy = ConfigPolicies.SeedIfMissing;
 
     // Direct upload state
@@ -462,6 +698,7 @@
     private string _uploadForgeUrl = string.Empty;
     private string _uploadDescription = string.Empty;
     private string _uploadTier = ModTiers.Enforced;
+    private bool _uploadSyncToHeadless;
     private string _uploadConfigPolicy = ConfigPolicies.SeedIfMissing;
 
     // Client log viewer state
@@ -506,7 +743,42 @@
         await RunBusyAsync($"Updating tier for {modId}...", async () =>
         {
             _manifest = await ManifestStore.SetModTierAsync(modId, newTier);
-            Snackbar.Add($"Set '{modId}' tier to '{newTier}'.", Severity.Success);
+            Snackbar.Add($"Set '{modId}' sync type to '{newTier}'.", Severity.Success);
+        });
+    }
+
+    private async Task ChangeSyncToHeadlessAsync(string modId, bool syncToHeadless)
+    {
+        await RunBusyAsync($"Updating headless sync for {modId}...", async () =>
+        {
+            _manifest = await ManifestStore.SetSyncToHeadlessAsync(modId, syncToHeadless);
+            Snackbar.Add(
+                syncToHeadless ? $"'{modId}' will sync to headless hosts." : $"Removed '{modId}' from headless sync.",
+                Severity.Success);
+        });
+    }
+
+    private async Task ToggleStrictPruningAsync(bool enabled)
+    {
+        await RunBusyAsync("Updating sync options...", async () =>
+        {
+            _manifest = await ManifestStore.SetStrictPruningAsync(enabled);
+            Snackbar.Add(
+                enabled ? "Strict client pruning enabled." : "Strict client pruning disabled (ledger-only cleanup).",
+                Severity.Success);
+        });
+    }
+
+    private async Task ToggleSyncServerModsAsync(bool enabled)
+    {
+        await RunBusyAsync("Updating sync options...", async () =>
+        {
+            _manifest = await ManifestStore.SetSyncServerModsToClientsAsync(enabled);
+            Snackbar.Add(
+                enabled
+                    ? "Server mod syncing (SPT_Runtime/user/mods) to clients enabled."
+                    : "Server mod syncing to clients disabled.",
+                Severity.Success);
         });
     }
 
@@ -521,9 +793,10 @@
 
     private async Task ApplyForgeUpdateAsync(string modId, ModEntry existing, ForgeUpdateStatus update)
     {
-        await RunBusyAsync($"Downloading & updating {existing.Name} to {update.LatestVersion}...", async () =>
+        await RunBusyAsync($"Downloading {existing.Name} {update.LatestVersion}...", async () =>
         {
-            string archivePath = await ForgeClient.DownloadArchiveAsync(update.DownloadUrl, Paths.StagingRoot);
+            string archivePath = await ForgeClient.DownloadArchiveAsync(
+                update.DownloadUrl, Paths.StagingRoot, progress: CreateDownloadProgress($"Downloading {existing.Name} {update.LatestVersion}..."));
             string? dlDir = Path.GetDirectoryName(archivePath);
             try
             {
@@ -532,12 +805,13 @@
                     ModId = modId,
                     Name = existing.Name,
                     Tier = existing.Tier,
+                    SyncToHeadless = existing.SyncToHeadless,
                     Version = update.LatestVersion,
                     ForgeId = existing.ForgeId ?? (update.ModId > 0 ? update.ModId : null),
                     ForgeUrl = existing.ForgeUrl ?? update.DetailUrl,
                     Description = existing.Description,
                     ConfigPolicy = existing.ConfigPolicy
-                });
+                }, progress: CreateInstallProgress());
 
                 ForgeClient.InvalidateUpdateCache();
                 _updates.Remove(modId);
@@ -559,6 +833,10 @@
     private async Task ConfirmDeleteModAsync(string modId)
     {
         _pendingDeleteModId = null;
+        if (string.Equals(_expandedModId, modId, StringComparison.OrdinalIgnoreCase))
+        {
+            _expandedModId = null;
+        }
         await RunBusyAsync($"Deleting {modId}...", async () =>
         {
             var result = await Installer.DeleteModAsync(modId);
@@ -600,9 +878,10 @@
             return;
         }
 
-        await RunBusyAsync($"Downloading & installing {_forgeLookup.Name} {selected.Version}...", async () =>
+        await RunBusyAsync($"Downloading {_forgeLookup.Name} {selected.Version}...", async () =>
         {
-            string archivePath = await ForgeClient.DownloadArchiveAsync(selected.DownloadUrl, Paths.StagingRoot);
+            string archivePath = await ForgeClient.DownloadArchiveAsync(
+                selected.DownloadUrl, Paths.StagingRoot, progress: CreateDownloadProgress($"Downloading {_forgeLookup.Name} {selected.Version}..."));
             string? dlDir = Path.GetDirectoryName(archivePath);
             try
             {
@@ -612,12 +891,13 @@
                     ModId = canonicalId,
                     Name = _forgeLookup.Name,
                     Tier = _forgeTier,
+                    SyncToHeadless = _forgeTier == ModTiers.Enforced && _forgeSyncToHeadless,
                     Version = selected.Version,
                     ForgeId = _forgeLookup.Id,
                     ForgeUrl = _forgeLookup.DetailUrl,
                     Description = _forgeLookup.Description,
                     ConfigPolicy = _forgeConfigPolicy
-                });
+                }, progress: CreateInstallProgress());
 
                 ForgeClient.InvalidateUpdateCache();
                 _manifest = ManifestStore.GetSnapshot();
@@ -653,6 +933,7 @@
                     fd.append('name', {{System.Text.Json.JsonSerializer.Serialize(_uploadName)}});
                     fd.append('version', {{System.Text.Json.JsonSerializer.Serialize(_uploadVersion)}});
                     fd.append('tier', {{System.Text.Json.JsonSerializer.Serialize(_uploadTier)}});
+                    fd.append('syncToHeadless', {{(_uploadTier == ModTiers.Enforced && _uploadSyncToHeadless ? "'true'" : "'false'")}});
                     fd.append('configPolicy', {{System.Text.Json.JsonSerializer.Serialize(_uploadConfigPolicy)}});
                     fd.append('forgeUrl', {{System.Text.Json.JsonSerializer.Serialize(_uploadForgeUrl)}});
                     fd.append('description', {{System.Text.Json.JsonSerializer.Serialize(_uploadDescription)}});
@@ -721,10 +1002,48 @@
         _logPreviewBody = content;
     }
 
+    private IProgress<(long BytesDownloaded, long? TotalBytes)> CreateDownloadProgress(string title) =>
+        new Progress<(long BytesDownloaded, long? TotalBytes)>(p =>
+        {
+            _busyMessage = title;
+            if (p.TotalBytes is > 0)
+            {
+                _busyPercent = Math.Clamp(p.BytesDownloaded * 100.0 / p.TotalBytes.Value, 0, 100);
+                _busyDetail = $"{FormatBytes(p.BytesDownloaded)} / {FormatBytes(p.TotalBytes.Value)}";
+            }
+            else
+            {
+                _busyPercent = null;
+                _busyDetail = $"{FormatBytes(p.BytesDownloaded)} downloaded";
+            }
+            _ = InvokeAsync(StateHasChanged);
+        });
+
+    private IProgress<ModInstallProgress> CreateInstallProgress() =>
+        new Progress<ModInstallProgress>(p =>
+        {
+            _busyMessage = p.Phase;
+            if (p.Total > 0)
+            {
+                _busyPercent = Math.Clamp(p.Completed * 100.0 / p.Total, 0, 100);
+                string bytesText = p.BytesWritten > 0 ? $" ({FormatBytes(p.BytesWritten)})" : string.Empty;
+                string fileText = string.IsNullOrEmpty(p.CurrentFile) ? string.Empty : $" — {p.CurrentFile}";
+                _busyDetail = $"{p.Completed} / {p.Total} files{bytesText}{fileText}";
+            }
+            else
+            {
+                _busyPercent = null;
+                _busyDetail = p.CurrentFile;
+            }
+            _ = InvokeAsync(StateHasChanged);
+        });
+
     private async Task RunBusyAsync(string message, Func<Task> action)
     {
         _isBusy = true;
         _busyMessage = message;
+        _busyDetail = string.Empty;
+        _busyPercent = null;
         StateHasChanged();
         try
         {
@@ -738,9 +1057,68 @@
         {
             _isBusy = false;
             _busyMessage = string.Empty;
+            _busyDetail = string.Empty;
+            _busyPercent = null;
             StateHasChanged();
         }
     }
+
+    private void ToggleModFiles(string modId)
+    {
+        if (string.Equals(_expandedModId, modId, StringComparison.OrdinalIgnoreCase))
+        {
+            _expandedModId = null;
+        }
+        else
+        {
+            _expandedModId = modId;
+            _fileFilter = string.Empty;
+        }
+    }
+
+    private void ToggleRootFilter(string root)
+    {
+        _fileFilter = string.Equals(_fileFilter, root, StringComparison.OrdinalIgnoreCase)
+            ? string.Empty
+            : root;
+    }
+
+    private static List<(string Root, int Count)> GetRootBreakdown(IEnumerable<ModFileEntry> files) =>
+        files
+            .GroupBy(f => GetTrackedRootBucket(f.RelativePath), StringComparer.OrdinalIgnoreCase)
+            .Select(g => (Root: g.Key, Count: g.Count()))
+            .OrderBy(x => x.Root, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+    private static string GetTrackedRootBucket(string relativePath)
+    {
+        string norm = (relativePath ?? string.Empty).Replace('\\', '/').TrimStart('/');
+        string[] knownRoots =
+        [
+            "SPT_Runtime/user/mods",
+            "BepInEx/plugins",
+            "BepInEx/patchers",
+            "BepInEx/config",
+            "EscapeFromTarkov_Data"
+        ];
+        foreach (string root in knownRoots)
+        {
+            if (norm.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase))
+            {
+                return root;
+            }
+        }
+
+        int slash = norm.IndexOf('/');
+        return slash > 0 ? norm[..slash] : norm;
+    }
+
+    private static string GetTierClass(string? tier) => tier switch
+    {
+        ModTiers.Enforced => "ebi-tier-enforced",
+        ModTiers.Optional => "ebi-tier-optional",
+        _ => string.Empty
+    };
 
     private static string FormatBytes(long bytes)
     {

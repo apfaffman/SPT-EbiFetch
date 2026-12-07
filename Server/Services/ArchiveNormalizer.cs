@@ -128,7 +128,7 @@ public static class ArchiveNormalizer
 
             if (!TryNormalizeTrackedPath(cleaned, out string canonical, out string side))
             {
-                return $"Entry '{entry.RawPath}' is outside tracked roots (SPT_Runtime/user/mods, BepInEx/plugins, BepInEx/config, BepInEx/patchers).";
+                return $"Entry '{entry.RawPath}' is outside tracked roots (SPT_Runtime/user/mods, BepInEx/plugins, BepInEx/config, BepInEx/patchers, EscapeFromTarkov_Data).";
             }
 
             if (isProtectedPath(canonical))
@@ -167,14 +167,18 @@ public static class ArchiveNormalizer
         if (ext.Equals(".7z", StringComparison.OrdinalIgnoreCase))
         {
             using var archive = (SevenZipArchive)SevenZipArchive.OpenArchive(archivePath, new ReaderOptions());
-            foreach (var entry in archive.Entries)
+            // ExtractAllEntries() streams solid LZMA2 blocks sequentially in O(N);
+            // calling entry.OpenEntryStream() per entry re-decompresses from byte 0 on every file (O(N^2)).
+            using var reader = archive.ExtractAllEntries();
+            while (reader.MoveToNextEntry())
             {
+                var entry = reader.Entry;
                 if (entry.IsDirectory || entry.Key is null || !lookup.TryGetValue(entry.Key, out var planned))
                 {
                     continue;
                 }
 
-                using var stream = entry.OpenEntryStream();
+                using var stream = reader.OpenEntryStream();
                 visit(planned, stream);
             }
 
@@ -262,6 +266,7 @@ public static class ArchiveNormalizer
     /// <summary>
     /// Strips arbitrary top-level wrapper folders down to tracked roots and canonicalizes root casing:
     /// - BepInEx/(plugins|config|patchers)/... -> side: "client"
+    /// - EscapeFromTarkov_Data/...             -> side: "client"
     /// - (SPT_Runtime/|SPT/)?user/mods/...      -> SPT_Runtime/user/mods/..., side: "server"
     /// </summary>
     internal static bool TryNormalizeTrackedPath(string posixPath, out string canonical, out string side)
@@ -285,6 +290,15 @@ public static class ArchiveNormalizer
                     side = FileSides.Client;
                     return true;
                 }
+            }
+
+            // Match EscapeFromTarkov_Data/<file...>
+            if (segments[i].Equals("EscapeFromTarkov_Data", StringComparison.OrdinalIgnoreCase) && i + 1 < segments.Length)
+            {
+                string remainder = string.Join('/', segments[(i + 1)..]);
+                canonical = $"EscapeFromTarkov_Data/{remainder}";
+                side = FileSides.Client;
+                return true;
             }
 
             // Match user/mods/<file...> (with or without leading SPT_Runtime/ or SPT/ or arbitrary wrapper)
