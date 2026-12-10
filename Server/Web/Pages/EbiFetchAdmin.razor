@@ -6,6 +6,7 @@
 @inject ModInstallerService Installer
 @inject ForgeClient ForgeClient
 @inject LogStoreService LogStore
+@inject ActivityLogService ActivityLog
 @inject ServerPathService Paths
 @inject ISnackbar Snackbar
 @inject IJSRuntime JS
@@ -30,6 +31,13 @@
     .ebi-tier-optional input {
         color: #4ade80 !important;
         font-weight: 600;
+    }
+
+    .ebi-restart-alert,
+    .ebi-restart-alert .mud-alert-message,
+    .ebi-restart-alert .mud-alert-icon,
+    .ebi-restart-alert code {
+        color: #000000 !important;
     }
 </style>
 
@@ -70,7 +78,7 @@
 
             @if (ManifestStore.RestartRequired)
             {
-                <MudAlert Severity="Severity.Warning" Variant="Variant.Filled" Dense="false">
+                <MudAlert Severity="Severity.Warning" Variant="Variant.Filled" Dense="false" Class="ebi-restart-alert">
                     <strong>Server Restart Required:</strong> Server-side mod files (<code>SPT_Runtime/user/mods</code>) were
                     installed, updated, or deleted during this session. Restart the SPT server for server mod changes to take effect.
                 </MudAlert>
@@ -761,6 +769,124 @@
                     </MudStack>
                 </MudTabPanel>
 
+                <MudTabPanel Text="@($"Activity Log ({_activityEntries.Count})")" Icon="@Icons.Material.Filled.History">
+                    <MudStack Spacing="3" Class="pt-4">
+                        <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
+                            <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2" Wrap="Wrap.Wrap" Style="flex:1">
+                                <MudTextField @bind-Value="_activityFilter"
+                                              Placeholder="Filter by mod name, ID, or change details..."
+                                              Adornment="Adornment.Start"
+                                              AdornmentIcon="@Icons.Material.Filled.Search"
+                                              Immediate="true"
+                                              Clearable="true"
+                                              Variant="Variant.Outlined"
+                                              Margin="Margin.Dense"
+                                              Style="min-width:260px; max-width:440px;" />
+                                <MudSelect T="string"
+                                           @bind-Value="_activityActionFilter"
+                                           Label="Action"
+                                           Dense="true"
+                                           Margin="Margin.Dense"
+                                           Variant="Variant.Outlined"
+                                           Style="min-width:140px; max-width:170px;">
+                                    <MudSelectItem Value="@string.Empty">All actions</MudSelectItem>
+                                    <MudSelectItem Value="@ActivityActions.Install">Install</MudSelectItem>
+                                    <MudSelectItem Value="@ActivityActions.Update">Update</MudSelectItem>
+                                    <MudSelectItem Value="@ActivityActions.Delete">Delete</MudSelectItem>
+                                    <MudSelectItem Value="@ActivityActions.Config">Config</MudSelectItem>
+                                </MudSelect>
+                            </MudStack>
+                            <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
+                                <MudButton Variant="Variant.Outlined"
+                                           StartIcon="@Icons.Material.Filled.Refresh"
+                                           OnClick="RefreshActivityLog">
+                                    Refresh
+                                </MudButton>
+                                @if (_activityEntries.Count > 0)
+                                {
+                                    @if (_confirmClearActivity)
+                                    {
+                                        <MudButton Variant="Variant.Filled"
+                                                   Color="Color.Error"
+                                                   Size="Size.Small"
+                                                   OnClick="ConfirmClearActivityLog">
+                                            Confirm Clear
+                                        </MudButton>
+                                        <MudButton Variant="Variant.Text"
+                                                   Size="Size.Small"
+                                                   OnClick="@(() => _confirmClearActivity = false)">
+                                            Cancel
+                                        </MudButton>
+                                    }
+                                    else
+                                    {
+                                        <MudButton Variant="Variant.Outlined"
+                                                   Color="Color.Error"
+                                                   StartIcon="@Icons.Material.Filled.DeleteSweep"
+                                                   OnClick="@(() => _confirmClearActivity = true)">
+                                            Clear
+                                        </MudButton>
+                                    }
+                                }
+                            </MudStack>
+                        </MudStack>
+
+                        @if (!FilteredActivity.Any())
+                        {
+                            <MudPaper Elevation="0" Class="spt-card pa-6">
+                                <MudText Align="Align.Center" Color="Color.Secondary">
+                                    @(_activityEntries.Count == 0
+                                        ? "No activity recorded yet. Mod installs, updates, deletions, and policy changes will appear here."
+                                        : "No activity entries match your filter.")
+                                </MudText>
+                            </MudPaper>
+                        }
+                        else
+                        {
+                            <MudTable Items="@FilteredActivity" Dense="true" Hover="true" Striped="true" Elevation="0" Class="spt-card">
+                                <HeaderContent>
+                                    <MudTh Style="width:175px;">Time (UTC)</MudTh>
+                                    <MudTh Style="width:110px;">Action</MudTh>
+                                    <MudTh Style="width:240px;">Mod</MudTh>
+                                    <MudTh>Change</MudTh>
+                                </HeaderContent>
+                                <RowTemplate>
+                                    <MudTd DataLabel="Time (UTC)" Style="white-space:nowrap;">
+                                        <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                            @context.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss")
+                                        </MudText>
+                                    </MudTd>
+                                    <MudTd DataLabel="Action">
+                                        <MudChip T="string"
+                                                 Size="Size.Small"
+                                                 Color="@GetActivityColor(context.Action)"
+                                                 Variant="Variant.Outlined"
+                                                 Style="margin:0; height:22px; text-transform:capitalize;">
+                                            @context.Action
+                                        </MudChip>
+                                    </MudTd>
+                                    <MudTd DataLabel="Mod">
+                                        <MudText Typo="Typo.body2">
+                                            @(context.ModName ?? context.ModId ?? "Server")
+                                        </MudText>
+                                        @if (!string.IsNullOrEmpty(context.ModId))
+                                        {
+                                            <MudText Typo="Typo.caption" Color="Color.Secondary">(@context.ModId)</MudText>
+                                        }
+                                    </MudTd>
+                                    <MudTd DataLabel="Change">
+                                        <MudText Typo="Typo.body2">@context.Summary</MudText>
+                                        @if (!string.IsNullOrEmpty(context.Details))
+                                        {
+                                            <MudText Typo="Typo.caption" Color="Color.Secondary">@context.Details</MudText>
+                                        }
+                                    </MudTd>
+                                </RowTemplate>
+                            </MudTable>
+                        }
+                    </MudStack>
+                </MudTabPanel>
+
                 <MudTabPanel Text="Options" Icon="@Icons.Material.Filled.Settings">
                     <MudStack Spacing="3" Class="pt-4">
                         <MudCard Elevation="0" Class="spt-card">
@@ -962,6 +1088,12 @@
     private string? _logPreviewTitle;
     private string _logPreviewBody = string.Empty;
 
+    // Activity log state
+    private IReadOnlyList<ActivityEntry> _activityEntries = [];
+    private string _activityFilter = string.Empty;
+    private string _activityActionFilter = string.Empty;
+    private bool _confirmClearActivity;
+
     // Config backup/restore state
     private const long MaxImportFileBytes = 10 * 1024 * 1024; // 10 MiB (also supports raw manifest.json)
     private ServerConfigExport? _importPreview;
@@ -978,6 +1110,16 @@
                          kv.Value.Description.Contains(_modFilter, StringComparison.OrdinalIgnoreCase))
             .OrderBy(kv => kv.Value.Name, StringComparer.OrdinalIgnoreCase);
 
+    private IEnumerable<ActivityEntry> FilteredActivity =>
+        _activityEntries.Where(e =>
+            (string.IsNullOrEmpty(_activityActionFilter) ||
+             string.Equals(e.Action, _activityActionFilter, StringComparison.OrdinalIgnoreCase)) &&
+            (string.IsNullOrWhiteSpace(_activityFilter) ||
+             (e.ModName?.Contains(_activityFilter, StringComparison.OrdinalIgnoreCase) ?? false) ||
+             (e.ModId?.Contains(_activityFilter, StringComparison.OrdinalIgnoreCase) ?? false) ||
+             e.Summary.Contains(_activityFilter, StringComparison.OrdinalIgnoreCase) ||
+             (e.Details?.Contains(_activityFilter, StringComparison.OrdinalIgnoreCase) ?? false)));
+
     protected override void OnInitialized()
     {
         _sptVersion = ProgramStatics.SPT_VERSION().ToString();
@@ -988,7 +1130,31 @@
     {
         _manifest = ManifestStore.GetSnapshot();
         RefreshLogs();
+        RefreshActivityLog();
     }
+
+    private void RefreshActivityLog()
+    {
+        _confirmClearActivity = false;
+        _activityEntries = ActivityLog.GetRecent();
+    }
+
+    private void ConfirmClearActivityLog()
+    {
+        ActivityLog.Clear();
+        _confirmClearActivity = false;
+        _activityEntries = [];
+        Snackbar.Add("Activity log cleared.", Severity.Info);
+    }
+
+    private static Color GetActivityColor(string action) => action switch
+    {
+        ActivityActions.Install => Color.Success,
+        ActivityActions.Update => Color.Info,
+        ActivityActions.Delete => Color.Error,
+        ActivityActions.Config => Color.Warning,
+        _ => Color.Default
+    };
 
     private async Task CheckForgeUpdatesAsync(bool force)
     {
@@ -1385,6 +1551,7 @@
             _busyMessage = string.Empty;
             _busyDetail = string.Empty;
             _busyPercent = null;
+            _activityEntries = ActivityLog.GetRecent();
             StateHasChanged();
         }
     }

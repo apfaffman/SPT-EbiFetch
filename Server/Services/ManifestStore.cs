@@ -11,7 +11,10 @@ namespace EbiFetch.Server.Services;
 /// All reads and atomic writes to data/manifest.json go through this service.
 /// </summary>
 [Injectable(InjectionType.Singleton)]
-public sealed class ManifestStore(ServerPathService paths, ILogger<ManifestStore> logger)
+public sealed class ManifestStore(
+    ServerPathService paths,
+    ILogger<ManifestStore> logger,
+    ActivityLogService? activityLog = null)
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Dictionary<string, (long Length, DateTime LastWriteUtc)> _lastStat = new(StringComparer.OrdinalIgnoreCase);
@@ -195,20 +198,24 @@ public sealed class ManifestStore(ServerPathService paths, ILogger<ManifestStore
         }
     }
 
-    public Task<ManifestDocument> SetModTierAsync(string modId, string tier, CancellationToken cancellationToken = default)
+    public async Task<ManifestDocument> SetModTierAsync(string modId, string tier, CancellationToken cancellationToken = default)
     {
         if (!ModTiers.IsValid(tier))
         {
             throw new ArgumentException($"Invalid tier '{tier}'.", nameof(tier));
         }
 
-        return UpdateAsync(doc =>
+        string? oldTier = null;
+        string? modName = null;
+        var updated = await UpdateAsync(doc =>
         {
             if (!doc.Mods.TryGetValue(modId, out var mod))
             {
                 throw new KeyNotFoundException($"Mod '{modId}' is not in manifest.");
             }
 
+            oldTier = mod.Tier;
+            modName = mod.Name;
             doc.Mods[modId] = mod with
             {
                 Tier = tier,
@@ -216,46 +223,104 @@ public sealed class ManifestStore(ServerPathService paths, ILogger<ManifestStore
             };
             return doc;
         }, cancellationToken);
+
+        if (oldTier != tier)
+        {
+            activityLog?.Record(ActivityActions.Config, modId, modName, $"Sync type changed: {oldTier} → {tier}");
+        }
+
+        return updated;
     }
 
-    public Task<ManifestDocument> SetSyncToHeadlessAsync(string modId, bool syncToHeadless, CancellationToken cancellationToken = default) =>
-        UpdateAsync(doc =>
+    public async Task<ManifestDocument> SetSyncToHeadlessAsync(string modId, bool syncToHeadless, CancellationToken cancellationToken = default)
+    {
+        bool prev = false;
+        bool next = false;
+        string? modName = null;
+        var updated = await UpdateAsync(doc =>
         {
             if (!doc.Mods.TryGetValue(modId, out var mod))
             {
                 throw new KeyNotFoundException($"Mod '{modId}' is not in manifest.");
             }
 
-            doc.Mods[modId] = mod with
-            {
-                SyncToHeadless = mod.Tier == ModTiers.Enforced && syncToHeadless
-            };
+            prev = mod.SyncToHeadless;
+            next = mod.Tier == ModTiers.Enforced && syncToHeadless;
+            modName = mod.Name;
+            doc.Mods[modId] = mod with { SyncToHeadless = next };
             return doc;
         }, cancellationToken);
 
-    public Task<ManifestDocument> SetStrictPruningAsync(bool enabled, CancellationToken cancellationToken = default) =>
-        UpdateAsync(doc => doc with { StrictPruning = enabled }, cancellationToken);
+        if (prev != next)
+        {
+            activityLog?.Record(ActivityActions.Config, modId, modName, $"Headless sync {(next ? "enabled" : "disabled")}");
+        }
 
-    public Task<ManifestDocument> SetSyncServerModsToClientsAsync(bool enabled, CancellationToken cancellationToken = default) =>
-        UpdateAsync(doc => doc with { SyncServerModsToClients = enabled }, cancellationToken);
+        return updated;
+    }
 
-    public Task<ManifestDocument> SetConfigPolicyAsync(string modId, string policy, CancellationToken cancellationToken = default)
+    public async Task<ManifestDocument> SetStrictPruningAsync(bool enabled, CancellationToken cancellationToken = default)
+    {
+        bool prev = false;
+        var updated = await UpdateAsync(doc =>
+        {
+            prev = doc.StrictPruning;
+            return doc with { StrictPruning = enabled };
+        }, cancellationToken);
+
+        if (prev != enabled)
+        {
+            activityLog?.Record(ActivityActions.Config, null, "Server Options", $"Strict client pruning {(enabled ? "enabled" : "disabled")}");
+        }
+
+        return updated;
+    }
+
+    public async Task<ManifestDocument> SetSyncServerModsToClientsAsync(bool enabled, CancellationToken cancellationToken = default)
+    {
+        bool prev = false;
+        var updated = await UpdateAsync(doc =>
+        {
+            prev = doc.SyncServerModsToClients;
+            return doc with { SyncServerModsToClients = enabled };
+        }, cancellationToken);
+
+        if (prev != enabled)
+        {
+            activityLog?.Record(ActivityActions.Config, null, "Server Options", $"Sync server mods to clients {(enabled ? "enabled" : "disabled")}");
+        }
+
+        return updated;
+    }
+
+    public async Task<ManifestDocument> SetConfigPolicyAsync(string modId, string policy, CancellationToken cancellationToken = default)
     {
         if (!ConfigPolicies.IsValid(policy))
         {
             throw new ArgumentException($"Invalid config policy '{policy}'.", nameof(policy));
         }
 
-        return UpdateAsync(doc =>
+        string? oldPolicy = null;
+        string? modName = null;
+        var updated = await UpdateAsync(doc =>
         {
             if (!doc.Mods.TryGetValue(modId, out var mod))
             {
                 throw new KeyNotFoundException($"Mod '{modId}' is not in manifest.");
             }
 
+            oldPolicy = mod.ConfigPolicy;
+            modName = mod.Name;
             doc.Mods[modId] = mod with { ConfigPolicy = policy };
             return doc;
         }, cancellationToken);
+
+        if (oldPolicy != policy)
+        {
+            activityLog?.Record(ActivityActions.Config, modId, modName, $"Config policy changed: {oldPolicy} → {policy}");
+        }
+
+        return updated;
     }
 
     /// <summary>

@@ -49,7 +49,8 @@ public sealed record ModDeleteResult(
 public sealed partial class ModInstallerService(
     ServerPathService paths,
     ManifestStore manifestStore,
-    ILogger<ModInstallerService> logger)
+    ILogger<ModInstallerService> logger,
+    ActivityLogService? activityLog = null)
 {
     private readonly SemaphoreSlim _opGate = new(1, 1);
 
@@ -180,6 +181,25 @@ public sealed partial class ModInstallerService(
                     "EbiFetch: installed/updated mod '{ModId}' ({Version}): {Files} file(s), {Orphans} orphan(s) removed, serverRestart={Restart}",
                     request.ModId, newModEntry.Version, newModEntry.Files.Count, orphans.Count, serverTouched);
 
+                bool isUpdate = existing is not null;
+                string summary = isUpdate
+                    ? $"Updated {newModEntry.Name}: {existing!.Version} → {newModEntry.Version}"
+                    : $"Installed {newModEntry.Name} ({newModEntry.Version})";
+                var detailParts = new List<string>
+                {
+                    $"{newModEntry.Files.Count} file(s)",
+                    $"tier: {newModEntry.Tier}"
+                };
+                if (orphans.Count > 0) detailParts.Add($"{orphans.Count} orphan(s) removed");
+                if (plan.DiscardedClutter.Count > 0) detailParts.Add($"{plan.DiscardedClutter.Count} clutter discarded");
+                if (serverTouched) detailParts.Add("server restart required");
+                activityLog?.Record(
+                    isUpdate ? ActivityActions.Update : ActivityActions.Install,
+                    request.ModId,
+                    newModEntry.Name,
+                    summary,
+                    string.Join(" · ", detailParts));
+
                 return new ModInstallResult(
                     request.ModId,
                     newModEntry,
@@ -245,6 +265,16 @@ public sealed partial class ModInstallerService(
             logger.LogInformation(
                 "EbiFetch: deleted mod '{ModId}' ({Deleted} deleted, {Staged} staged for restart, serverRestart={Restart})",
                 modId, deleted, staged, serverTouched);
+
+            var delDetails = new List<string> { $"{deleted} file(s) deleted" };
+            if (staged > 0) delDetails.Add($"{staged} staged for restart");
+            if (serverTouched) delDetails.Add("server restart required");
+            activityLog?.Record(
+                ActivityActions.Delete,
+                modId,
+                mod.Name,
+                $"Deleted {mod.Name} ({mod.Version})",
+                string.Join(" · ", delDetails));
 
             return new ModDeleteResult(modId, deleted, staged, serverTouched);
         }
