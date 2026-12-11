@@ -68,6 +68,7 @@ public sealed record ModEntry
     public string? ForgeUrl { get; init; }
     public string Description { get; init; } = string.Empty;
     public string ConfigPolicy { get; init; } = ConfigPolicies.SeedIfMissing;
+    public DateTimeOffset? UpdatedAt { get; init; }
     public List<ModFileEntry> Files { get; init; } = [];
 }
 

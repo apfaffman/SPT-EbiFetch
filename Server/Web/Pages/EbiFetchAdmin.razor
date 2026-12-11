@@ -161,6 +161,11 @@
                                             Files
                                         </MudTableSortLabel>
                                     </MudTh>
+                                    <MudTh Style="white-space:nowrap;">
+                                        <MudTableSortLabel SortBy="@(new Func<KeyValuePair<string, ModEntry>, object>(x => GetModUpdatedAt(x.Key, x.Value) ?? DateTimeOffset.MinValue))">
+                                            Updated
+                                        </MudTableSortLabel>
+                                    </MudTh>
                                     <MudTh>
                                         <MudTableSortLabel SortBy="@(new Func<KeyValuePair<string, ModEntry>, object>(x => x.Value.Tier))">
                                             Sync Type
@@ -337,6 +342,24 @@
                                         </MudButton>
                                     </MudTd>
 
+                                    <MudTd DataLabel="Updated" Style="white-space:nowrap;">
+                                        @{
+                                            var modUpdatedAt = GetModUpdatedAt(modId, mod);
+                                        }
+                                        @if (modUpdatedAt.HasValue)
+                                        {
+                                            <MudTooltip Text="@($"{modUpdatedAt.Value.ToUniversalTime():yyyy-MM-dd HH:mm:ss} UTC")">
+                                                <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                                    @modUpdatedAt.Value.ToUniversalTime().ToString("MMM d, yyyy")
+                                                </MudText>
+                                            </MudTooltip>
+                                        }
+                                        else
+                                        {
+                                            <MudText Typo="Typo.caption" Color="Color.Secondary">—</MudText>
+                                        }
+                                    </MudTd>
+
                                     <MudTd DataLabel="Sync Type" Style="min-width:130px">
                                         <MudSelect T="string"
                                                    Value="@mod.Tier"
@@ -419,7 +442,7 @@
                                             .OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)
                                             .ToList();
                                         <MudTr>
-                                            <td colspan="7" style="padding: 8px 16px 14px 16px; background: rgba(0,0,0,0.18);">
+                                            <td colspan="8" style="padding: 8px 16px 14px 16px; background: rgba(0,0,0,0.18);">
                                                 <MudStack Spacing="2">
                                                     <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
                                                         <MudStack Row="true" AlignItems="AlignItems.Center" Wrap="Wrap.Wrap" Spacing="1">
@@ -1155,6 +1178,19 @@
         ActivityActions.Config => Color.Warning,
         _ => Color.Default
     };
+
+    private DateTimeOffset? GetModUpdatedAt(string modId, ModEntry mod)
+    {
+        if (mod.UpdatedAt.HasValue)
+        {
+            return mod.UpdatedAt.Value;
+        }
+
+        var match = _activityEntries.FirstOrDefault(e =>
+            (e.Action == ActivityActions.Install || e.Action == ActivityActions.Update) &&
+            string.Equals(e.ModId, modId, StringComparison.OrdinalIgnoreCase));
+        return match?.TimestampUtc;
+    }
 
     private async Task CheckForgeUpdatesAsync(bool force)
     {

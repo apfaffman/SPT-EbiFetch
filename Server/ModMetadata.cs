@@ -20,5 +20,5 @@ public sealed record ModMetadata : IModMetadata, IModBlazorMetadata
     // IModBlazorMetadata — registers EbiFetch on SPT's :6969 SIC landing page
     public string? WWWRootUrl { get; init; } = "EbiFetch";
     public string? HomePage { get; init; } = "/ebifetch";
-    public string? HomePageDescription { get; init; } = "Deterministic SPT/Fika mod sync, Forge updates, and client log browser.";
+    public string? HomePageDescription { get; init; } = "SPT Mod manager and client sync";
 }

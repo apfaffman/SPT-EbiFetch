@@ -166,6 +166,7 @@ public sealed partial class ModInstallerService(
                     ForgeUrl = string.IsNullOrWhiteSpace(request.ForgeUrl) ? null : request.ForgeUrl.Trim(),
                     Description = request.Description.Trim(),
                     ConfigPolicy = request.ConfigPolicy,
+                    UpdatedAt = DateTimeOffset.UtcNow,
                     Files = [.. stagedFiles.Select(f => f.Entry).OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)]
                 };
 

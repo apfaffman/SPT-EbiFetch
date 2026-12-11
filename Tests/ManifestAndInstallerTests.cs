@@ -63,6 +63,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
 
         Assert.True(installV1.RestartRequired);
         Assert.True(_store.RestartRequired);
+        Assert.NotNull(installV1.Entry.UpdatedAt);
         Assert.Equal(4, installV1.AddedOrUpdatedCount);
         Assert.Equal(0, installV1.RemovedOrphanCount);
         Assert.Equal(1, installV1.DiscardedClutterCount);
@@ -105,6 +106,8 @@ public sealed class ManifestAndInstallerTests : IDisposable
         await reloadedStore.LoadAsync();
         var reloadedMod = reloadedStore.GetSnapshot().Mods["2441"];
         Assert.Equal("2.0.0", reloadedMod.Version);
+        Assert.NotNull(reloadedMod.UpdatedAt);
+        Assert.True(reloadedMod.UpdatedAt >= installV1.Entry.UpdatedAt);
         Assert.Equal(4, reloadedMod.Files.Count);
 
         // Ownership conflict check against another modId
