@@ -690,12 +690,25 @@ func isServerModRelPath(norm string) bool {
 		!strings.HasPrefix(lower, "spt_runtime/user/mods/ebifetch/")
 }
 
+var seedableConfigExtensions = []string{".cfg", ".json", ".jsonc", ".ini", ".toml", ".yaml", ".yml", ".xml"}
+
 func isSeedIfMissingConfig(f DesiredFile) bool {
 	if !strings.EqualFold(f.ConfigPolicy, "seed_if_missing") {
 		return false
 	}
 	lower := strings.ToLower(f.RelativePath)
-	return strings.HasSuffix(lower, ".cfg") || strings.HasPrefix(lower, "bepinex/config/")
+	if strings.HasPrefix(lower, "bepinex/config/") || strings.HasSuffix(lower, ".cfg") {
+		return true
+	}
+	if !strings.HasPrefix(lower, "bepinex/") {
+		return false
+	}
+	for _, ext := range seedableConfigExtensions {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
 }
 
 func hashFileSHA256(path string) (string, error) {

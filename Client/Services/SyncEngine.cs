@@ -481,10 +481,39 @@ public sealed class SyncEngine : IDisposable
         normPath.EndsWith(OldFileSuffix, StringComparison.OrdinalIgnoreCase) ||
         normPath.EndsWith(PartFileSuffix, StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsSeedIfMissingConfig(DesiredClientFile file) =>
-        string.Equals(file.ConfigPolicy, "seed_if_missing", StringComparison.OrdinalIgnoreCase) &&
-        (file.RelativePath.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase) ||
-         file.RelativePath.StartsWith("BepInEx/config/", StringComparison.OrdinalIgnoreCase));
+    private static readonly string[] SeedableConfigExtensions =
+    {
+        ".cfg", ".json", ".jsonc", ".ini", ".toml", ".yaml", ".yml", ".xml"
+    };
+
+    private static bool IsSeedIfMissingConfig(DesiredClientFile file)
+    {
+        if (!string.Equals(file.ConfigPolicy, "seed_if_missing", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (file.RelativePath.StartsWith("BepInEx/config/", StringComparison.OrdinalIgnoreCase) ||
+            file.RelativePath.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!file.RelativePath.StartsWith("BepInEx/", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        foreach (string ext in SeedableConfigExtensions)
+        {
+            if (file.RelativePath.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private async Task DownloadAndVerifyFileAsync(
         string baseUrl,
