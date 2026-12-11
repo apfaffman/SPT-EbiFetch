@@ -58,6 +58,7 @@ public sealed class ManifestStore(
                 UpdatedAt = loaded?.UpdatedAt ?? DateTimeOffset.UtcNow,
                 StrictPruning = loaded?.StrictPruning ?? false,
                 SyncServerModsToClients = loaded?.SyncServerModsToClients ?? false,
+                DisplayTimeZone = TimeZoneHelper.NormalizeId(loaded?.DisplayTimeZone),
                 Mods = mods
             };
 
@@ -288,6 +289,31 @@ public sealed class ManifestStore(
         if (prev != enabled)
         {
             activityLog?.Record(ActivityActions.Config, null, "Server Options", $"Sync server mods to clients {(enabled ? "enabled" : "disabled")}");
+        }
+
+        return updated;
+    }
+
+    public async Task<ManifestDocument> SetDisplayTimeZoneAsync(string? timeZoneId, CancellationToken cancellationToken = default)
+    {
+        string? normalized = TimeZoneHelper.NormalizeId(timeZoneId);
+        if (normalized is not null && !TimeZoneHelper.TryResolve(normalized, out _))
+        {
+            throw new ArgumentException($"Unknown timezone '{timeZoneId}'.", nameof(timeZoneId));
+        }
+
+        string? prev = null;
+        var updated = await UpdateAsync(doc =>
+        {
+            prev = doc.DisplayTimeZone;
+            return doc with { DisplayTimeZone = normalized };
+        }, cancellationToken);
+
+        if (!string.Equals(prev, normalized, StringComparison.OrdinalIgnoreCase))
+        {
+            string fromLabel = prev ?? TimeZoneHelper.UtcId;
+            string toLabel = normalized ?? TimeZoneHelper.UtcId;
+            activityLog?.Record(ActivityActions.Config, null, "Server Options", $"Display timezone changed: {fromLabel} → {toLabel}");
         }
 
         return updated;

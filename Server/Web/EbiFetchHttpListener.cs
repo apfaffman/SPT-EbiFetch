@@ -134,7 +134,7 @@ public sealed class EbiFetchHttpListener : IHttpListener
         var manifest = _manifestStore.GetSnapshot();
         var payload = new
         {
-            serverVersion = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.0.0",
+            serverVersion = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.0.1",
             sptVersion = _sptVersionProvider(),
             modCount = manifest.Mods.Count
         };

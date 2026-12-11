@@ -47,6 +47,7 @@ public sealed record ManifestDocument
     public DateTimeOffset UpdatedAt { get; init; } = DateTimeOffset.UtcNow;
     public bool StrictPruning { get; init; }
     public bool SyncServerModsToClients { get; init; }
+    public string? DisplayTimeZone { get; init; }
     public Dictionary<string, ModEntry> Mods { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 
     public static readonly JsonSerializerOptions JsonOptions = new()
@@ -86,6 +87,7 @@ public sealed record ServerConfigExport
     public DateTimeOffset ExportedAt { get; init; } = DateTimeOffset.UtcNow;
     public bool StrictPruning { get; init; }
     public bool SyncServerModsToClients { get; init; }
+    public string? DisplayTimeZone { get; init; }
     public List<ExportedModEntry> Mods { get; init; } = [];
 
     public static ServerConfigExport FromManifest(ManifestDocument manifest) => new()
@@ -94,6 +96,7 @@ public sealed record ServerConfigExport
         ExportedAt = DateTimeOffset.UtcNow,
         StrictPruning = manifest.StrictPruning,
         SyncServerModsToClients = manifest.SyncServerModsToClients,
+        DisplayTimeZone = manifest.DisplayTimeZone,
         Mods = manifest.Mods
             .OrderBy(kv => kv.Key.StartsWith("addon-", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
             .ThenBy(kv => kv.Value.Name, StringComparer.OrdinalIgnoreCase)

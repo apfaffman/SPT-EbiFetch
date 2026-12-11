@@ -1,6 +1,7 @@
 @page "/ebifetch"
 @attribute [Authorize(Policy = "Administrator")]
 @layout BaseMudBlazorLayout
+@implements IDisposable
 
 @inject ManifestStore ManifestStore
 @inject ModInstallerService Installer
@@ -8,7 +9,6 @@
 @inject LogStoreService LogStore
 @inject ActivityLogService ActivityLog
 @inject ServerPathService Paths
-@inject ISnackbar Snackbar
 @inject IJSRuntime JS
 
 <PageTitle>EbiFetch — Mod Sync Manager</PageTitle>
@@ -39,6 +39,89 @@
     .ebi-restart-alert code {
         color: #000000 !important;
     }
+
+    .ebi-tabs .mud-tabs-header-after {
+        align-items: center;
+        flex: 0 0 auto;
+        min-width: 0;
+        max-width: 45%;
+    }
+
+    .ebi-tab-notice {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        margin: 0 10px;
+        padding: 4px 8px 4px 10px;
+        border-radius: 4px;
+        font-size: 0.8125rem;
+        line-height: 1.25;
+        max-width: 100%;
+        min-width: 0;
+        border: 1px solid transparent;
+        animation: ebi-notice-in 160ms ease-out;
+    }
+
+    .ebi-tab-notice-info {
+        background: rgba(96, 165, 250, 0.14);
+        border-color: rgba(96, 165, 250, 0.4);
+        color: #93c5fd;
+    }
+
+    .ebi-tab-notice-success {
+        background: rgba(74, 222, 128, 0.14);
+        border-color: rgba(74, 222, 128, 0.4);
+        color: #86efac;
+    }
+
+    .ebi-tab-notice-warning {
+        background: rgba(251, 191, 36, 0.16);
+        border-color: rgba(251, 191, 36, 0.45);
+        color: #fde68a;
+    }
+
+    .ebi-tab-notice-error {
+        background: rgba(248, 113, 113, 0.16);
+        border-color: rgba(248, 113, 113, 0.45);
+        color: #fca5a5;
+    }
+
+    .ebi-tab-notice-icon {
+        flex-shrink: 0;
+    }
+
+    .ebi-tab-notice-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .ebi-tab-notice-close {
+        background: none;
+        border: none;
+        color: inherit;
+        opacity: 0.7;
+        cursor: pointer;
+        font-size: 1rem;
+        line-height: 1;
+        padding: 0 2px;
+        flex-shrink: 0;
+    }
+
+    .ebi-tab-notice-close:hover {
+        opacity: 1;
+    }
+
+    @@keyframes ebi-notice-in {
+        from {
+            opacity: 0;
+            transform: translateX(6px);
+        }
+        to {
+            opacity: 1;
+            transform: translateX(0);
+        }
+    }
 </style>
 
 <div class="spt-page">
@@ -47,9 +130,7 @@
             <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap">
                 <div>
                     <MudText Typo="Typo.h4" Class="spt-title">EbiFetch Mod Sync</MudText>
-                    <MudText Typo="Typo.body2" Color="Color.Secondary">
-                        SPT @_sptVersion &middot; @_manifest.Mods.Count managed mod(s)
-                    </MudText>
+                    <MudText Typo="Typo.body2" Color="Color.Secondary">v@_ebiFetchVersion</MudText>
                 </div>
                 <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
                     <MudTooltip Text="Return to landing page">
@@ -122,7 +203,8 @@
                 </MudPaper>
             }
 
-            <MudTabs Elevation="0" Rounded="true" ApplyEffectsToContainer="true">
+            <MudTabs Elevation="0" Rounded="true" ApplyEffectsToContainer="true" Class="ebi-tabs">
+                <ChildContent>
                 <MudTabPanel Text="@($"Installed Mods ({_manifest.Mods.Count})")" Icon="@Icons.Material.Filled.Extension">
                     <MudStack Spacing="3" Class="pt-4">
                         <MudTextField @bind-Value="_modFilter"
@@ -348,9 +430,9 @@
                                         }
                                         @if (modUpdatedAt.HasValue)
                                         {
-                                            <MudTooltip Text="@($"{modUpdatedAt.Value.ToUniversalTime():yyyy-MM-dd HH:mm:ss} UTC")">
+                                            <MudTooltip Text="@FormatTimestamp(modUpdatedAt.Value, "yyyy-MM-dd HH:mm:ss", includeZone: true)">
                                                 <MudText Typo="Typo.caption" Color="Color.Secondary">
-                                                    @modUpdatedAt.Value.ToUniversalTime().ToString("MMM d, yyyy")
+                                                    @FormatTimestamp(modUpdatedAt.Value, "MMM d, yyyy")
                                                 </MudText>
                                             </MudTooltip>
                                         }
@@ -749,11 +831,22 @@
                         {
                             <MudTable Items="@_logBatches" Dense="true" Hover="true" Elevation="0" Class="spt-card">
                                 <HeaderContent>
-                                    <MudTh>Upload Timestamp (UTC)</MudTh>
+                                    <MudTh>Upload Timestamp (@CurrentTimeZoneHeader)</MudTh>
                                     <MudTh>Files (Latest 5 Retained)</MudTh>
                                 </HeaderContent>
                                 <RowTemplate>
-                                    <MudTd>@context.Timestamp</MudTd>
+                                    <MudTd>
+                                        @if (TimeZoneHelper.TryParseLogBatchTimestamp(context.Timestamp, out var batchUtc))
+                                        {
+                                            <MudTooltip Text="@($"Raw batch ID: {context.Timestamp} (UTC)")">
+                                                <span>@FormatTimestamp(batchUtc, "yyyy-MM-dd HH:mm:ss")</span>
+                                            </MudTooltip>
+                                        }
+                                        else
+                                        {
+                                            @context.Timestamp
+                                        }
+                                    </MudTd>
                                     <MudTd>
                                         <MudStack Row="true" Spacing="2" Wrap="Wrap.Wrap">
                                             @foreach (var f in context.Files)
@@ -868,15 +961,15 @@
                         {
                             <MudTable Items="@FilteredActivity" Dense="true" Hover="true" Striped="true" Elevation="0" Class="spt-card">
                                 <HeaderContent>
-                                    <MudTh Style="width:175px;">Time (UTC)</MudTh>
+                                    <MudTh Style="white-space:nowrap;">Time (@CurrentTimeZoneHeader)</MudTh>
                                     <MudTh Style="width:110px;">Action</MudTh>
                                     <MudTh Style="width:240px;">Mod</MudTh>
                                     <MudTh>Change</MudTh>
                                 </HeaderContent>
                                 <RowTemplate>
-                                    <MudTd DataLabel="Time (UTC)" Style="white-space:nowrap;">
+                                    <MudTd DataLabel="Time" Style="white-space:nowrap;">
                                         <MudText Typo="Typo.caption" Color="Color.Secondary">
-                                            @context.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss")
+                                            @FormatTimestamp(context.TimestampUtc, "yyyy-MM-dd HH:mm:ss")
                                         </MudText>
                                     </MudTd>
                                     <MudTd DataLabel="Action">
@@ -947,6 +1040,51 @@
                                     <MudText Typo="Typo.body2" Color="Color.Secondary">
                                         Off by default. When enabled, clients also download <code>SPT_Runtime/user/mods</code> files for their
                                         active mods (useful for mirroring a server's modpack to standalone/offline client installs).
+                                    </MudText>
+                                </MudStack>
+                            </MudCardContent>
+                        </MudCard>
+
+                        <MudCard Elevation="0" Class="spt-card">
+                            <MudCardHeader>
+                                <CardHeaderContent>
+                                    <MudText Typo="Typo.h6">Display &amp; Logging</MudText>
+                                </CardHeaderContent>
+                            </MudCardHeader>
+                            <MudCardContent>
+                                <MudStack Spacing="2">
+                                    <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center" Wrap="Wrap.Wrap">
+                                        <MudAutocomplete T="TimeZoneOption"
+                                                         Label="Display Timezone"
+                                                         Value="@_selectedTimeZoneOption"
+                                                         ValueChanged="ChangeDisplayTimeZoneAsync"
+                                                         SearchFunc="SearchTimeZonesAsync"
+                                                         ToStringFunc="@(o => o?.Label ?? string.Empty)"
+                                                         Strict="false"
+                                                         MaxItems="50"
+                                                         Dense="true"
+                                                         Margin="Margin.Dense"
+                                                         Variant="Variant.Outlined"
+                                                         Disabled="@_isBusy"
+                                                         Style="min-width:320px; flex:1 1 320px; max-width:520px;"
+                                                         Placeholder="Search by city, region, or UTC offset..." />
+                                        <MudButton Variant="Variant.Outlined"
+                                                   Color="Color.Info"
+                                                   StartIcon="@Icons.Material.Filled.MyLocation"
+                                                   Disabled="@_isBusy"
+                                                   OnClick="DetectBrowserTimeZoneAsync">
+                                            Use Browser Timezone
+                                        </MudButton>
+                                        <MudButton Variant="Variant.Text"
+                                                   Color="Color.Default"
+                                                   Disabled="@(_isBusy || string.IsNullOrEmpty(_manifest.DisplayTimeZone))"
+                                                   OnClick="ResetTimeZoneToUtcAsync">
+                                            Reset to UTC
+                                        </MudButton>
+                                    </MudStack>
+                                    <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                        Applies to Activity Log, Client Logs, and mod Updated timestamps. Stored timestamps remain UTC.
+                                        Current time: <strong>@FormatTimestamp(DateTimeOffset.UtcNow, "yyyy-MM-dd HH:mm:ss", includeZone: true)</strong>
                                     </MudText>
                                 </MudStack>
                             </MudCardContent>
@@ -1063,6 +1201,24 @@
                         </MudCard>
                     </MudStack>
                 </MudTabPanel>
+                </ChildContent>
+                <Header>
+                    @if (!string.IsNullOrEmpty(_noticeMessage))
+                    {
+                        <div @key="_noticeSeq"
+                             class="@GetNoticeClass(_noticeSeverity)"
+                             title="@_noticeMessage"
+                             role="status"
+                             aria-live="polite">
+                            <MudIcon Icon="@GetNoticeIcon(_noticeSeverity)" Size="Size.Small" Class="ebi-tab-notice-icon" />
+                            <span class="ebi-tab-notice-text">@_noticeMessage</span>
+                            <button type="button"
+                                    class="ebi-tab-notice-close"
+                                    @onclick="DismissNotice"
+                                    aria-label="Dismiss notification">&times;</button>
+                        </div>
+                    }
+                </Header>
             </MudTabs>
         </MudStack>
     </MudContainer>
@@ -1074,7 +1230,10 @@
 
     private ManifestDocument _manifest = new();
     private Dictionary<string, ForgeUpdateStatus> _updates = new(StringComparer.OrdinalIgnoreCase);
+    private string _ebiFetchVersion = string.Empty;
     private string _sptVersion = string.Empty;
+    private TimeZoneInfo _displayTimeZone = TimeZoneInfo.Utc;
+    private TimeZoneOption? _selectedTimeZoneOption;
     private string _modFilter = string.Empty;
     private string? _expandedModId;
     private string _fileFilter = string.Empty;
@@ -1082,6 +1241,12 @@
     private string _busyMessage = string.Empty;
     private string _busyDetail = string.Empty;
     private double? _busyPercent;
+    // Inline tab-bar notification state (replaces floating top-right Snackbar toasts)
+    private string? _noticeMessage;
+    private Severity _noticeSeverity = Severity.Info;
+    private int _noticeSeq;
+    private CancellationTokenSource? _noticeCts;
+
     private string? _pendingDeleteModId;
     private string? _pendingBlockedUpdateModId;
 
@@ -1145,15 +1310,155 @@
 
     protected override void OnInitialized()
     {
+        _ebiFetchVersion = new ModMetadata().Version.ToString();
         _sptVersion = ProgramStatics.SPT_VERSION().ToString();
         ReloadAll();
     }
 
+    public void Dispose()
+    {
+        _noticeCts?.Cancel();
+        _noticeCts?.Dispose();
+        _noticeCts = null;
+    }
+
+    private void Notify(string message, Severity severity = Severity.Info)
+    {
+        _noticeCts?.Cancel();
+        _noticeCts?.Dispose();
+        _noticeCts = new CancellationTokenSource();
+        var ct = _noticeCts.Token;
+
+        _noticeMessage = message;
+        _noticeSeverity = severity;
+        _noticeSeq++;
+        StateHasChanged();
+
+        int delayMs = severity == Severity.Error ? 12000 : 6000;
+        _ = DismissNoticeAfterAsync(delayMs, ct);
+    }
+
+    private async Task DismissNoticeAfterAsync(int delayMs, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(delayMs, ct);
+            await InvokeAsync(() =>
+            {
+                if (!ct.IsCancellationRequested)
+                {
+                    _noticeMessage = null;
+                    StateHasChanged();
+                }
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by a newer notice or component disposal.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Blazor circuit closed before timer fired.
+        }
+    }
+
+    private void DismissNotice()
+    {
+        _noticeCts?.Cancel();
+        _noticeCts?.Dispose();
+        _noticeCts = null;
+        _noticeMessage = null;
+    }
+
+    private static string GetNoticeClass(Severity severity) => severity switch
+    {
+        Severity.Success => "ebi-tab-notice ebi-tab-notice-success",
+        Severity.Warning => "ebi-tab-notice ebi-tab-notice-warning",
+        Severity.Error => "ebi-tab-notice ebi-tab-notice-error",
+        _ => "ebi-tab-notice ebi-tab-notice-info"
+    };
+
+    private static string GetNoticeIcon(Severity severity) => severity switch
+    {
+        Severity.Success => Icons.Material.Filled.CheckCircleOutline,
+        Severity.Warning => Icons.Material.Filled.WarningAmber,
+        Severity.Error => Icons.Material.Filled.ErrorOutline,
+        _ => Icons.Material.Filled.Info
+    };
+
     private void ReloadAll()
     {
         _manifest = ManifestStore.GetSnapshot();
+        SyncDisplayTimeZone();
         RefreshLogs();
         RefreshActivityLog();
+    }
+
+    private string CurrentTimeZoneHeader =>
+        TimeZoneHelper.FormatShortZone(_displayTimeZone, DateTimeOffset.UtcNow);
+
+    private string FormatTimestamp(DateTimeOffset utc, string format, bool includeZone = false) =>
+        TimeZoneHelper.FormatTimestamp(utc, _displayTimeZone, format, includeZone);
+
+    private void SyncDisplayTimeZone()
+    {
+        _displayTimeZone = TimeZoneHelper.Resolve(_manifest.DisplayTimeZone);
+        string activeId = _manifest.DisplayTimeZone ?? TimeZoneHelper.UtcId;
+        var options = TimeZoneHelper.GetOptions();
+        _selectedTimeZoneOption = options.FirstOrDefault(o => o.Id.Equals(activeId, StringComparison.OrdinalIgnoreCase))
+            ?? new TimeZoneOption(activeId, $"({TimeZoneHelper.FormatOffset(_displayTimeZone.BaseUtcOffset)}) {activeId}", _displayTimeZone.BaseUtcOffset);
+    }
+
+    private static Task<IEnumerable<TimeZoneOption>> SearchTimeZonesAsync(string? value, CancellationToken _)
+    {
+        var all = TimeZoneHelper.GetOptions();
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return Task.FromResult<IEnumerable<TimeZoneOption>>(all);
+        }
+
+        string q = value.Trim();
+        var matches = all.Where(o =>
+            o.Label.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+            o.Id.Contains(q, StringComparison.OrdinalIgnoreCase));
+        return Task.FromResult(matches);
+    }
+
+    private async Task ChangeDisplayTimeZoneAsync(TimeZoneOption? option)
+    {
+        if (option is null)
+        {
+            return;
+        }
+
+        await RunBusyAsync("Updating display timezone...", async () =>
+        {
+            _manifest = await ManifestStore.SetDisplayTimeZoneAsync(option.Id);
+            SyncDisplayTimeZone();
+            Notify($"Display timezone set to {_manifest.DisplayTimeZone ?? TimeZoneHelper.UtcId}.", Severity.Success);
+        });
+    }
+
+    private Task ResetTimeZoneToUtcAsync() =>
+        ChangeDisplayTimeZoneAsync(TimeZoneHelper.GetOptions().First());
+
+    private async Task DetectBrowserTimeZoneAsync()
+    {
+        try
+        {
+            var detected = await JS.InvokeAsync<BrowserTimeZoneResult>("eval",
+                "(() => ({ id: Intl.DateTimeFormat().resolvedOptions().timeZone || '', offsetMinutes: -new Date().getTimezoneOffset() }))()");
+            string chosenId = !string.IsNullOrWhiteSpace(detected.Id) && TimeZoneHelper.TryResolve(detected.Id, out _)
+                ? detected.Id
+                : TimeZoneHelper.FromOffsetMinutes(detected.OffsetMinutes);
+            var option = TimeZoneHelper.GetOptions().FirstOrDefault(o => o.Id.Equals(chosenId, StringComparison.OrdinalIgnoreCase))
+                ?? new TimeZoneOption(chosenId, chosenId, TimeZoneHelper.Resolve(chosenId).BaseUtcOffset);
+            await ChangeDisplayTimeZoneAsync(option);
+        }
+        catch (Exception ex)
+        {
+            Notify($"Could not detect browser timezone: {ex.Message}", Severity.Warning);
+        }
     }
 
     private void RefreshActivityLog()
@@ -1167,7 +1472,7 @@
         ActivityLog.Clear();
         _confirmClearActivity = false;
         _activityEntries = [];
-        Snackbar.Add("Activity log cleared.", Severity.Info);
+        Notify("Activity log cleared.", Severity.Info);
     }
 
     private static Color GetActivityColor(string action) => action switch
@@ -1203,7 +1508,7 @@
             string summary = blocked > 0
                 ? $"Checked {_updates.Count} Forge-linked mod(s): {avail} update(s), {blocked} blocked."
                 : $"Checked {_updates.Count} Forge-linked mod(s): {avail} update(s) available.";
-            Snackbar.Add(summary, Severity.Info);
+            Notify(summary, Severity.Info);
         });
     }
 
@@ -1212,7 +1517,7 @@
         await RunBusyAsync($"Updating tier for {modId}...", async () =>
         {
             _manifest = await ManifestStore.SetModTierAsync(modId, newTier);
-            Snackbar.Add($"Set '{modId}' sync type to '{newTier}'.", Severity.Success);
+            Notify($"Set '{modId}' sync type to '{newTier}'.", Severity.Success);
         });
     }
 
@@ -1221,7 +1526,7 @@
         await RunBusyAsync($"Updating headless sync for {modId}...", async () =>
         {
             _manifest = await ManifestStore.SetSyncToHeadlessAsync(modId, syncToHeadless);
-            Snackbar.Add(
+            Notify(
                 syncToHeadless ? $"'{modId}' will sync to headless hosts." : $"Removed '{modId}' from headless sync.",
                 Severity.Success);
         });
@@ -1232,7 +1537,7 @@
         await RunBusyAsync("Updating sync options...", async () =>
         {
             _manifest = await ManifestStore.SetStrictPruningAsync(enabled);
-            Snackbar.Add(
+            Notify(
                 enabled ? "Strict client pruning enabled." : "Strict client pruning disabled (ledger-only cleanup).",
                 Severity.Success);
         });
@@ -1243,7 +1548,7 @@
         await RunBusyAsync("Updating sync options...", async () =>
         {
             _manifest = await ManifestStore.SetSyncServerModsToClientsAsync(enabled);
-            Snackbar.Add(
+            Notify(
                 enabled
                     ? "Server mod syncing (SPT_Runtime/user/mods) to clients enabled."
                     : "Server mod syncing to clients disabled.",
@@ -1256,7 +1561,7 @@
         await RunBusyAsync($"Updating config policy for {modId}...", async () =>
         {
             _manifest = await ManifestStore.SetConfigPolicyAsync(modId, newPolicy);
-            Snackbar.Add($"Set '{modId}' config policy to '{newPolicy}'.", Severity.Success);
+            Notify($"Set '{modId}' config policy to '{newPolicy}'.", Severity.Success);
         });
     }
 
@@ -1316,7 +1621,7 @@
                 ForgeClient.InvalidateUpdateCache();
                 _updates.Remove(modId);
                 _manifest = ManifestStore.GetSnapshot();
-                Snackbar.Add(
+                Notify(
                     $"Updated {existing.Name} to {update.LatestVersion} ({result.AddedOrUpdatedCount} files, {result.RemovedOrphanCount} orphans removed).",
                     Severity.Success);
             }
@@ -1343,7 +1648,7 @@
             ForgeClient.InvalidateUpdateCache();
             _updates.Remove(modId);
             _manifest = ManifestStore.GetSnapshot();
-            Snackbar.Add(
+            Notify(
                 $"Deleted '{modId}' ({result.DeletedCount} removed, {result.StagedForRestartCount} staged for restart).",
                 result.RestartRequired ? Severity.Warning : Severity.Success);
         });
@@ -1353,7 +1658,7 @@
     {
         if (!ForgeClient.TryParseForgeResource(_forgeInput, out int resourceId, out bool isAddon))
         {
-            Snackbar.Add("Enter a valid sp-mod.com mod/addon URL or numeric Forge Mod ID.", Severity.Warning);
+            Notify("Enter a valid sp-mod.com mod/addon URL or numeric Forge Mod ID.", Severity.Warning);
             return;
         }
 
@@ -1398,7 +1703,7 @@
         var selected = _forgeLookup.Versions.FirstOrDefault(v => v.Version == _forgeSelectedVersion);
         if (selected is null || string.IsNullOrWhiteSpace(selected.DownloadUrl))
         {
-            Snackbar.Add("Selected Forge version has no download URL.", Severity.Error);
+            Notify("Selected Forge version has no download URL.", Severity.Error);
             return Task.CompletedTask;
         }
 
@@ -1429,7 +1734,7 @@
 
                 ForgeClient.InvalidateUpdateCache();
                 _manifest = ManifestStore.GetSnapshot();
-                Snackbar.Add(
+                Notify(
                     $"Installed {item.Name} {selected.Version} ({result.AddedOrUpdatedCount} files, {result.DiscardedClutterCount} clutter discarded).",
                     Severity.Success);
             }
@@ -1478,11 +1783,11 @@
             if (response.Ok)
             {
                 _manifest = ManifestStore.GetSnapshot();
-                Snackbar.Add(response.Message, Severity.Success);
+                Notify(response.Message, Severity.Success);
             }
             else
             {
-                Snackbar.Add(response.Message, Severity.Error);
+                Notify(response.Message, Severity.Error);
             }
         });
     }
@@ -1510,7 +1815,7 @@
         string? fullPath = LogStore.TryResolveLogPath(profileId, timestamp, fileName);
         if (fullPath is null)
         {
-            Snackbar.Add("Log file not found.", Severity.Warning);
+            Notify("Log file not found.", Severity.Warning);
             return;
         }
 
@@ -1586,7 +1891,7 @@
         }
         catch (Exception ex)
         {
-            Snackbar.Add(ex.Message, Severity.Error);
+            Notify(ex.Message, Severity.Error);
         }
         finally
         {
@@ -1685,13 +1990,13 @@
             string json = await reader.ReadToEndAsync();
             _importPreview = ServerConfigExport.Parse(json);
             _importFileName = file.Name;
-            Snackbar.Add($"Loaded '{file.Name}' ({_importPreview.Mods.Count} mod(s)).", Severity.Info);
+            Notify($"Loaded '{file.Name}' ({_importPreview.Mods.Count} mod(s)).", Severity.Info);
         }
         catch (Exception ex)
         {
             _importPreview = null;
             _importFileName = string.Empty;
-            Snackbar.Add($"Could not read config export: {ex.Message}", Severity.Error);
+            Notify($"Could not read config export: {ex.Message}", Severity.Error);
         }
     }
 
@@ -1705,7 +2010,7 @@
     private void CancelConfigImport()
     {
         _importCts?.Cancel();
-        Snackbar.Add("Cancelling import...", Severity.Warning);
+        Notify("Cancelling import...", Severity.Warning);
     }
 
     private static bool TryResolveImportForgeResource(ExportedModEntry entry, out int resourceId, out bool isAddon)
@@ -1765,6 +2070,12 @@
             {
                 _manifest = await ManifestStore.SetStrictPruningAsync(snapshotToImport.StrictPruning, ct);
                 _manifest = await ManifestStore.SetSyncServerModsToClientsAsync(snapshotToImport.SyncServerModsToClients, ct);
+                if (!string.IsNullOrWhiteSpace(snapshotToImport.DisplayTimeZone) &&
+                    TimeZoneHelper.TryResolve(snapshotToImport.DisplayTimeZone, out _))
+                {
+                    _manifest = await ManifestStore.SetDisplayTimeZoneAsync(snapshotToImport.DisplayTimeZone, ct);
+                    SyncDisplayTimeZone();
+                }
 
                 var ordered = snapshotToImport.Mods
                     .OrderBy(m => m.IsAddon || ForgeClient.TryParseAddonId(m.ForgeUrl, out _) || ForgeClient.TryParseAddonId(m.ModId, out _) ? 1 : 0)
@@ -1895,7 +2206,7 @@
                 ForgeClient.InvalidateUpdateCache();
                 _manifest = ManifestStore.GetSnapshot();
                 Severity sev = failed > 0 ? Severity.Warning : Severity.Success;
-                Snackbar.Add(
+                Notify(
                     $"Import finished: {installed} installed, {synced} already up to date, {manual} manual, {failed} failed.",
                     sev);
             }
@@ -1910,4 +2221,6 @@
     private sealed record ImportRowResult(string ModId, string Name, string Version, string Status, Color Color, string Detail);
 
     private sealed record UploadJsResult(bool Ok, string Message);
+
+    private sealed record BrowserTimeZoneResult(string Id, int OffsetMinutes);
 }
