@@ -91,19 +91,25 @@ func TestSyncEngine_SelfSignedTLS_Gzip_SeedIfMissing_LedgerCleanup(t *testing.T)
 	if err := os.WriteFile(existingPluginJSON, []byte(`{"custom":true}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	existingPluginJSONC := filepath.Join(sptRoot, "BepInEx", "plugins", "BotTraversal", "Data", "settings.jsonc")
+	if err := os.WriteFile(existingPluginJSONC, []byte("// user\n{\"enabled\":true}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	coreBytes := bytes.Repeat([]byte("core-dll-payload-"), 128) // >1KB so gzip path is exercised
 	optBytes := []byte("optional-mod-v1")
 	cfgBytes := []byte("custom=0")
 	pluginJSONBytes := []byte(`{"custom":false}`)
+	pluginJSONCBytes := []byte("// default\n{\"enabled\":false}")
 	headlessBytes := []byte("headless-only")
 
 	files := map[string][]byte{
-		"BepInEx/plugins/Core.dll":                                     coreBytes,
-		"BepInEx/config/core.cfg":                                      cfgBytes,
-		"BepInEx/plugins/BotTraversal/Data/bottraversal.options.json":  pluginJSONBytes,
-		"BepInEx/plugins/OptDir/Opt.dll":                               optBytes,
-		"BepInEx/plugins/HeadlessOnly.dll":                             headlessBytes,
+		"BepInEx/plugins/Core.dll":                                    coreBytes,
+		"BepInEx/config/core.cfg":                                     cfgBytes,
+		"BepInEx/plugins/BotTraversal/Data/bottraversal.options.json": pluginJSONBytes,
+		"BepInEx/plugins/BotTraversal/Data/settings.jsonc":            pluginJSONCBytes,
+		"BepInEx/plugins/OptDir/Opt.dll":                              optBytes,
+		"BepInEx/plugins/HeadlessOnly.dll":                            headlessBytes,
 	}
 
 	manifest := ManifestDocument{
@@ -118,6 +124,7 @@ func TestSyncEngine_SelfSignedTLS_Gzip_SeedIfMissing_LedgerCleanup(t *testing.T)
 					{RelativePath: "BepInEx/plugins/Core.dll", Sha256: sha256Hex(coreBytes), Size: int64(len(coreBytes)), Side: "client"},
 					{RelativePath: "BepInEx/config/core.cfg", Sha256: sha256Hex(cfgBytes), Size: int64(len(cfgBytes)), Side: "client"},
 					{RelativePath: "BepInEx/plugins/BotTraversal/Data/bottraversal.options.json", Sha256: sha256Hex(pluginJSONBytes), Size: int64(len(pluginJSONBytes)), Side: "client"},
+					{RelativePath: "BepInEx/plugins/BotTraversal/Data/settings.jsonc", Sha256: sha256Hex(pluginJSONCBytes), Size: int64(len(pluginJSONCBytes)), Side: "client"},
 					{RelativePath: "SPT_Runtime/user/mods/Core/Server.dll", Sha256: sha256Hex([]byte("srv")), Size: 3, Side: "server"},
 				},
 			},
@@ -202,7 +209,7 @@ func TestSyncEngine_SelfSignedTLS_Gzip_SeedIfMissing_LedgerCleanup(t *testing.T)
 			doneEvent = ev
 		}
 	}
-	if doneEvent.Result == nil || doneEvent.Result.Added != 2 || doneEvent.Result.SkippedConfig != 2 {
+	if doneEvent.Result == nil || doneEvent.Result.Added != 2 || doneEvent.Result.SkippedConfig != 3 {
 		t.Fatalf("unexpected run 1 result: %+v", doneEvent.Result)
 	}
 
@@ -221,6 +228,10 @@ func TestSyncEngine_SelfSignedTLS_Gzip_SeedIfMissing_LedgerCleanup(t *testing.T)
 	gotPluginJSON, _ := os.ReadFile(existingPluginJSON)
 	if string(gotPluginJSON) != `{"custom":true}` {
 		t.Fatalf("seed_if_missing overwrote existing plugin json config: %q", string(gotPluginJSON))
+	}
+	gotPluginJSONC, _ := os.ReadFile(existingPluginJSONC)
+	if string(gotPluginJSONC) != "// user\n{\"enabled\":true}" {
+		t.Fatalf("seed_if_missing overwrote existing plugin jsonc config: %q", string(gotPluginJSONC))
 	}
 
 	// 2. Check GET /api/state returns enforced + optional mods with client file sizes.

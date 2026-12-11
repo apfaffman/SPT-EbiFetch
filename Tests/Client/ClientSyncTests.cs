@@ -63,12 +63,15 @@ public sealed class ClientSyncTests : IDisposable
         string existingPluginJsonPath = Path.Combine(_tempRoot, "BepInEx", "plugins", "BotTraversal", "Data", "bottraversal.options.json");
         Directory.CreateDirectory(Path.GetDirectoryName(existingPluginJsonPath)!);
         await File.WriteAllTextAsync(existingPluginJsonPath, "{\"custom\":true}");
+        string existingPluginJsoncPath = Path.Combine(_tempRoot, "BepInEx", "plugins", "BotTraversal", "Data", "settings.jsonc");
+        await File.WriteAllTextAsync(existingPluginJsoncPath, "// user comment\n{\"enabled\":true}");
 
         var serverFiles = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
         {
             ["BepInEx/plugins/CoreMod.dll"] = Encoding.UTF8.GetBytes("core-dll-v1"),
             ["BepInEx/config/enforced.cfg"] = Encoding.UTF8.GetBytes("default=false"),
             ["BepInEx/plugins/BotTraversal/Data/bottraversal.options.json"] = Encoding.UTF8.GetBytes("{\"custom\":false}"),
+            ["BepInEx/plugins/BotTraversal/Data/settings.jsonc"] = Encoding.UTF8.GetBytes("// default\n{\"enabled\":false}"),
             ["BepInEx/plugins/OptMod/OptMod.dll"] = Encoding.UTF8.GetBytes("opt-dll-v1"),
             ["BepInEx/plugins/HeadlessOnly.dll"] = Encoding.UTF8.GetBytes("headless-ignored")
         };
@@ -89,6 +92,7 @@ public sealed class ClientSyncTests : IDisposable
                         MakeFile("BepInEx/plugins/CoreMod.dll", serverFiles["BepInEx/plugins/CoreMod.dll"], "client"),
                         MakeFile("BepInEx/config/enforced.cfg", serverFiles["BepInEx/config/enforced.cfg"], "client"),
                         MakeFile("BepInEx/plugins/BotTraversal/Data/bottraversal.options.json", serverFiles["BepInEx/plugins/BotTraversal/Data/bottraversal.options.json"], "client"),
+                        MakeFile("BepInEx/plugins/BotTraversal/Data/settings.jsonc", serverFiles["BepInEx/plugins/BotTraversal/Data/settings.jsonc"], "client"),
                         MakeFile("SPT_Runtime/user/mods/Core/Server.dll", Encoding.UTF8.GetBytes("srv"), "server")
                     ]
                 },
@@ -129,14 +133,15 @@ public sealed class ClientSyncTests : IDisposable
         Assert.Equal(2, r1.Added);
         Assert.Equal(0, r1.Updated);
         Assert.Equal(0, r1.Removed);
-        Assert.Equal(2, r1.SkippedConfig);
+        Assert.Equal(3, r1.SkippedConfig);
         Assert.True(r1.RestartRequired);
         Assert.True(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "CoreMod.dll")));
         Assert.True(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "OptMod", "OptMod.dll")));
         Assert.False(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "HeadlessOnly.dll")));
-        // Pre-existing user configs (.cfg and plugin-local .json) preserved by seed_if_missing!
+        // Pre-existing user configs (.cfg and plugin-local .json/.jsonc) preserved by seed_if_missing!
         Assert.Equal("user-custom=true", await File.ReadAllTextAsync(existingCfgPath));
         Assert.Equal("{\"custom\":true}", await File.ReadAllTextAsync(existingPluginJsonPath));
+        Assert.Equal("// user comment\n{\"enabled\":true}", await File.ReadAllTextAsync(existingPluginJsoncPath));
 
         // Run 2: opt-1 disabled -> OptMod.dll removed & folder pruned; UserOwnMod.dll and enforced.cfg untouched!
         prefs.EnabledOptionalMods = [];

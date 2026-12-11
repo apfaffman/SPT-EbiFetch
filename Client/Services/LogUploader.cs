@@ -115,7 +115,10 @@ public sealed class LogUploader
         string baseUrl = serverUrl.Trim().TrimEnd('/');
         string url = $"{baseUrl}/ebifetch/api/logs/{Uri.EscapeDataString(profileId.Trim())}";
 
-        using var form = new MultipartFormDataContent();
+        // Unity/Mono's MultipartContent.Dispose throws NRE if disposed twice, so let HttpRequestMessage own and dispose form once.
+        using var req = new HttpRequestMessage(HttpMethod.Post, url);
+        var form = new MultipartFormDataContent();
+        req.Content = form;
         foreach (var (partName, gzBytes) in attachments)
         {
             var content = new ByteArrayContent(gzBytes);
@@ -123,7 +126,6 @@ public sealed class LogUploader
             form.Add(content, "file", partName);
         }
 
-        using var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = form };
         if (!string.IsNullOrWhiteSpace(uploadToken))
         {
             req.Headers.Add("X-EbiFetch-Token", uploadToken!.Trim());
