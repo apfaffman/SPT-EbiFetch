@@ -7,4 +7,5 @@ public sealed record ServerConfig
     public int MaxRetainedLogsPerProfile { get; init; } = 5;
     public string ForgeApiBaseUrl { get; init; } = "https://sp-mod.com/api/v0";
     public string ForgeSiteUrl { get; init; } = "https://sp-mod.com";
+    public string SevenZipPath { get; init; } = string.Empty;
 }

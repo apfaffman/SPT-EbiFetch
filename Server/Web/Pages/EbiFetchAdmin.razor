@@ -1518,9 +1518,16 @@
             if (p.Total > 0)
             {
                 _busyPercent = Math.Clamp(p.Completed * 100.0 / p.Total, 0, 100);
-                string bytesText = p.BytesWritten > 0 ? $" ({FormatBytes(p.BytesWritten)})" : string.Empty;
                 string fileText = string.IsNullOrEmpty(p.CurrentFile) ? string.Empty : $" — {p.CurrentFile}";
-                _busyDetail = $"{p.Completed} / {p.Total} files{bytesText}{fileText}";
+                if (p.IsPercentage)
+                {
+                    _busyDetail = $"{p.Completed}%{fileText}";
+                }
+                else
+                {
+                    string bytesText = p.BytesWritten > 0 ? $" ({FormatBytes(p.BytesWritten)})" : string.Empty;
+                    _busyDetail = $"{p.Completed} / {p.Total} files{bytesText}{fileText}";
+                }
             }
             else
             {

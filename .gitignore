@@ -4,6 +4,7 @@ obj/
 *.zip
 *.tar.gz
 *.exe
+!Server/tools/win-x64/7za.exe
 ebifetch-ui/ebifetch-ui
 
 # IDE / OS

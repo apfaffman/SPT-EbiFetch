@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -268,6 +269,65 @@ public sealed class ManifestAndInstallerTests : IDisposable
         Assert.NotEqual(hash2, hash3);
     }
 
+    [Fact]
+    public async Task InstallSevenZip_UsesBundledNative7zzsAndParallelHashes()
+    {
+        await _store.LoadAsync();
+
+        string bundledSource = Path.Combine(AppContext.BaseDirectory, "tools", "linux-x64", "7zzs");
+        Assert.True(File.Exists(bundledSource), $"Expected bundled 7zzs at '{bundledSource}'.");
+
+        string modToolsDir = Path.Combine(_paths.ModFolder, "tools", "linux-x64");
+        Directory.CreateDirectory(modToolsDir);
+        string mod7zzs = Path.Combine(modToolsDir, "7zzs");
+        File.Copy(bundledSource, mod7zzs, overwrite: true);
+
+        string? resolved = ArchiveNormalizer.FindSevenZipExecutable(_paths.ModFolder);
+        Assert.Equal(mod7zzs, resolved);
+
+        string srcDir = Path.Combine(_tempRoot, "7z-src");
+        Directory.CreateDirectory(Path.Combine(srcDir, "Wrapper", "BepInEx", "plugins", "FastMod"));
+        Directory.CreateDirectory(Path.Combine(srcDir, "Wrapper", "SPT", "user", "mods", "FastServer"));
+        await File.WriteAllTextAsync(Path.Combine(srcDir, "Wrapper", "README.md"), "clutter");
+        await File.WriteAllTextAsync(Path.Combine(srcDir, "Wrapper", "BepInEx", "plugins", "FastMod", "Fast.dll"), "fast-client-bytes");
+        await File.WriteAllTextAsync(Path.Combine(srcDir, "Wrapper", "SPT", "user", "mods", "FastServer", "FastServer.dll"), "fast-server-bytes");
+
+        string archivePath = Path.Combine(_tempRoot, "fast-mod.7z");
+        var psi = new ProcessStartInfo(mod7zzs) { WorkingDirectory = srcDir, RedirectStandardOutput = true, RedirectStandardError = true };
+        psi.ArgumentList.Add("a");
+        psi.ArgumentList.Add("-y");
+        psi.ArgumentList.Add(archivePath);
+        psi.ArgumentList.Add("Wrapper");
+        using (var proc = Process.Start(psi)!)
+        {
+            await proc.WaitForExitAsync();
+            Assert.Equal(0, proc.ExitCode);
+        }
+
+        var progressEvents = new System.Collections.Concurrent.ConcurrentBag<ModInstallProgress>();
+        var progress = new SyncProgressCollector(progressEvents);
+
+        var result = await _installer.InstallOrUpdateFromArchiveAsync(archivePath, new ModInstallRequest
+        {
+            ModId = "fast-7z",
+            Name = "Fast 7z Mod",
+            Tier = ModTiers.Enforced,
+            Version = "1.0.0"
+        }, progress: progress);
+
+        Assert.Contains(progressEvents, p => p.IsPercentage);
+        Assert.Contains(progressEvents, p => p.Phase.Contains("Hashing", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(2, result.AddedOrUpdatedCount);
+        Assert.Equal(1, result.DiscardedClutterCount);
+        Assert.True(result.RestartRequired);
+
+        string expectedHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("fast-client-bytes")));
+        var clientEntry = result.Entry.Files.Single(f => f.RelativePath == "BepInEx/plugins/FastMod/Fast.dll");
+        Assert.Equal(expectedHash, clientEntry.Sha256);
+        Assert.Equal("fast-client-bytes", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "BepInEx", "plugins", "FastMod", "Fast.dll")));
+        Assert.Equal("fast-server-bytes", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "SPT_Runtime", "user", "mods", "FastServer", "FastServer.dll")));
+    }
+
     private string CreateZip(string fileName, Dictionary<string, string> entries)
     {
         string path = Path.Combine(_tempRoot, fileName);
@@ -281,5 +341,11 @@ public sealed class ManifestAndInstallerTests : IDisposable
         }
 
         return path;
+    }
+
+    private sealed class SyncProgressCollector(System.Collections.Concurrent.ConcurrentBag<ModInstallProgress> bag)
+        : IProgress<ModInstallProgress>
+    {
+        public void Report(ModInstallProgress value) => bag.Add(value);
     }
 }

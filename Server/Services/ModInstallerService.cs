@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using EbiFetch.Server.Models;
@@ -25,7 +27,8 @@ public sealed record ModInstallProgress(
     int Completed,
     int Total,
     string CurrentFile,
-    long BytesWritten);
+    long BytesWritten,
+    bool IsPercentage = false);
 
 public sealed record ModInstallResult(
     string ModId,
@@ -50,8 +53,10 @@ public sealed partial class ModInstallerService(
     ServerPathService paths,
     ManifestStore manifestStore,
     ILogger<ModInstallerService> logger,
-    ActivityLogService? activityLog = null)
+    ActivityLogService? activityLog = null,
+    ServerConfigService? configService = null)
 {
+    private const int IoBufferBytes = 256 * 1024;
     private readonly SemaphoreSlim _opGate = new(1, 1);
 
     [GeneratedRegex(@"^[a-zA-Z0-9._-]{1,128}$")]
@@ -101,11 +106,10 @@ public sealed partial class ModInstallerService(
 
         try
         {
-            // Extract into staging and hash every file in one streaming pass on a background thread
+            // Extract into staging and hash every file on a background thread
             // so Blazor SignalR stays responsive and live progress updates reach the browser.
-            var stagedFiles = await Task.Run(
-                () => ExtractAndHashToStaging(archivePath, plan, stagingDir, request.ModId, progress, cancellationToken),
-                cancellationToken);
+            var stagedFiles = await ExtractAndHashToStagingAsync(
+                archivePath, plan, stagingDir, request.ModId, progress, cancellationToken);
 
             logger.LogInformation(
                 "EbiFetch: extracted & hashed {Count} file(s) for '{ModId}' in {Sec:F1}s; applying to disk...",
@@ -307,7 +311,257 @@ public sealed partial class ModInstallerService(
         }
     }
 
-    private List<(ModFileEntry Entry, string StagedPath)> ExtractAndHashToStaging(
+    private async Task<List<(ModFileEntry Entry, string StagedPath)>> ExtractAndHashToStagingAsync(
+        string archivePath,
+        NormalizedArchivePlan plan,
+        string stagingDir,
+        string modId,
+        IProgress<ModInstallProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        var format = ArchiveNormalizer.GetArchiveFormat(archivePath);
+
+        if (format == ArchiveNormalizer.ArchiveFormat.SevenZip)
+        {
+            string? sevenZipExe = ArchiveNormalizer.FindSevenZipExecutable(
+                paths.ModFolder,
+                configService?.Current.SevenZipPath);
+
+            if (sevenZipExe is not null)
+            {
+                try
+                {
+                    return await ExtractSevenZipNativeAndHashAsync(
+                        sevenZipExe, archivePath, plan, stagingDir, modId, progress, cancellationToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException && ex is not InvalidDataException)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "EbiFetch: native 7-Zip ('{Exe}') unavailable or failed to launch; falling back to managed SharpCompress.",
+                        sevenZipExe);
+                }
+            }
+        }
+
+        if (format == ArchiveNormalizer.ArchiveFormat.Zip && plan.Files.Count > 1)
+        {
+            return await Task.Run(
+                () => ExtractZipParallelAndHash(archivePath, plan, stagingDir, modId, progress, cancellationToken),
+                cancellationToken);
+        }
+
+        return await Task.Run(
+            () => ExtractAndHashStreaming(archivePath, plan, stagingDir, modId, progress, cancellationToken),
+            cancellationToken);
+    }
+
+    private async Task<List<(ModFileEntry Entry, string StagedPath)>> ExtractSevenZipNativeAndHashAsync(
+        string sevenZipExe,
+        string archivePath,
+        NormalizedArchivePlan plan,
+        string stagingDir,
+        string modId,
+        IProgress<ModInstallProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        string rawDir = Path.Combine(stagingDir, "_raw");
+        var sw = Stopwatch.StartNew();
+        long lastLogMs = 0;
+
+        logger.LogInformation(
+            "EbiFetch: extracting '{ModId}' using native 7-Zip ({Exe})...",
+            modId, Path.GetFileName(sevenZipExe));
+        string archiveName = Path.GetFileName(archivePath);
+        progress?.Report(new ModInstallProgress("Extracting .7z (native 7-Zip)...", 0, 100, archiveName, 0, IsPercentage: true));
+
+        await ArchiveNormalizer.ExtractSevenZipNativeAsync(
+            sevenZipExe,
+            archivePath,
+            rawDir,
+            pct =>
+            {
+                progress?.Report(new ModInstallProgress("Extracting .7z (native 7-Zip)...", pct, 100, archiveName, 0, IsPercentage: true));
+                long now = sw.ElapsedMilliseconds;
+                if (now - lastLogMs >= 5000)
+                {
+                    lastLogMs = now;
+                    logger.LogInformation("EbiFetch: native 7-Zip extracting '{ModId}' — {Pct}%", modId, pct);
+                }
+            },
+            cancellationToken);
+
+        logger.LogInformation(
+            "EbiFetch: native 7-Zip extracted '{ModId}' in {Sec:F1}s; hashing {Count} file(s) in parallel...",
+            modId, sw.Elapsed.TotalSeconds, plan.Files.Count);
+
+        return await Task.Run(() => HashAndStageExtractedFiles(rawDir, plan, stagingDir, progress, cancellationToken), cancellationToken);
+    }
+
+    private List<(ModFileEntry Entry, string StagedPath)> HashAndStageExtractedFiles(
+        string rawDir,
+        NormalizedArchivePlan plan,
+        string stagingDir,
+        IProgress<ModInstallProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        string rawRoot = Path.GetFullPath(rawDir) + Path.DirectorySeparatorChar;
+        int totalFiles = plan.Files.Count;
+        var results = new (ModFileEntry Entry, string StagedPath)[totalFiles];
+        long totalBytes = 0;
+        int completed = 0;
+        long lastUiMs = -1000;
+        var sw = Stopwatch.StartNew();
+
+        progress?.Report(new ModInstallProgress("Hashing extracted files...", 0, totalFiles, string.Empty, 0));
+
+        var parallelOpts = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8),
+            CancellationToken = cancellationToken
+        };
+
+        Parallel.For(0, totalFiles, parallelOpts, i =>
+        {
+            var planned = plan.Files[i];
+            string rawRelative = planned.RawPath.Replace('\\', '/').TrimStart('/');
+            string rawFullPath = Path.GetFullPath(Path.Combine(rawDir, rawRelative.Replace('/', Path.DirectorySeparatorChar)));
+            if (!rawFullPath.StartsWith(rawRoot, StringComparison.Ordinal) || !File.Exists(rawFullPath))
+            {
+                throw new InvalidDataException($"Expected extracted entry '{planned.RawPath}' was not found in staging.");
+            }
+
+            string stagedPath = Path.Combine(stagingDir, planned.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(stagedPath)!);
+
+            long fileBytes;
+            string sha256;
+            using (var fs = new FileStream(rawFullPath, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufferBytes, FileOptions.SequentialScan))
+            {
+                fileBytes = fs.Length;
+                long runningTotal = Interlocked.Add(ref totalBytes, fileBytes);
+                if (runningTotal > ArchiveNormalizer.MaxUnpackedBytes)
+                {
+                    throw new InvalidDataException("Archive unpacked stream exceeded safety size limit.");
+                }
+
+                sha256 = Convert.ToHexStringLower(SHA256.HashData(fs));
+            }
+
+            File.Move(rawFullPath, stagedPath, overwrite: true);
+            results[i] = (new ModFileEntry
+            {
+                RelativePath = planned.RelativePath,
+                Sha256 = sha256,
+                Size = fileBytes,
+                Side = planned.Side
+            }, stagedPath);
+
+            int done = Interlocked.Increment(ref completed);
+            long now = sw.ElapsedMilliseconds;
+            if (done == totalFiles || now - Interlocked.Read(ref lastUiMs) >= 200)
+            {
+                Interlocked.Exchange(ref lastUiMs, now);
+                progress?.Report(new ModInstallProgress(
+                    "Hashing extracted files...", done, totalFiles, planned.RelativePath, Interlocked.Read(ref totalBytes)));
+            }
+        });
+
+        return [.. results];
+    }
+
+    private List<(ModFileEntry Entry, string StagedPath)> ExtractZipParallelAndHash(
+        string archivePath,
+        NormalizedArchivePlan plan,
+        string stagingDir,
+        string modId,
+        IProgress<ModInstallProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        int totalFiles = plan.Files.Count;
+        var results = new (ModFileEntry Entry, string StagedPath)[totalFiles];
+        long totalWritten = 0;
+        int completed = 0;
+        long lastUiMs = -1000;
+        long lastLogMs = 0;
+        var sw = Stopwatch.StartNew();
+
+        progress?.Report(new ModInstallProgress("Extracting & hashing .zip in parallel...", 0, totalFiles, string.Empty, 0));
+
+        var parallelOpts = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8),
+            CancellationToken = cancellationToken
+        };
+
+        // Each worker holds its own ZipArchive handle and 256 KiB buffer for safe parallel decompression.
+        Parallel.For(
+            0,
+            totalFiles,
+            parallelOpts,
+            () => (Zip: ZipFile.OpenRead(archivePath), Buffer: new byte[IoBufferBytes]),
+            (i, _, local) =>
+            {
+                var planned = plan.Files[i];
+                var zipEntry = local.Zip.GetEntry(planned.RawPath)
+                               ?? throw new InvalidDataException($"Archive entry '{planned.RawPath}' not found.");
+
+                string stagedPath = Path.Combine(stagingDir, planned.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(stagedPath)!);
+
+                using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                long fileBytes = 0;
+
+                using (var src = zipEntry.Open())
+                using (var dst = new FileStream(stagedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufferBytes, FileOptions.SequentialScan))
+                {
+                    int read;
+                    while ((read = src.Read(local.Buffer, 0, local.Buffer.Length)) > 0)
+                    {
+                        fileBytes += read;
+                        if (Interlocked.Add(ref totalWritten, read) > ArchiveNormalizer.MaxUnpackedBytes)
+                        {
+                            throw new InvalidDataException("Archive unpacked stream exceeded safety size limit.");
+                        }
+
+                        hasher.AppendData(local.Buffer, 0, read);
+                        dst.Write(local.Buffer, 0, read);
+                    }
+                }
+
+                results[i] = (new ModFileEntry
+                {
+                    RelativePath = planned.RelativePath,
+                    Sha256 = Convert.ToHexStringLower(hasher.GetHashAndReset()),
+                    Size = fileBytes,
+                    Side = planned.Side
+                }, stagedPath);
+
+                int done = Interlocked.Increment(ref completed);
+                long now = sw.ElapsedMilliseconds;
+                if (done == totalFiles || now - Interlocked.Read(ref lastUiMs) >= 200)
+                {
+                    Interlocked.Exchange(ref lastUiMs, now);
+                    progress?.Report(new ModInstallProgress(
+                        "Extracting & hashing .zip in parallel...", done, totalFiles, planned.RelativePath, Interlocked.Read(ref totalWritten)));
+                }
+
+                if (now - Interlocked.Read(ref lastLogMs) >= 5000)
+                {
+                    Interlocked.Exchange(ref lastLogMs, now);
+                    logger.LogInformation(
+                        "EbiFetch: extracting '{ModId}' — {Done}/{Total} files ({Size:F1} MiB unpacked)",
+                        modId, done, totalFiles, Interlocked.Read(ref totalWritten) / (1024.0 * 1024.0));
+                }
+
+                return local;
+            },
+            local => local.Zip.Dispose());
+
+        return [.. results];
+    }
+
+    private List<(ModFileEntry Entry, string StagedPath)> ExtractAndHashStreaming(
         string archivePath,
         NormalizedArchivePlan plan,
         string stagingDir,
@@ -319,7 +573,7 @@ public sealed partial class ModInstallerService(
         long totalWritten = 0;
         int completed = 0;
         int totalFiles = plan.Files.Count;
-        var buffer = new byte[81920];
+        var buffer = new byte[IoBufferBytes];
         var sw = Stopwatch.StartNew();
         long lastUiMs = -1000;
         long lastLogMs = 0;
@@ -335,7 +589,7 @@ public sealed partial class ModInstallerService(
             using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             long fileBytes = 0;
 
-            using (var output = new FileStream(stagedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var output = new FileStream(stagedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufferBytes, FileOptions.SequentialScan))
             {
                 int read;
                 while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)

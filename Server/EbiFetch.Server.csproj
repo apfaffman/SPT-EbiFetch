@@ -51,6 +51,18 @@
     <None Update="config.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <Content Include="tools/linux-x64/7zzs">
+      <TargetPath>tools/linux-x64/7zzs</TargetPath>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="tools/win-x64/7za.exe">
+      <TargetPath>tools/win-x64/7za.exe</TargetPath>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="tools/7zip-License.txt">
+      <TargetPath>tools/7zip-License.txt</TargetPath>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 
   <Target Name="PackageModForDistribution" AfterTargets="Build" Condition="'$(Configuration)' == 'Release' AND '$(SkipModPackaging)' != 'true'">
@@ -64,10 +76,12 @@
       <ServerBundleFiles Include="$(TargetPath)" />
       <ServerBundleFiles Include="$(TargetDir)SharpCompress.dll" Condition="Exists('$(TargetDir)SharpCompress.dll')" />
       <ServerBundleFiles Include="$(ProjectDir)config.json" />
+      <ServerToolFiles Include="$(ProjectDir)tools\**\*" />
     </ItemGroup>
     <RemoveDir Directories="$(TempPackageDir)" />
     <MakeDir Directories="$(ModPackageDir)" />
     <Copy SourceFiles="@(ServerBundleFiles)" DestinationFolder="$(ModPackageDir)" />
+    <Copy SourceFiles="@(ServerToolFiles)" DestinationFiles="@(ServerToolFiles->'$(ModPackageDir)\tools\%(RecursiveDir)%(Filename)%(Extension)')" />
 
     <MakeDir Directories="$(TempPackageDir)\BepInEx\plugins" />
     <Copy SourceFiles="$(ProjectDir)..\Client\bin\$(Configuration)\netstandard2.1\$(AssemblyName).dll" DestinationFolder="$(TempPackageDir)\BepInEx\plugins" />

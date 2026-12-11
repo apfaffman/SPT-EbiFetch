@@ -1,4 +1,7 @@
+using System.Diagnostics;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using EbiFetch.Server.Models;
 using SharpCompress.Archives.SevenZip;
 using SharpCompress.Readers;
@@ -26,7 +29,7 @@ public sealed record NormalizedArchivePlan(
 /// Rejects path traversal, symlinks, zip bombs, and files outside tracked SPT/BepInEx roots
 /// before writing a single byte to disk.
 /// </summary>
-public static class ArchiveNormalizer
+public static partial class ArchiveNormalizer
 {
     public const int MaxEntries = 20_000;
     public const long MaxUnpackedBytes = 16L * 1024 * 1024 * 1024; // 16 GiB
@@ -37,7 +40,226 @@ public static class ArchiveNormalizer
 
     private static readonly string[] CanonicalBepInExSubdirs = ["plugins", "config", "patchers"];
 
-    private enum ArchiveFormat { Unknown, Zip, SevenZip }
+    [GeneratedRegex(@"\b(\d{1,3})%")]
+    private static partial Regex PercentRegex();
+
+    internal enum ArchiveFormat { Unknown, Zip, SevenZip }
+
+    internal static ArchiveFormat GetArchiveFormat(string archivePath) => DetectArchiveFormat(archivePath);
+
+    /// <summary>
+    /// Locates a native 7-Zip binary in priority order:
+    /// 1) explicit config override, 2) bundled modFolder/tools, 3) system PATH.
+    /// </summary>
+    public static string? FindSevenZipExecutable(string modFolder, string? configuredPath = null)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredPath) && File.Exists(configuredPath.Trim()))
+        {
+            return Path.GetFullPath(configuredPath.Trim());
+        }
+
+        string toolsDir = Path.Combine(modFolder, "tools");
+        var bundledCandidates = new List<string>();
+        if (OperatingSystem.IsWindows())
+        {
+            if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
+            {
+                bundledCandidates.Add(Path.Combine(toolsDir, "win-x64", "7za.exe"));
+                bundledCandidates.Add(Path.Combine(toolsDir, "win-x64", "7z.exe"));
+            }
+            bundledCandidates.Add(Path.Combine(toolsDir, "7za.exe"));
+            bundledCandidates.Add(Path.Combine(toolsDir, "7z.exe"));
+        }
+        else if (OperatingSystem.IsLinux())
+        {
+            if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
+            {
+                bundledCandidates.Add(Path.Combine(toolsDir, "linux-x64", "7zzs"));
+                bundledCandidates.Add(Path.Combine(toolsDir, "linux-x64", "7zz"));
+            }
+            bundledCandidates.Add(Path.Combine(toolsDir, "7zzs"));
+            bundledCandidates.Add(Path.Combine(toolsDir, "7zz"));
+        }
+
+        foreach (string candidate in bundledCandidates)
+        {
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        string[] pathNames = OperatingSystem.IsWindows()
+            ? ["7za.exe", "7z.exe"]
+            : ["7zzs", "7zz", "7z", "7za"];
+
+        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrWhiteSpace(pathEnv))
+        {
+            foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                foreach (string name in pathNames)
+                {
+                    string candidate = Path.Combine(dir.Trim(), name);
+                    if (File.Exists(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Extracts a pre-validated .7z archive using a native 7-Zip binary with multi-threading enabled.
+    /// Ensures +x permissions on Unix (and falls back to copying into system temp if the mod share is mounted noexec).
+    /// </summary>
+    public static async Task ExtractSevenZipNativeAsync(
+        string exePath,
+        string archivePath,
+        string outputDir,
+        Action<int>? onPercent,
+        CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(outputDir);
+        string runnableExe = PrepareExecutable(exePath);
+
+        try
+        {
+            await RunSevenZipProcessAsync(runnableExe, archivePath, outputDir, onPercent, cancellationToken);
+        }
+        catch (System.ComponentModel.Win32Exception) when (!OperatingSystem.IsWindows())
+        {
+            // Mod folder on Unraid/Docker may be mounted noexec: stage a copy into local /tmp and retry once.
+            string tmpExe = Path.Combine(Path.GetTempPath(), $"ebifetch-{Path.GetFileName(exePath)}");
+            File.Copy(exePath, tmpExe, overwrite: true);
+            EnsureUnixExecutable(tmpExe);
+            await RunSevenZipProcessAsync(tmpExe, archivePath, outputDir, onPercent, cancellationToken);
+        }
+    }
+
+    private static string PrepareExecutable(string exePath)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            EnsureUnixExecutable(exePath);
+        }
+
+        return exePath;
+    }
+
+    private static void EnsureUnixExecutable(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        try
+        {
+            var mode = File.GetUnixFileMode(path);
+            if ((mode & UnixFileMode.UserExecute) == 0)
+            {
+                File.SetUnixFileMode(
+                    path,
+                    mode | UnixFileMode.UserRead | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            }
+        }
+        catch
+        {
+            // Ignore if filesystem does not support chmod (e.g. CIFS/FAT); process start will fall back if needed.
+        }
+    }
+
+    private static async Task RunSevenZipProcessAsync(
+        string exePath,
+        string archivePath,
+        string outputDir,
+        Action<int>? onPercent,
+        CancellationToken cancellationToken)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = exePath,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+
+        psi.ArgumentList.Add("x");
+        psi.ArgumentList.Add("-y");
+        psi.ArgumentList.Add("-bsp1");
+        psi.ArgumentList.Add("-mmt=on");
+        psi.ArgumentList.Add("-snl-");
+        psi.ArgumentList.Add("-snh-");
+        psi.ArgumentList.Add($"-o{outputDir}");
+        psi.ArgumentList.Add("--");
+        psi.ArgumentList.Add(archivePath);
+
+        using var proc = Process.Start(psi)
+                         ?? throw new InvalidOperationException($"Failed to start '{exePath}'.");
+
+        using var reg = cancellationToken.Register(() =>
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
+        });
+
+        var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
+        var stdoutTask = Task.Run(async () =>
+        {
+            int lastPct = -1;
+            var buf = new char[256];
+            var sb = new System.Text.StringBuilder();
+            while (true)
+            {
+                int n = await proc.StandardOutput.ReadAsync(buf, 0, buf.Length);
+                if (n <= 0) break;
+
+                for (int i = 0; i < n; i++)
+                {
+                    char c = buf[i];
+                    if (c == '%')
+                    {
+                        sb.Append(c);
+                        var m = PercentRegex().Match(sb.ToString());
+                        if (m.Success && int.TryParse(m.Groups[1].Value, out int pct))
+                        {
+                            pct = Math.Clamp(pct, 0, 100);
+                            if (pct != lastPct)
+                            {
+                                lastPct = pct;
+                                onPercent?.Invoke(pct);
+                            }
+                        }
+                        sb.Clear();
+                    }
+                    else if (c is '\r' or '\n' or '\b')
+                    {
+                        sb.Clear();
+                    }
+                    else if (sb.Length < 64)
+                    {
+                        sb.Append(c);
+                    }
+                }
+            }
+        }, cancellationToken);
+
+        await Task.WhenAll(stdoutTask, stderrTask, proc.WaitForExitAsync(cancellationToken));
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (proc.ExitCode != 0)
+        {
+            string err = stderrTask.Result.Trim();
+            throw new InvalidDataException(
+                $"Native 7-Zip exited with code {proc.ExitCode}{(string.IsNullOrEmpty(err) ? "" : $": {err}")}");
+        }
+    }
 
     public static bool IsSupportedArchive(string fileName)
     {
