@@ -5,7 +5,7 @@ EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins
 ## Features
 
 ### Server (`SPT_Runtime/user/mods/EbiFetch`)
-- **Web Mod Manager (`/ebifetch`):** Manage mods directly inside SPT's `:6969` Server Interface Console (SIC) using your existing admin login.
+- **Web Mod Manager (`/ebifetch`):** Manage mods directly inside SPT's `:6969` Server Information Center (SIC) using your existing admin login.
 - **Forge & Archive Installs:** Install mods and addons straight from `sp-mod.com` by URL or ID, or upload `.zip` / `.7z` archives directly—fast native 7-Zip (`7zzs` / `7za.exe`) is bundled for multi-GB packs.
 - **One-Click Updates & Clean Removal:** Batch-check Forge for updates, upgrade mods with automatic orphan cleanup, and delete mods cleanly with a **Server Restart Required** banner when server files change.
 - **Per-Mod Sync Rules:** Mark mods as **enforced** or **optional**, choose which enforced mods sync to **Fika headless** hosts, and pick whether configs are seeded once (`seed_if_missing`) or overwritten.
