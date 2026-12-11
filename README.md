@@ -1,128 +1,100 @@
 # EbiFetch
 
-Lightweight, deterministic mod synchronization and client log management for **SPT 4.1.6 / Fika**, built around a single atomic server manifest and zero client configuration drift.
+EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins install, update, and organize mods from the built-in `:6969` SPT web interface, and players automatically stay in sync with zero manual file juggling.
 
-## Architecture & Features
+## Features
 
-### 1. Server & `:6969` SIC Admin UI (`EbiFetch.Server`)
-- **Single Source of Truth (`data/manifest.json`):** Stores all managed mods, Sync Types (`enforced`, `optional`), per-mod `syncToHeadless` flags, Forge versions, config policies (`seed_if_missing`, `overwrite`), server sync toggles (`strictPruning`, `syncServerModsToClients`), and SHA-256 hashes in one atomic file. Automatically rehashes tracked files modified on disk before serving `/ebifetch/api/manifest`.
-- **Unified Mod Identity & Tracked Roots:** Keeps server (`SPT_Runtime/user/mods/...`) and client (`BepInEx/{plugins,config,patchers}/...`, `EscapeFromTarkov_Data/...`) files from one archive under a single canonical `modId` (Forge addons use `addon-{id}` so they never collide with mod IDs).
-- **Safe Archive Normalization:** Detects `.zip`/`.7z` by magic bytes (handles misnamed archives), streams solid `.7z` archives in single-pass O(N), strips wrapper folders, canonicalizes root casing, discards clutter (`README*`, `LICENSE*`, `*.md`, `.git*`, `.DS_Store`, `__MACOSX`), and rejects symlinks, path traversal, zip bombs, and untracked roots before writing.
-- **Atomic Updates & Clean Removal:** Extracts to staging, diffs against `manifest.json`, removes orphaned files, stages locked server DLLs to `data/pending-delete/`, and shows a **Server Restart Required** banner when server files change.
-- **Integrated SPT `:6969` SIC Management Page (`/ebifetch`):**
-  - Native MudBlazor page inheriting SPT's `Administrator` auth, with live download/extraction progress bars and periodic server log reporting.
-  - **Installed Mods:** Sortable table with inline `Sync Type` (`enforced` / `optional`), `Headless` checkbox, `Config Policy`, expandable **Files** drill-down (root filter chips + path search), and **Version** column updates (batched Forge check with `4.1.x` fallback, addon checks, and inline override confirmation showing Forge's `block_reason` for blocked updates).
-  - **Install Mod:** Install via Forge (`sp-mod.com`) `/mod/{id}` or `/addon/{id}` URL/ID lookup (with automatic addon discovery) or streamed `.zip`/`.7z` upload (`/ebifetch/admin/upload`).
-  - **Client Logs:** Browse, preview, and download current + previous client logs (`LogOutput.log`, `LogOutput-prev.log`, `Player.log`, `Player-prev.log`) grouped by `profileId` (5 most recent batches retained).
-  - **Options:** Toggle `Strict Client Pruning` and `Sync Server Mods to Clients`, plus **Backup & Restore** (`GET /ebifetch/admin/export` and resumable sequential Forge config import).
-- **Client Sync & Log Upload API (`/ebifetch/api/*`):**
-  - `GET /ebifetch/api/health` — server & SPT version check
-  - `GET /ebifetch/api/manifest` — authoritative `manifest.json` (auto-rehashes modified files)
-  - `GET /ebifetch/api/files/{*relativePath}` — manifest-allowlisted streaming (gzip, `X-File-Sha256`, `X-Uncompressed-Length`)
-  - `POST /ebifetch/api/logs/{profileId}` — profile-scoped (+ optional `X-EbiFetch-Token`) gzipped multipart log upload
+### Server (`SPT_Runtime/user/mods/EbiFetch`)
+- **Web Mod Manager (`/ebifetch`):** Manage mods directly inside SPT's `:6969` Server Interface Console (SIC) using your existing admin login.
+- **Forge & Archive Installs:** Install mods and addons straight from `sp-mod.com` by URL or ID, or upload `.zip` / `.7z` archives directly—fast native 7-Zip (`7zzs` / `7za.exe`) is bundled for multi-GB packs.
+- **One-Click Updates & Clean Removal:** Batch-check Forge for updates, upgrade mods with automatic orphan cleanup, and delete mods cleanly with a **Server Restart Required** banner when server files change.
+- **Per-Mod Sync Rules:** Mark mods as **enforced** or **optional**, choose which enforced mods sync to **Fika headless** hosts, and pick whether configs are seeded once (`seed_if_missing`) or overwritten.
+- **Activity Log & Client Logs:** Review recent installs, updates, deletions, and option changes in **Activity Log**, and view or download players' uploaded `LogOutput` / `Player` logs in **Client Logs**.
+- **Backup & Restore:** Export your mod list and server sync options to JSON, then restore or migrate to a new server with one click.
 
-### 2. BepInEx Client Plugin (`EbiFetch.Client` -> `EbiFetch.dll`)
-- **Zero-Drift Shared State:** Reads/writes `<SPT_ROOT>/BepInEx/config/ebifetch-prefs.json` and `.ebifetch-ledger.json` — identical schema and files used by `ebifetch-ui`.
-- **Startup Sync & Headless Mode:** Auto-fills `serverUrl`/`profileId` from SPT's `RequestHandler`, accepts SPT's self-signed `:6969` TLS cert, auto-detects Fika headless (`Fika.Headless.dll` / `com.fika.headless`, syncing only `enforced` + `syncToHeadless` mods), verifies SHA-256 hashes, respects `seed_if_missing` for `.cfg` and `BepInEx/config/*`, and optionally mirrors `SPT_Runtime/user/mods/` when enabled on the server.
-- **Ledger Cleanup & Strict Pruning:** Removes deselected managed files via `.ebifetch-ledger.json`. When `strictPruning` is enabled on the server, also removes untracked `.dll`/`.exe` files and unmanaged mod folders under `BepInEx/{plugins,patchers}` while protecting SPT core, `EbiFetch.dll`, `Fika.Headless*`, `BepInEx/config/`, co-located server files, and `EscapeFromTarkov_Data/` (always ledger-only).
-- **Restart Prompt & `F12` Integration:** Scrollable IMGUI restart modal on `.dll`, `BepInEx/patchers/*`, or `EscapeFromTarkov_Data/*` changes. Dynamically registers `EbiFetch - Optional Mods` toggles and an **Upload Logs Now** button in `F12` ConfigurationManager.
-- **Cross-Platform Log Uploader:** Snapshots `LogOutput.log` -> `LogOutput-prev.log` on quit and uploads current + `-prev` BepInEx and Unity `Player.log` files (resolving Windows `AppData\LocalLow`, `LauncherSettings.json` `LinuxSettings.PrefixPath`, and Proton prefixes).
+### Client (`BepInEx/plugins/EbiFetch.dll`)
+- **Automatic Startup Sync:** Downloads required mods and your selected optional mods on launch, verifies file integrity, and prompts for a restart only when `.dll` / patcher files change.
+- **Safe Cleanup:** Removes mods you opt out of without touching your own unmanaged mods (optional **Strict Client Pruning** can be toggled on the server).
+- **In-Game `F12` Menu:** Toggle optional mods, enable automatic log uploads, or click **Upload Logs Now** directly from BepInEx's `F12` menu.
+- **Fika Headless Aware:** Automatically detects `Fika.Headless.dll` and syncs only mods flagged for headless hosts.
+- **Pre-Flight Helper (`ebifetch-ui`):** Optional standalone app you can drop in your SPT folder to browse optional mods, sync large packs, and upload logs from a local browser window before launching the game—sharing the exact same settings as `F12`.
 
-### 3. Standalone Pre-Flight Go Helper (`ebifetch-ui`)
-- Single stdlib-only binary placed in the client's SPT root for fast pre-flight staging before launching SPT.
-- Auto-populates `serverUrl`, `profileId`, and Linux Wine `PrefixPath` from `SPT_Runtime/user/Launcher/LauncherSettings.json`, and auto-detects Fika headless mode (or via `-headless`).
-- Local browser UI (`127.0.0.1:<port>`) for viewing enforced/optional mods, saving `ebifetch-prefs.json`, running SHA-256 sync + ledger/strict cleanup with live progress, and uploading untouched logs via **Upload Logs**.
-
-## Repository Layout
-
-```text
-SPT-EbiFetch/
-├── EbiFetch.sln              # C# solution (Server, Client, Server Tests, Client Tests)
-├── Server/                   # EbiFetch.Server (.NET 10, SPT 4.1.6 + :6969 SIC Blazor UI)
-├── Client/                   # EbiFetch.Client (netstandard2.1 BepInEx plugin)
-├── Tests/                    # Server xUnit tests
-│   └── Client/               # Client xUnit tests
-├── ebifetch-ui/              # Standalone Go pre-flight web helper
-└── SPEC.md                   # Authoritative functional specification
-```
-
-## Prerequisites
-
-- **SPT 4.1.6** (server + client)
-- **.NET 10 SDK** (to build `Server`, `Client`, and `Tests`)
-- **Go 1.24+** (to build `ebifetch-ui`)
-
-## Build & Test
-
-### C# Server, Client & Tests
-```sh
-# Run all C# unit tests (server + client)
-dotnet test EbiFetch.sln
-
-# Build Release and generate EbiFetch.zip at the repository root
-# (pass -p:SptDir=/path/to/SPT if your client install is not at /home/apfaffman/Games/SPT)
-dotnet build EbiFetch.sln -c Release -p:SptDir=/path/to/SPT
-```
-
-To copy `EbiFetch.dll` directly into your local SPT `BepInEx/plugins/` folder during development:
-```sh
-dotnet build Client/EbiFetch.Client.csproj -p:DeployToSpt=true -p:SptDir=/path/to/SPT
-```
-
-### Standalone Go Helper (`ebifetch-ui`)
-```sh
-cd ebifetch-ui
-
-# Run Go unit & TLS integration tests
-go test -v -race ./...
-
-# Build Linux binary
-go build -buildvcs=false -o ebifetch-ui .
-
-# Cross-compile Windows binary
-GOOS=windows GOARCH=amd64 go build -buildvcs=false -o ebifetch-ui.exe .
-```
+---
 
 ## Installation
 
-### Server & Client Plugin
-1. Extract `EbiFetch.zip` into your SPT root directory:
-   - Server mod files land in `SPT_Runtime/user/mods/EbiFetch/` (`EbiFetch.dll`, `config.json`, plus bundled archive dependencies).
-   - Client plugin lands in `BepInEx/plugins/EbiFetch.dll`.
-2. *(Optional)* Edit `SPT_Runtime/user/mods/EbiFetch/config.json`:
-   ```json
-   {
-     "uploadToken": "",
-     "maxLogUploadMb": 50,
-     "maxRetainedLogsPerProfile": 5,
-     "forgeApiBaseUrl": "https://sp-mod.com/api/v0",
-     "forgeSiteUrl": "https://sp-mod.com"
-   }
-   ```
-   - Leave `uploadToken` blank to scope log uploads purely by valid SPT `profileId` (ideal for LAN/Tailscale). Set a non-empty secret to also require `X-EbiFetch-Token` (configured under `General -> Upload Token` in client `F12`).
+### Server & Client
+1. Extract `EbiFetch.zip` into your SPT root folder:
+   - Server files go to `SPT_Runtime/user/mods/EbiFetch/`.
+   - Client plugin goes to `BepInEx/plugins/EbiFetch.dll`.
+2. *(Optional)* Edit `SPT_Runtime/user/mods/EbiFetch/config.json` if you want to set an `uploadToken` for client log uploads (leave blank for LAN/Tailscale).
 3. Start the SPT server.
 
-### Pre-Flight Go Helper (`ebifetch-ui`)
-1. Copy `ebifetch-ui` (Linux) or `ebifetch-ui.exe` (Windows) into your SPT root folder (alongside `EscapeFromTarkov.exe` and `BepInEx/`).
-2. Run it (double-click on Windows or `./ebifetch-ui` on Linux). Optional CLI flags:
-   - `-root /path/to/SPT` — override SPT root auto-detection
-   - `-port 8765` — bind a specific localhost port (default `0` = automatic free port)
-   - `-no-browser` — start local server without auto-opening a browser
-   - `-headless` — force Fika headless sync mode (auto-detected if `Fika.Headless.dll` exists)
-   - `-strict-tls` — require CA-verified TLS instead of accepting SPT's default self-signed `:6969` certificate
+### Pre-Flight Helper (`ebifetch-ui`)
+1. Copy `ebifetch-ui` (Linux) or `ebifetch-ui.exe` (Windows) into your SPT root folder (next to `EscapeFromTarkov.exe` and `BepInEx/`).
+2. Double-click `ebifetch-ui.exe` on Windows or run `./ebifetch-ui` on Linux.
 
-## Usage
+---
 
-### Server Admin (`:6969` SIC UI)
-1. Open `https://<server-ip>:6969`, sign in as an administrator, and click **EbiFetch** (or visit `/ebifetch`).
-2. **Install Mods & Addons:** Open **Install Mod** to look up a `sp-mod.com` mod or addon URL/ID (base mod lookups also list available addons), or upload a `.zip`/`.7z` archive.
-3. **Manage Mods:** In **Installed Mods**, change `Sync Type` (`enforced` / `optional`), `Headless`, or `Config Policy` inline; click a mod's **Files** count to inspect tracked paths; click **Check Forge Updates** and apply updates directly from the **Version** column.
-4. **Options & Backup/Restore:** Open **Options** to toggle `Strict Client Pruning` or `Sync Server Mods to Clients`, export your server config (`ebifetch-config-*.json`), or import a backup onto a fresh server.
-5. **Client Logs:** Open **Client Logs**, select a `profileId`, and preview or download recent `LogOutput` / `Player` logs.
+## Using the SIC Server UI
 
-### Players (Pre-Flight + In-Game)
-1. **Pre-Flight Staging:** Launch `ebifetch-ui` (`serverUrl` and `profileId` auto-populate from `LauncherSettings.json` when available), choose **Optional Mods**, and click **Save & Sync Now** (or **Upload Logs**).
-2. **In-Game (`F12`):** Press `F12` -> **EbiFetch** to toggle optional mods, toggle log uploads, or click **Upload Logs Now**; restart SPT to apply added/removed mod files.
+1. Open `https://<server-ip>:6969`, sign in as an admin, and click the **EbiFetch** card.
+2. **Install Mods:** Go to **Install Mod** to look up a `sp-mod.com` mod or addon URL/ID, or upload a `.zip` / `.7z` archive.
+3. **Manage Mods:** On **Installed Mods**, set each mod's **Sync Type** (`enforced` / `optional`), **Headless** checkbox, and **Config Policy**, click **Files** to inspect tracked paths, or click **Check Forge Updates** to update mods inline.
+4. **Logs & Activity:** Check **Activity Log** for recent server changes and **Client Logs** to inspect or download player logs by profile.
+5. **Options & Backups:** Open **Options** to toggle **Strict Client Pruning** or **Sync Server Mods to Clients**, or to export/import your server configuration.
+
+---
+
+## Using the Pre-Flight Helper & `F12`
+
+- **Pre-Flight (`ebifetch-ui`):** Launch the helper—your server URL and profile auto-fill from `LauncherSettings.json` when present. Check the **Optional Mods** you want, then click **Save & Sync Now** to download everything before booting the game (or click **Upload Logs** to send logs to your server admin).
+  - Optional CLI flags: `-root /path/to/SPT`, `-port 8765`, `-no-browser`, `-headless`, `-strict-tls`.
+- **In-Game (`F12`):** Press `F12` → **EbiFetch** to toggle optional mods or upload logs. Restart SPT after changing optional mods so BepInEx loads or unloads them cleanly.
+
+---
+
+<details>
+<summary><strong>Developer &amp; Build Details</strong></summary>
+
+### Prerequisites
+- **SPT 4.1.6** (server + client)
+- **.NET 10 SDK** (for `Server`, `Client`, and `Tests`)
+- **Go 1.24+** (for `ebifetch-ui`)
+
+### Repository Layout
+```text
+SPT-EbiFetch/
+├── EbiFetch.sln              # C# solution (Server, Client, Server Tests, Client Tests)
+├── Server/                   # EbiFetch.Server (.NET 10, SPT 4.1.6 + :6969 SIC Blazor UI + tools/)
+├── Client/                   # EbiFetch.Client (netstandard2.1 BepInEx plugin)
+├── Tests/                    # Server & Client (Tests/Client/) xUnit suites
+├── ebifetch-ui/              # Standalone Go pre-flight web helper (stdlib only)
+└── SPEC.md                   # Functional specification
+```
+
+### Build & Test
+
+```sh
+# Run all C# tests (server + client)
+dotnet test EbiFetch.sln
+
+# Build Release and generate EbiFetch.zip at repo root
+dotnet build EbiFetch.sln -c Release -m:1 -p:SptDir=/path/to/SPT
+
+# Optional: copy client DLL directly to a local SPT install
+dotnet build Client/EbiFetch.Client.csproj -p:DeployToSpt=true -p:SptDir=/path/to/SPT
+```
+
+```sh
+# Test and build ebifetch-ui (Linux & Windows)
+cd ebifetch-ui
+go test -v -race ./...
+go build -buildvcs=false -o ebifetch-ui .
+GOOS=windows GOARCH=amd64 go build -buildvcs=false -o ebifetch-ui.exe .
+```
+
+</details>
 
 ## License
 
