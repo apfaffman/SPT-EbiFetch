@@ -13,7 +13,8 @@
     <LangVersion>latest</LangVersion>
     <FileAlignment>512</FileAlignment>
     <Deterministic>true</Deterministic>
-    <SptDir Condition="'$(SptDir)' == ''">/home/apfaffman/Games/SPT</SptDir>
+    <SptDir Condition="'$(SptDir)' == '' and '$(SPT_DIR)' != ''">$(SPT_DIR)</SptDir>
+    <SptDir Condition="'$(SptDir)' == ''">$(HOME)/Games/SPT</SptDir>
   </PropertyGroup>
 
   <ItemGroup>

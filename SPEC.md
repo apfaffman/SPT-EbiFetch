@@ -58,8 +58,3 @@ Build **EbiFetch**, a lightweight, deterministic mod synchronization system for 
   - Single-binary Go executable placed in the user's SPT root directory for fast pre-flight staging before launching SPT.
   - Launches a local browser UI (`localhost:<port>`) showing `enforced` mods (read-only) and searchable/filterable `optional` mods (with descriptions, Forge links, file sizes, and checkboxes).
   - Writes selections directly to `ebifetch-prefs.json` and executes the exact same SHA-256 sync and `.ebifetch-ledger.json` cleanup immediately—allowing users to pre-stage large mods (e.g., WTT Content Backport) before booting the game.
-
----
-
-## First Step
-Explore the current workspace first, confirm the target SPT version and tech stack conventions, and present a concise implementation plan and directory structure before creating files.
