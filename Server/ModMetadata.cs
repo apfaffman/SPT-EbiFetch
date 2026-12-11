@@ -14,7 +14,7 @@ public sealed record ModMetadata : IModMetadata, IModBlazorMetadata
     public bool HasPrepatcher { get; init; } = false;
     public List<string>? Incompatibilities { get; init; }
     public Dictionary<string, SemanticVersioning.Range>? ModDependencies { get; init; }
-    public string? Url { get; init; } = "https://forgejo.tailf5a54.ts.net/apfaffman/SPT-EbiFetch";
+    public string? Url { get; init; } = "https://github.com/apfaffman/SPT-EbiFetch";
     public string License { get; init; } = "MIT";
 
     // IModBlazorMetadata — registers EbiFetch on SPT's :6969 SIC landing page

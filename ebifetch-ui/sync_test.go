@@ -352,8 +352,8 @@ func TestLauncherDefaultsAndUploadLogsEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	launcherJSON := `{
-		"Servers": [{ "Name": "Dentyland", "IpAddress": "fika-stack.tailf5a54.ts.net:6969", "ServerId": "1788241029" }],
-		"PreferredProfile": { "ServerId": "1788241029", "ProfileId": "6a89cd545e546d30d4d63e5d" },
+		"Servers": [{ "Name": "ExampleSPT", "IpAddress": "spt.example.com:6969", "ServerId": "1788241029" }],
+		"PreferredProfile": { "ServerId": "1788241029", "ProfileId": "670000000000000000000001" },
 		"LinuxSettings": { "PrefixPath": ` + func() string { b, _ := json.Marshal(prefixDir); return string(b) }() + ` }
 	}`
 	if err := os.WriteFile(filepath.Join(launcherDir, "LauncherSettings.json"), []byte(launcherJSON), 0o644); err != nil {
@@ -361,10 +361,10 @@ func TestLauncherDefaultsAndUploadLogsEndpoint(t *testing.T) {
 	}
 
 	defaults := ReadLauncherDefaults(sptRoot)
-	if defaults.ServerUrl != "https://fika-stack.tailf5a54.ts.net:6969" {
+	if defaults.ServerUrl != "https://spt.example.com:6969" {
 		t.Fatalf("unexpected ServerUrl: %q", defaults.ServerUrl)
 	}
-	if defaults.ProfileId != "6a89cd545e546d30d4d63e5d" {
+	if defaults.ProfileId != "670000000000000000000001" {
 		t.Fatalf("unexpected ProfileId: %q", defaults.ProfileId)
 	}
 	if defaults.PrefixPath != prefixDir {
@@ -424,7 +424,7 @@ func TestLauncherDefaultsAndUploadLogsEndpoint(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/upload-logs status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if gotPath != "/ebifetch/api/logs/6a89cd545e546d30d4d63e5d" {
+	if gotPath != "/ebifetch/api/logs/670000000000000000000001" {
 		t.Fatalf("unexpected upload path: %q", gotPath)
 	}
 	if len(gotFiles) != 3 {
