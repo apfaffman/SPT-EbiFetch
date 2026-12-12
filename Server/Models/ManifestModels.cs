@@ -116,7 +116,8 @@ public sealed record ServerConfigExport
                     ForgeId = isAddon ? null : m.ForgeId,
                     ForgeUrl = m.ForgeUrl,
                     Description = m.Description,
-                    IsAddon = isAddon
+                    IsAddon = isAddon,
+                    Files = [.. m.Files]
                 };
             })
             .ToList()
@@ -158,4 +159,5 @@ public sealed record ExportedModEntry
     public string? ForgeUrl { get; init; }
     public string Description { get; init; } = string.Empty;
     public bool IsAddon { get; init; }
+    public List<ModFileEntry>? Files { get; init; }
 }

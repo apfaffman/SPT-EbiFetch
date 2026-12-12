@@ -5,6 +5,7 @@
 
 @inject ManifestStore ManifestStore
 @inject ModInstallerService Installer
+@inject DiskAdoptionService DiskAdoption
 @inject ForgeClient ForgeClient
 @inject LogStoreService LogStore
 @inject ActivityLogService ActivityLog
@@ -796,6 +797,224 @@
                                 </MudCardContent>
                             </MudCard>
                         </MudItem>
+
+                        <MudItem xs="12">
+                            <MudCard Elevation="0" Class="spt-card">
+                                <MudCardHeader>
+                                    <CardHeaderContent>
+                                        <MudText Typo="Typo.h6">Adopt Existing Mods (Scan Disk)</MudText>
+                                    </CardHeaderContent>
+                                    <CardHeaderActions>
+                                        <MudButton Variant="Variant.Outlined"
+                                                   Color="Color.Info"
+                                                   StartIcon="@Icons.Material.Filled.FindInPage"
+                                                   Disabled="@_isBusy"
+                                                   OnClick="ScanDiskAsync">
+                                            @(_scanDone ? "Rescan Disk" : "Scan Disk")
+                                        </MudButton>
+                                    </CardHeaderActions>
+                                </MudCardHeader>
+                                <MudCardContent>
+                                    <MudStack Spacing="3">
+                                        <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                            Discover unmanaged folders and files in <code>SPT_Runtime/user/mods</code>, <code>BepInEx/plugins</code>,
+                                            <code>BepInEx/patchers</code>, and <code>BepInEx/config</code> and register them into <code>manifest.json</code>
+                                            without re-downloading. Check multiple items (e.g. a server folder + client folder) to pair them into one unified mod.
+                                        </MudText>
+
+                                        @if (_scanDone && _discoveredItems.Count == 0)
+                                        {
+                                            <MudAlert Severity="Severity.Success" Variant="Variant.Outlined" Dense="true">
+                                                No unmanaged mods found on disk — all discovered mod folders and plugins are already tracked.
+                                            </MudAlert>
+                                        }
+                                        else if (_discoveredItems.Count > 0)
+                                        {
+                                            var filteredDiscovered = FilteredDiscovered.ToList();
+                                            var selectedItems = _discoveredItems.Where(d => _selectedDiscoveredKeys.Contains(d.Key)).ToList();
+                                            int selectedFilesCount = selectedItems.Sum(d => d.RelativePaths.Count);
+
+                                            <MudGrid Spacing="2">
+                                                <MudItem xs="12" md="5">
+                                                    <MudTextField @bind-Value="_adoptFilter"
+                                                                  Placeholder="Filter discovered items by name or path..."
+                                                                  Adornment="Adornment.Start"
+                                                                  AdornmentIcon="@Icons.Material.Filled.Search"
+                                                                  Immediate="true"
+                                                                  Clearable="true"
+                                                                  Variant="Variant.Outlined"
+                                                                  Margin="Margin.Dense" />
+                                                </MudItem>
+                                                <MudItem xs="12" sm="6" md="4">
+                                                    <MudSelect T="string"
+                                                               Label="Location"
+                                                               @bind-Value="_adoptBucketFilter"
+                                                               Variant="Variant.Outlined"
+                                                               Margin="Margin.Dense">
+                                                        <MudSelectItem Value="@string.Empty">All Locations (@_discoveredItems.Count)</MudSelectItem>
+                                                        <MudSelectItem Value="@("SPT_Runtime/user/mods")">Server Mods (@_discoveredItems.Count(d => d.RootBucket == "SPT_Runtime/user/mods"))</MudSelectItem>
+                                                        <MudSelectItem Value="@("BepInEx/plugins")">BepInEx Plugins (@_discoveredItems.Count(d => d.RootBucket == "BepInEx/plugins"))</MudSelectItem>
+                                                        <MudSelectItem Value="@("BepInEx/patchers")">BepInEx Patchers (@_discoveredItems.Count(d => d.RootBucket == "BepInEx/patchers"))</MudSelectItem>
+                                                        <MudSelectItem Value="@("BepInEx/config")">BepInEx Configs (@_discoveredItems.Count(d => d.RootBucket == "BepInEx/config"))</MudSelectItem>
+                                                    </MudSelect>
+                                                </MudItem>
+                                                <MudItem xs="12" sm="6" md="3" Class="d-flex align-center gap-1">
+                                                    <MudButton Size="Size.Small"
+                                                               Variant="Variant.Text"
+                                                               Disabled="@(_isBusy || filteredDiscovered.Count == 0)"
+                                                               OnClick="@(() => SelectAllDiscovered(filteredDiscovered))">
+                                                        Select Visible (@filteredDiscovered.Count)
+                                                    </MudButton>
+                                                    <MudButton Size="Size.Small"
+                                                               Variant="Variant.Text"
+                                                               Disabled="@(_isBusy || _selectedDiscoveredKeys.Count == 0)"
+                                                               OnClick="ClearDiscoveredSelection">
+                                                        Clear (@_selectedDiscoveredKeys.Count)
+                                                    </MudButton>
+                                                </MudItem>
+                                            </MudGrid>
+
+                                            <div style="max-height: 320px; overflow-y: auto; border: 1px solid rgba(255,255,255,0.08); border-radius: 4px;">
+                                                <MudSimpleTable Dense="true" Hover="true" FixedHeader="true" Elevation="0">
+                                                    <thead>
+                                                        <tr>
+                                                            <th style="width: 44px;"></th>
+                                                            <th style="width: 195px;">Location</th>
+                                                            <th>Folder / File</th>
+                                                            <th style="width: 90px;">Files</th>
+                                                            <th style="width: 100px;">Size</th>
+                                                            <th style="width: 110px;">Version</th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody>
+                                                        @foreach (var item in filteredDiscovered)
+                                                        {
+                                                            bool isChecked = _selectedDiscoveredKeys.Contains(item.Key);
+                                                            <tr>
+                                                                <td>
+                                                                    <MudCheckBox T="bool"
+                                                                                 Value="@isChecked"
+                                                                                 ValueChanged="@(v => ToggleDiscoveredSelection(item, v))"
+                                                                                 Dense="true"
+                                                                                 Color="Color.Primary"
+                                                                                 Disabled="@_isBusy" />
+                                                                </td>
+                                                                <td style="white-space:nowrap;">
+                                                                    <MudChip T="string"
+                                                                             Size="Size.Small"
+                                                                             Color="@(item.Side == FileSides.Server ? Color.Warning : Color.Info)"
+                                                                             Variant="Variant.Outlined"
+                                                                             Style="margin:0; height:20px;">
+                                                                        @item.RootBucket
+                                                                    </MudChip>
+                                                                </td>
+                                                                <td>
+                                                                    <MudText Typo="Typo.body2">@item.DisplayName</MudText>
+                                                                </td>
+                                                                <td>@item.RelativePaths.Count</td>
+                                                                <td style="white-space:nowrap;">@FormatBytes(item.TotalBytes)</td>
+                                                                <td><MudText Typo="Typo.caption" Color="Color.Secondary">@item.SuggestedVersion</MudText></td>
+                                                            </tr>
+                                                        }
+                                                    </tbody>
+                                                </MudSimpleTable>
+                                            </div>
+
+                                            @if (selectedItems.Count > 0)
+                                            {
+                                                <MudPaper Elevation="0" Class="pa-3" Style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px;">
+                                                    <MudStack Spacing="2">
+                                                        <MudText Typo="Typo.subtitle2">
+                                                            Adoption Settings (@selectedItems.Count selected &middot; @selectedFilesCount file(s))
+                                                        </MudText>
+                                                        <MudGrid Spacing="2">
+                                                            <MudItem xs="12" sm="4">
+                                                                <MudTextField @bind-Value="_adoptModId"
+                                                                              Label="Canonical Mod ID"
+                                                                              Placeholder="e.g. bot-traversal or Forge ID"
+                                                                              Variant="Variant.Outlined"
+                                                                              Margin="Margin.Dense" />
+                                                            </MudItem>
+                                                            <MudItem xs="12" sm="5">
+                                                                <MudTextField @bind-Value="_adoptName"
+                                                                              Label="Display Name"
+                                                                              Variant="Variant.Outlined"
+                                                                              Margin="Margin.Dense" />
+                                                            </MudItem>
+                                                            <MudItem xs="12" sm="3">
+                                                                <MudTextField @bind-Value="_adoptVersion"
+                                                                              Label="Version"
+                                                                              Placeholder="1.0.0"
+                                                                              Variant="Variant.Outlined"
+                                                                              Margin="Margin.Dense" />
+                                                            </MudItem>
+                                                            <MudItem xs="12" sm="8" md="4">
+                                                                <MudTextField @bind-Value="_adoptForgeUrl"
+                                                                              Label="Forge URL or Mod/Addon ID (optional)"
+                                                                              Placeholder="e.g. 3562 or https://sp-mod.com/mod/..."
+                                                                              Variant="Variant.Outlined"
+                                                                              Margin="Margin.Dense" />
+                                                            </MudItem>
+                                                            <MudItem xs="12" sm="4" md="2" Class="d-flex align-center">
+                                                                <MudButton Variant="Variant.Outlined"
+                                                                           Color="Color.Info"
+                                                                           StartIcon="@Icons.Material.Filled.Search"
+                                                                           Disabled="@(_isBusy || string.IsNullOrWhiteSpace(_adoptForgeUrl))"
+                                                                           FullWidth="true"
+                                                                           OnClick="LookupAdoptForgeAsync">
+                                                                    Lookup
+                                                                </MudButton>
+                                                            </MudItem>
+                                                            <MudItem xs="12" sm="6" md="3">
+                                                                <MudSelect T="string" Label="Sync Type" @bind-Value="_adoptTier" Variant="Variant.Outlined" Margin="Margin.Dense" Class="@GetTierClass(_adoptTier)">
+                                                                    <MudSelectItem Value="@ModTiers.Enforced"><span class="ebi-tier-enforced">enforced</span></MudSelectItem>
+                                                                    <MudSelectItem Value="@ModTiers.Optional"><span class="ebi-tier-optional">optional</span></MudSelectItem>
+                                                                </MudSelect>
+                                                            </MudItem>
+                                                            <MudItem xs="12" sm="6" md="3">
+                                                                <MudSelect T="string" Label="Config Policy" @bind-Value="_adoptConfigPolicy" Variant="Variant.Outlined" Margin="Margin.Dense">
+                                                                    <MudSelectItem Value="@ConfigPolicies.SeedIfMissing">seed_if_missing</MudSelectItem>
+                                                                    <MudSelectItem Value="@ConfigPolicies.Overwrite">overwrite</MudSelectItem>
+                                                                </MudSelect>
+                                                            </MudItem>
+                                                        </MudGrid>
+                                                        @if (!string.IsNullOrWhiteSpace(_adoptDescription))
+                                                        {
+                                                            <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                                                <strong>Forge description:</strong> @_adoptDescription
+                                                            </MudText>
+                                                        }
+                                                        @if (_adoptTier == ModTiers.Enforced)
+                                                        {
+                                                            <MudCheckBox T="bool" @bind-Value="_adoptSyncToHeadless" Color="Color.Info" Dense="true" Label="Sync to Headless" />
+                                                        }
+                                                        <MudStack Row="true" Spacing="2" Wrap="Wrap.Wrap">
+                                                            <MudButton Variant="Variant.Filled"
+                                                                       Color="Color.Success"
+                                                                       StartIcon="@Icons.Material.Filled.LibraryAddCheck"
+                                                                       Disabled="@_isBusy"
+                                                                       OnClick="AdoptSelectedAsOneAsync">
+                                                                Adopt Checked as One Mod (@selectedFilesCount files)
+                                                            </MudButton>
+                                                            @if (selectedItems.Count > 1)
+                                                            {
+                                                                <MudButton Variant="Variant.Outlined"
+                                                                           Color="Color.Primary"
+                                                                           StartIcon="@Icons.Material.Filled.PlaylistAddCheck"
+                                                                           Disabled="@_isBusy"
+                                                                           OnClick="AdoptSelectedIndividuallyAsync">
+                                                                    Adopt Each Checked Individually (@selectedItems.Count)
+                                                                </MudButton>
+                                                            }
+                                                        </MudStack>
+                                                    </MudStack>
+                                                </MudPaper>
+                                            }
+                                        }
+                                    </MudStack>
+                                </MudCardContent>
+                            </MudCard>
+                        </MudItem>
                     </MudGrid>
                 </MudTabPanel>
 
@@ -1054,20 +1273,21 @@
                             <MudCardContent>
                                 <MudStack Spacing="2">
                                     <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center" Wrap="Wrap.Wrap">
-                                        <MudAutocomplete T="TimeZoneOption"
-                                                         Label="Display Timezone"
-                                                         Value="@_selectedTimeZoneOption"
-                                                         ValueChanged="ChangeDisplayTimeZoneAsync"
-                                                         SearchFunc="SearchTimeZonesAsync"
-                                                         ToStringFunc="@(o => o?.Label ?? string.Empty)"
-                                                         Strict="false"
-                                                         MaxItems="50"
-                                                         Dense="true"
-                                                         Margin="Margin.Dense"
-                                                         Variant="Variant.Outlined"
-                                                         Disabled="@_isBusy"
-                                                         Style="min-width:320px; flex:1 1 320px; max-width:520px;"
-                                                         Placeholder="Search by city, region, or UTC offset..." />
+                                        <div style="min-width:320px; flex:1 1 320px; max-width:520px;">
+                                            <MudAutocomplete T="TimeZoneOption"
+                                                             Label="Display Timezone"
+                                                             Value="@_selectedTimeZoneOption"
+                                                             ValueChanged="ChangeDisplayTimeZoneAsync"
+                                                             SearchFunc="SearchTimeZonesAsync"
+                                                             ToStringFunc="@(o => o?.Label ?? string.Empty)"
+                                                             Strict="false"
+                                                             MaxItems="50"
+                                                             Dense="true"
+                                                             Margin="Margin.Dense"
+                                                             Variant="Variant.Outlined"
+                                                             Disabled="@_isBusy"
+                                                             Placeholder="Search by city, region, or UTC offset..." />
+                                        </div>
                                         <MudButton Variant="Variant.Outlined"
                                                    Color="Color.Info"
                                                    StartIcon="@Icons.Material.Filled.MyLocation"
@@ -1142,12 +1362,28 @@
                                                 </MudAlert>
                                             }
 
+                                            bool exportHasFileHashes = _importPreview.Mods.Any(m => m.Files is { Count: > 0 });
                                             <MudCheckBox T="bool"
                                                          @bind-Value="_importSkipExisting"
                                                          Color="Color.Primary"
                                                          Dense="true"
                                                          Disabled="@_isBusy"
-                                                         Label="Skip mods already installed at the same version (still applies Sync Type, Headless, and Config Policy)" />
+                                                         Label="Skip mods already tracked in manifest.json at the same version (still applies Sync Type, Headless, and Config Policy)" />
+                                            @if (exportHasFileHashes)
+                                            {
+                                                <MudCheckBox T="bool"
+                                                             @bind-Value="_importAdoptFromDisk"
+                                                             Color="Color.Success"
+                                                             Dense="true"
+                                                             Disabled="@_isBusy"
+                                                             Label="Adopt matching mods already on disk (skip Forge download when non-config file hashes match)" />
+                                            }
+                                            <MudCheckBox T="bool"
+                                                         @bind-Value="_importPreserveConfigs"
+                                                         Color="Color.Info"
+                                                         Dense="true"
+                                                         Disabled="@_isBusy"
+                                                         Label="Preserve existing config files on disk (do not overwrite existing server/plugin configs during install)" />
 
                                             <MudStack Row="true" Spacing="2">
                                                 <MudButton Variant="Variant.Filled"
@@ -1287,8 +1523,36 @@
     private ServerConfigExport? _importPreview;
     private string _importFileName = string.Empty;
     private bool _importSkipExisting = true;
+    private bool _importAdoptFromDisk = true;
+    private bool _importPreserveConfigs = true;
     private CancellationTokenSource? _importCts;
     private List<ImportRowResult> _importResults = [];
+
+    // Disk scan & adoption state
+    private bool _scanDone;
+    private IReadOnlyList<DiscoveredModItem> _discoveredItems = [];
+    private HashSet<string> _selectedDiscoveredKeys = new(StringComparer.OrdinalIgnoreCase);
+    private string _adoptFilter = string.Empty;
+    private string _adoptBucketFilter = string.Empty;
+    private string _adoptModId = string.Empty;
+    private string _adoptName = string.Empty;
+    private string _adoptAutoFilledModId = string.Empty;
+    private string _adoptAutoFilledName = string.Empty;
+    private string _adoptVersion = "1.0.0";
+    private string _adoptForgeUrl = string.Empty;
+    private string _adoptDescription = string.Empty;
+    private string _adoptTier = ModTiers.Enforced;
+    private bool _adoptSyncToHeadless;
+    private string _adoptConfigPolicy = ConfigPolicies.SeedIfMissing;
+
+    private IEnumerable<DiscoveredModItem> FilteredDiscovered =>
+        _discoveredItems.Where(d =>
+            (string.IsNullOrEmpty(_adoptBucketFilter) ||
+             string.Equals(d.RootBucket, _adoptBucketFilter, StringComparison.OrdinalIgnoreCase)) &&
+            (string.IsNullOrWhiteSpace(_adoptFilter) ||
+             d.DisplayName.Contains(_adoptFilter, StringComparison.OrdinalIgnoreCase) ||
+             d.Key.Contains(_adoptFilter, StringComparison.OrdinalIgnoreCase) ||
+             d.SuggestedModId.Contains(_adoptFilter, StringComparison.OrdinalIgnoreCase)));
 
     private IEnumerable<KeyValuePair<string, ModEntry>> FilteredMods =>
         _manifest.Mods
@@ -2060,6 +2324,7 @@
         var ct = _importCts.Token;
 
         int installed = 0;
+        int adopted = 0;
         int synced = 0;
         int manual = 0;
         int failed = 0;
@@ -2098,6 +2363,7 @@
                     bool normHeadless = normTier == ModTiers.Enforced &&
                                         (m.SyncToHeadless || string.Equals(m.Tier, ModTiers.Headless, StringComparison.OrdinalIgnoreCase));
                     string normPolicy = ConfigPolicies.IsValid(m.ConfigPolicy) ? m.ConfigPolicy : ConfigPolicies.SeedIfMissing;
+                    string stepPrefix = $"[{i + 1}/{total}] {m.Name}";
 
                     if (_importSkipExisting &&
                         _manifest.Mods.TryGetValue(m.ModId, out var existing) &&
@@ -2122,15 +2388,68 @@
                         continue;
                     }
 
+                    // If the export carries file hashes, adopt matching files straight off disk without re-downloading.
+                    if (_importAdoptFromDisk && m.Files is { Count: > 0 } && !string.IsNullOrWhiteSpace(m.ModId))
+                    {
+                        try
+                        {
+                            _busyMessage = $"{stepPrefix} — Checking existing files on disk...";
+                            _busyPercent = null;
+                            _busyDetail = string.Empty;
+                            StateHasChanged();
+
+                            var adoptReq = new ModInstallRequest
+                            {
+                                ModId = m.ModId,
+                                Name = string.IsNullOrWhiteSpace(m.Name) ? m.ModId : m.Name,
+                                Tier = normTier,
+                                SyncToHeadless = normHeadless,
+                                Version = m.Version,
+                                ForgeId = m.IsAddon ? null : m.ForgeId,
+                                ForgeUrl = m.ForgeUrl,
+                                Description = m.Description,
+                                ConfigPolicy = normPolicy
+                            };
+                            var adoptedRes = await Installer.TryAdoptFromDiskAsync(
+                                adoptReq, m.Files, ct, CreateInstallProgress(stepPrefix));
+                            if (adoptedRes is not null)
+                            {
+                                _manifest = ManifestStore.GetSnapshot();
+                                adopted++;
+                                string cfgNote = adoptedRes.PreservedConfigCount > 0
+                                    ? $" ({adoptedRes.PreservedConfigCount} existing config(s) preserved)"
+                                    : string.Empty;
+                                _importResults.Add(new ImportRowResult(
+                                    m.ModId, m.Name, m.Version, "Adopted", Color.Success,
+                                    $"Matched {adoptedRes.Entry.Files.Count} file(s) on disk — skipped download.{cfgNote}"));
+                                StateHasChanged();
+                                continue;
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Cancelled", Color.Default, "Import cancelled by user."));
+                            StateHasChanged();
+                            continue;
+                        }
+                        catch (Exception ex)
+                        {
+                            // Ownership conflict or disk error falls through only if not a conflict; surface conflict cleanly.
+                            failed++;
+                            _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Failed", Color.Error, ex.Message));
+                            StateHasChanged();
+                            continue;
+                        }
+                    }
+
                     if (!TryResolveImportForgeResource(m, out int resourceId, out bool isAddon))
                     {
                         manual++;
-                        _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Manual", Color.Warning, "No Forge ID/URL — upload archive manually."));
+                        _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Manual", Color.Warning, "No Forge ID/URL — upload archive or adopt via Scan Disk."));
                         StateHasChanged();
                         continue;
                     }
 
-                    string stepPrefix = $"[{i + 1}/{total}] {m.Name}";
                     string? dlDir = null;
                     try
                     {
@@ -2174,14 +2493,18 @@
                             ForgeId = isAddon ? null : info.Id,
                             ForgeUrl = string.IsNullOrWhiteSpace(m.ForgeUrl) ? info.DetailUrl : m.ForgeUrl,
                             Description = string.IsNullOrWhiteSpace(m.Description) ? info.Description : m.Description,
-                            ConfigPolicy = normPolicy
+                            ConfigPolicy = normPolicy,
+                            PreserveExistingConfigs = _importPreserveConfigs
                         }, ct, CreateInstallProgress(stepPrefix));
 
                         _manifest = ManifestStore.GetSnapshot();
                         installed++;
+                        string cfgSuffix = res.PreservedConfigCount > 0
+                            ? $", {res.PreservedConfigCount} existing config(s) preserved"
+                            : string.Empty;
                         string detail = usedFallbackVersion
-                            ? $"Exported v{m.Version} unavailable; installed v{matched.Version} ({res.AddedOrUpdatedCount} files)."
-                            : $"Installed ({res.AddedOrUpdatedCount} files).";
+                            ? $"Exported v{m.Version} unavailable; installed v{matched.Version} ({res.Entry.Files.Count} files{cfgSuffix})."
+                            : $"Installed ({res.Entry.Files.Count} files{cfgSuffix}).";
                         _importResults.Add(new ImportRowResult(canonicalId, m.Name, matched.Version, "Installed", Color.Success, detail));
                     }
                     catch (OperationCanceledException)
@@ -2206,15 +2529,275 @@
                 ForgeClient.InvalidateUpdateCache();
                 _manifest = ManifestStore.GetSnapshot();
                 Severity sev = failed > 0 ? Severity.Warning : Severity.Success;
-                Notify(
-                    $"Import finished: {installed} installed, {synced} already up to date, {manual} manual, {failed} failed.",
-                    sev);
+                string summary = adopted > 0
+                    ? $"Import finished: {adopted} adopted from disk, {installed} installed, {synced} up to date, {manual} manual, {failed} failed."
+                    : $"Import finished: {installed} installed, {synced} already up to date, {manual} manual, {failed} failed.";
+                Notify(summary, sev);
             }
             finally
             {
                 _importCts?.Dispose();
                 _importCts = null;
             }
+        });
+    }
+
+    private async Task ScanDiskAsync()
+    {
+        await RunBusyAsync("Scanning server disk for unmanaged mods...", async () =>
+        {
+            _manifest = ManifestStore.GetSnapshot();
+            _discoveredItems = await Task.Run(() => DiskAdoption.ScanUnmanaged(_manifest));
+            _selectedDiscoveredKeys.IntersectWith(_discoveredItems.Select(d => d.Key));
+            _scanDone = true;
+            Notify(
+                _discoveredItems.Count == 0
+                    ? "Scan complete: no unmanaged mods found."
+                    : $"Scan complete: found {_discoveredItems.Count} unmanaged item(s).",
+                Severity.Info);
+        });
+    }
+
+    private void ToggleDiscoveredSelection(DiscoveredModItem item, bool selected)
+    {
+        bool wasEmpty = _selectedDiscoveredKeys.Count == 0;
+        if (selected)
+        {
+            _selectedDiscoveredKeys.Add(item.Key);
+        }
+        else
+        {
+            _selectedDiscoveredKeys.Remove(item.Key);
+        }
+
+        if (selected && wasEmpty)
+        {
+            PopulateAdoptFormFromSelection();
+        }
+    }
+
+    private void SelectAllDiscovered(IReadOnlyList<DiscoveredModItem> items)
+    {
+        bool wasEmpty = _selectedDiscoveredKeys.Count == 0;
+        foreach (var item in items)
+        {
+            _selectedDiscoveredKeys.Add(item.Key);
+        }
+        if (wasEmpty && _selectedDiscoveredKeys.Count > 0)
+        {
+            PopulateAdoptFormFromSelection();
+        }
+    }
+
+    private void ClearDiscoveredSelection()
+    {
+        _selectedDiscoveredKeys.Clear();
+    }
+
+    private void PopulateAdoptFormFromSelection()
+    {
+        var primary = _discoveredItems
+            .Where(d => _selectedDiscoveredKeys.Contains(d.Key))
+            .OrderBy(d => d.RootBucket == "BepInEx/config" ? 1 : 0)
+            .FirstOrDefault();
+        if (primary is null)
+        {
+            return;
+        }
+
+        _adoptModId = primary.SuggestedModId;
+        _adoptName = primary.DisplayName;
+        _adoptAutoFilledModId = primary.SuggestedModId;
+        _adoptAutoFilledName = primary.DisplayName;
+        _adoptVersion = primary.SuggestedVersion;
+        _adoptForgeUrl = string.Empty;
+        _adoptDescription = string.Empty;
+    }
+
+    private async Task LookupAdoptForgeAsync()
+    {
+        if (!ForgeClient.TryParseForgeResource(_adoptForgeUrl, out int resourceId, out bool isAddon))
+        {
+            Notify("Enter a valid sp-mod.com mod/addon URL or numeric Forge ID.", Severity.Warning);
+            return;
+        }
+
+        string label = isAddon ? $"Forge addon #{resourceId}" : $"Forge mod #{resourceId}";
+        await RunBusyAsync($"Looking up {label}...", async () =>
+        {
+            var info = isAddon
+                ? await ForgeClient.GetAddonAsync(resourceId)
+                : await ForgeClient.GetModAsync(resourceId);
+
+            _adoptModId = info.CanonicalModId;
+            _adoptName = info.Name;
+            _adoptAutoFilledModId = info.CanonicalModId;
+            _adoptAutoFilledName = info.Name;
+            _adoptForgeUrl = info.DetailUrl;
+            _adoptDescription = info.Description;
+            Notify($"Matched {info.Name} ({info.DetailUrl}).", Severity.Info);
+        });
+    }
+
+    private async Task AdoptSelectedAsOneAsync()
+    {
+        var selected = _discoveredItems.Where(d => _selectedDiscoveredKeys.Contains(d.Key)).ToList();
+        if (selected.Count == 0)
+        {
+            return;
+        }
+
+        var files = selected
+            .SelectMany(d => d.RelativePaths.Select(p => (p, d.Side)))
+            .ToList();
+
+        string initialName = string.IsNullOrWhiteSpace(_adoptName) ? selected[0].DisplayName : _adoptName.Trim();
+        await RunBusyAsync($"Adopting {initialName} ({files.Count} file(s))...", async () =>
+        {
+            int? forgeId = null;
+            string? forgeUrl = null;
+            string description = _adoptDescription.Trim();
+            string modId = _adoptModId.Trim();
+            string name = _adoptName.Trim();
+            string version = string.IsNullOrWhiteSpace(_adoptVersion) ? selected[0].SuggestedVersion : _adoptVersion.Trim();
+
+            if (!string.IsNullOrWhiteSpace(_adoptForgeUrl))
+            {
+                string rawForge = _adoptForgeUrl.Trim();
+                if (ForgeClient.TryParseForgeResource(rawForge, out int parsedId, out bool isAddon))
+                {
+                    if (!isAddon)
+                    {
+                        forgeId = parsedId;
+                    }
+
+                    // Resolve canonical slug URL, description, and metadata from Forge API (cached 5 min).
+                    try
+                    {
+                        _busyMessage = $"Resolving Forge metadata for {(isAddon ? $"addon #{parsedId}" : $"mod #{parsedId}")}...";
+                        StateHasChanged();
+                        var info = isAddon
+                            ? await ForgeClient.GetAddonAsync(parsedId)
+                            : await ForgeClient.GetModAsync(parsedId);
+
+                        forgeUrl = !string.IsNullOrWhiteSpace(info.DetailUrl) ? info.DetailUrl : rawForge;
+                        if (string.IsNullOrWhiteSpace(description))
+                        {
+                            description = info.Description;
+                        }
+                        if (string.IsNullOrWhiteSpace(modId) ||
+                            string.Equals(modId, _adoptAutoFilledModId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            modId = info.CanonicalModId;
+                        }
+                        if (string.IsNullOrWhiteSpace(name) ||
+                            string.Equals(name, _adoptAutoFilledName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            name = info.Name;
+                        }
+                    }
+                    catch
+                    {
+                        // Offline fallback if Forge API is unreachable.
+                        forgeUrl = rawForge.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                            ? rawForge
+                            : $"https://sp-mod.com/{(isAddon ? "addon" : "mod")}/{parsedId}";
+                        if (string.IsNullOrWhiteSpace(modId))
+                        {
+                            modId = isAddon ? $"addon-{parsedId}" : parsedId.ToString();
+                        }
+                    }
+                }
+                else
+                {
+                    forgeUrl = rawForge;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(modId))
+            {
+                modId = selected[0].SuggestedModId;
+            }
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                name = selected[0].DisplayName;
+            }
+
+            var res = await Installer.AdoptFilesFromDiskAsync(new ModInstallRequest
+            {
+                ModId = modId,
+                Name = name,
+                Tier = _adoptTier,
+                SyncToHeadless = _adoptTier == ModTiers.Enforced && _adoptSyncToHeadless,
+                Version = version,
+                ForgeId = forgeId,
+                ForgeUrl = forgeUrl,
+                Description = description,
+                ConfigPolicy = _adoptConfigPolicy
+            }, files, progress: CreateInstallProgress());
+
+            ForgeClient.InvalidateUpdateCache();
+            _manifest = ManifestStore.GetSnapshot();
+            _selectedDiscoveredKeys.Clear();
+            _adoptDescription = string.Empty;
+            _discoveredItems = await Task.Run(() => DiskAdoption.ScanUnmanaged(_manifest));
+            Notify($"Adopted '{res.Entry.Name}' ({res.Entry.Files.Count} file(s)) into manifest.json.", Severity.Success);
+        });
+    }
+
+    private async Task AdoptSelectedIndividuallyAsync()
+    {
+        var selected = _discoveredItems.Where(d => _selectedDiscoveredKeys.Contains(d.Key)).ToList();
+        if (selected.Count == 0)
+        {
+            return;
+        }
+
+        await RunBusyAsync($"Bulk-adopting {selected.Count} mod(s)...", async () =>
+        {
+            int ok = 0;
+            int fail = 0;
+            for (int i = 0; i < selected.Count; i++)
+            {
+                var item = selected[i];
+                string modId = item.SuggestedModId;
+                int suffix = 2;
+                while (_manifest.Mods.ContainsKey(modId))
+                {
+                    modId = $"{item.SuggestedModId}-{suffix++}";
+                }
+
+                try
+                {
+                    var files = item.RelativePaths.Select(p => (p, item.Side)).ToList();
+                    await Installer.AdoptFilesFromDiskAsync(new ModInstallRequest
+                    {
+                        ModId = modId,
+                        Name = item.DisplayName,
+                        Tier = _adoptTier,
+                        SyncToHeadless = _adoptTier == ModTiers.Enforced && _adoptSyncToHeadless,
+                        Version = item.SuggestedVersion,
+                        ConfigPolicy = _adoptConfigPolicy
+                    }, files, progress: CreateInstallProgress($"[{i + 1}/{selected.Count}] {item.DisplayName}"));
+
+                    _manifest = ManifestStore.GetSnapshot();
+                    ok++;
+                }
+                catch
+                {
+                    fail++;
+                }
+            }
+
+            ForgeClient.InvalidateUpdateCache();
+            _manifest = ManifestStore.GetSnapshot();
+            _selectedDiscoveredKeys.Clear();
+            _discoveredItems = await Task.Run(() => DiskAdoption.ScanUnmanaged(_manifest));
+            Notify(
+                fail > 0
+                    ? $"Adopted {ok} mod(s), {fail} failed."
+                    : $"Adopted {ok} mod(s) into manifest.json.",
+                fail > 0 ? Severity.Warning : Severity.Success);
         });
     }
 

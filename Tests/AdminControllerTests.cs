@@ -148,7 +148,7 @@ public sealed class AdminControllerTests : IDisposable
 
         var res = Assert.IsType<FileContentResult>(controller.ExportConfig());
         string exportedJson = Encoding.UTF8.GetString(res.FileContents);
-        Assert.DoesNotContain("BotTraversal.dll", exportedJson); // File hashes omitted from portable export
+        Assert.Contains("BotTraversal.dll", exportedJson); // File hashes included for disk adoption on import
 
         var parsed = ServerConfigExport.Parse(exportedJson);
         Assert.True(parsed.StrictPruning);
@@ -157,9 +157,11 @@ public sealed class AdminControllerTests : IDisposable
         Assert.Equal("3312", parsed.Mods[0].ModId);
         Assert.False(parsed.Mods[0].IsAddon);
         Assert.Equal(3312, parsed.Mods[0].ForgeId);
+        Assert.Single(parsed.Mods[0].Files!);
         Assert.Equal("addon-243", parsed.Mods[1].ModId);
         Assert.True(parsed.Mods[1].IsAddon);
         Assert.Null(parsed.Mods[1].ForgeId);
+        Assert.Single(parsed.Mods[1].Files!);
 
         // Raw manifest.json should also parse cleanly into the same ServerConfigExport structure.
         string rawManifestJson = await File.ReadAllTextAsync(_paths.ManifestPath);

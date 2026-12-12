@@ -17,7 +17,7 @@ using UnityEngine;
 
 namespace PFAFFO.EbiFetch;
 
-[BepInPlugin("PFAFFO.EbiFetch", "EbiFetch", "1.0.2")]
+[BepInPlugin("PFAFFO.EbiFetch", "EbiFetch", "1.0.3")]
 public sealed class Plugin : BaseUnityPlugin
 {
     private const string OptionalModsCategory = "EbiFetch - Optional Mods";

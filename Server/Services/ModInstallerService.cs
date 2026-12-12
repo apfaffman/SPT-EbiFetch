@@ -20,6 +20,7 @@ public sealed record ModInstallRequest
     public string? ForgeUrl { get; init; }
     public string Description { get; init; } = string.Empty;
     public string ConfigPolicy { get; init; } = ConfigPolicies.SeedIfMissing;
+    public bool PreserveExistingConfigs { get; init; }
 }
 
 public sealed record ModInstallProgress(
@@ -36,7 +37,8 @@ public sealed record ModInstallResult(
     int AddedOrUpdatedCount,
     int RemovedOrphanCount,
     int DiscardedClutterCount,
-    bool RestartRequired);
+    bool RestartRequired,
+    int PreservedConfigCount = 0);
 
 public sealed record ModDeleteResult(
     string ModId,
@@ -137,12 +139,28 @@ public sealed partial class ModInstallerService(
 
                 // 1. Place new / updated files from staging into live SPT directories.
                 int placed = 0;
+                int preservedConfigs = 0;
+                var finalFiles = new List<ModFileEntry>(stagedFiles.Count);
                 foreach (var (entry, stagedFullPath) in stagedFiles)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     string destPath = paths.ResolveSafeFullPath(entry.RelativePath);
-                    Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
-                    MoveIntoPlace(stagedFullPath, destPath);
+                    if (request.PreserveExistingConfigs &&
+                        IsConfigLikePath(entry.RelativePath) &&
+                        File.Exists(destPath))
+                    {
+                        var diskInfo = new FileInfo(destPath);
+                        string diskSha = ComputeDiskFileSha256(destPath);
+                        finalFiles.Add(entry with { Sha256 = diskSha, Size = diskInfo.Length });
+                        preservedConfigs++;
+                    }
+                    else
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
+                        MoveIntoPlace(stagedFullPath, destPath);
+                        finalFiles.Add(entry);
+                    }
+
                     placed++;
                     if (placed == stagedFiles.Count || placed % 50 == 0)
                     {
@@ -167,7 +185,7 @@ public sealed partial class ModInstallerService(
                     Description = request.Description.Trim(),
                     ConfigPolicy = request.ConfigPolicy,
                     UpdatedAt = DateTimeOffset.UtcNow,
-                    Files = [.. stagedFiles.Select(f => f.Entry).OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)]
+                    Files = [.. finalFiles.OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)]
                 };
 
                 // 3. Commit unified mod entry atomically to manifest.json.
@@ -183,8 +201,8 @@ public sealed partial class ModInstallerService(
                 }
 
                 logger.LogInformation(
-                    "EbiFetch: installed/updated mod '{ModId}' ({Version}): {Files} file(s), {Orphans} orphan(s) removed, serverRestart={Restart}",
-                    request.ModId, newModEntry.Version, newModEntry.Files.Count, orphans.Count, serverTouched);
+                    "EbiFetch: installed/updated mod '{ModId}' ({Version}): {Files} file(s), {Orphans} orphan(s) removed, {Preserved} config(s) preserved, serverRestart={Restart}",
+                    request.ModId, newModEntry.Version, newModEntry.Files.Count, orphans.Count, preservedConfigs, serverTouched);
 
                 bool isUpdate = existing is not null;
                 string summary = isUpdate
@@ -196,6 +214,7 @@ public sealed partial class ModInstallerService(
                     $"tier: {newModEntry.Tier}"
                 };
                 if (orphans.Count > 0) detailParts.Add($"{orphans.Count} orphan(s) removed");
+                if (preservedConfigs > 0) detailParts.Add($"{preservedConfigs} config(s) preserved");
                 if (plan.DiscardedClutter.Count > 0) detailParts.Add($"{plan.DiscardedClutter.Count} clutter discarded");
                 if (serverTouched) detailParts.Add("server restart required");
                 activityLog?.Record(
@@ -208,10 +227,11 @@ public sealed partial class ModInstallerService(
                 return new ModInstallResult(
                     request.ModId,
                     newModEntry,
-                    newModEntry.Files.Count,
+                    newModEntry.Files.Count - preservedConfigs,
                     orphans.Count,
                     plan.DiscardedClutter.Count,
-                    serverTouched);
+                    serverTouched,
+                    preservedConfigs);
             }
             finally
             {
@@ -287,6 +307,318 @@ public sealed partial class ModInstallerService(
         {
             _opGate.Release();
         }
+    }
+
+    /// <summary>
+    /// Checks whether all expected files of an exported mod already exist on disk with matching SHA-256 hashes
+    /// (allowing config-like files to differ so server customizations are preserved). If so, adopts the mod
+    /// directly into manifest.json without downloading or touching disk. Returns null if a Forge download is needed.
+    /// </summary>
+    public async Task<ModInstallResult?> TryAdoptFromDiskAsync(
+        ModInstallRequest request,
+        IReadOnlyList<ModFileEntry> expectedFiles,
+        CancellationToken cancellationToken = default,
+        IProgress<ModInstallProgress>? progress = null)
+    {
+        ValidateRequest(request);
+        if (expectedFiles.Count == 0)
+        {
+            return null;
+        }
+
+        // Fast existence check before hashing anything.
+        var resolved = new List<(ModFileEntry Expected, string FullPath, bool IsConfig)>(expectedFiles.Count);
+        foreach (var file in expectedFiles)
+        {
+            if (paths.IsProtectedSelfPath(file.RelativePath))
+            {
+                return null;
+            }
+
+            string fullPath;
+            try
+            {
+                fullPath = paths.ResolveSafeFullPath(file.RelativePath);
+            }
+            catch
+            {
+                return null;
+            }
+
+            if (!File.Exists(fullPath))
+            {
+                return null;
+            }
+
+            bool isConfig = IsConfigLikePath(file.RelativePath);
+            if (!isConfig && file.Size > 0 && new FileInfo(fullPath).Length != file.Size)
+            {
+                return null;
+            }
+
+            resolved.Add((file, fullPath, isConfig));
+        }
+
+        var verified = new ModFileEntry[resolved.Count];
+        int matched = 0;
+        int preservedConfigs = 0;
+        bool mismatch = false;
+        long bytesHashed = 0;
+        var sw = Stopwatch.StartNew();
+        long lastUiMs = 0;
+
+        await Task.Run(() =>
+        {
+            var opts = new ParallelOptions
+            {
+                MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8),
+                CancellationToken = cancellationToken
+            };
+
+            Parallel.For(0, resolved.Count, opts, (i, loopState) =>
+            {
+                if (Volatile.Read(ref mismatch))
+                {
+                    loopState.Stop();
+                    return;
+                }
+
+                var (expected, fullPath, isConfig) = resolved[i];
+                var fi = new FileInfo(fullPath);
+                string actualSha = ComputeDiskFileSha256(fullPath);
+
+                if (!string.IsNullOrEmpty(expected.Sha256) &&
+                    !string.Equals(actualSha, expected.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!isConfig)
+                    {
+                        Volatile.Write(ref mismatch, true);
+                        loopState.Stop();
+                        return;
+                    }
+
+                    Interlocked.Increment(ref preservedConfigs);
+                }
+
+                verified[i] = expected with { Sha256 = actualSha, Size = fi.Length };
+                int done = Interlocked.Increment(ref matched);
+                long totalBytes = Interlocked.Add(ref bytesHashed, fi.Length);
+                long elapsed = sw.ElapsedMilliseconds;
+                long prev = Volatile.Read(ref lastUiMs);
+                if (done == resolved.Count || (elapsed - prev >= 250 && Interlocked.CompareExchange(ref lastUiMs, elapsed, prev) == prev))
+                {
+                    progress?.Report(new ModInstallProgress(
+                        "Verifying existing files on disk...", done, resolved.Count, expected.RelativePath, totalBytes));
+                }
+            });
+        }, cancellationToken);
+
+        if (mismatch)
+        {
+            return null;
+        }
+
+        return await CommitAdoptedEntriesAsync(request, verified, preservedConfigs, "Adopted from disk (verified)", cancellationToken);
+    }
+
+    /// <summary>
+    /// Hashes an explicit list of existing untracked files on disk and registers them as a unified managed mod
+    /// in manifest.json without modifying or moving any files on disk.
+    /// </summary>
+    public async Task<ModInstallResult> AdoptFilesFromDiskAsync(
+        ModInstallRequest request,
+        IReadOnlyList<(string RelativePath, string Side)> files,
+        CancellationToken cancellationToken = default,
+        IProgress<ModInstallProgress>? progress = null)
+    {
+        ValidateRequest(request);
+        if (files.Count == 0)
+        {
+            throw new ArgumentException("At least one file is required to adopt a mod.", nameof(files));
+        }
+
+        var distinct = new List<(string RelativePath, string Side, string FullPath)>(files.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (rel, side) in files)
+        {
+            string norm = rel.Replace('\\', '/').TrimStart('/');
+            if (!seen.Add(norm))
+            {
+                continue;
+            }
+
+            if (paths.IsProtectedSelfPath(norm))
+            {
+                throw new InvalidOperationException($"Refusing to adopt protected EbiFetch path '{norm}'.");
+            }
+
+            if (!FileSides.IsValid(side))
+            {
+                throw new ArgumentException($"Invalid file side '{side}' for '{norm}'.", nameof(files));
+            }
+
+            string fullPath = paths.ResolveSafeFullPath(norm);
+            if (!File.Exists(fullPath))
+            {
+                throw new FileNotFoundException($"File to adopt does not exist on disk: '{norm}'.", fullPath);
+            }
+
+            distinct.Add((norm, side, fullPath));
+        }
+
+        var hashed = new ModFileEntry[distinct.Count];
+        int completed = 0;
+        long bytesHashed = 0;
+        var sw = Stopwatch.StartNew();
+        long lastUiMs = 0;
+
+        await Task.Run(() =>
+        {
+            var opts = new ParallelOptions
+            {
+                MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8),
+                CancellationToken = cancellationToken
+            };
+
+            Parallel.For(0, distinct.Count, opts, i =>
+            {
+                var (rel, side, fullPath) = distinct[i];
+                var fi = new FileInfo(fullPath);
+                string sha = ComputeDiskFileSha256(fullPath);
+                hashed[i] = new ModFileEntry
+                {
+                    RelativePath = rel,
+                    Sha256 = sha,
+                    Size = fi.Length,
+                    Side = side
+                };
+
+                int done = Interlocked.Increment(ref completed);
+                long totalBytes = Interlocked.Add(ref bytesHashed, fi.Length);
+                long elapsed = sw.ElapsedMilliseconds;
+                long prev = Volatile.Read(ref lastUiMs);
+                if (done == distinct.Count || (elapsed - prev >= 250 && Interlocked.CompareExchange(ref lastUiMs, elapsed, prev) == prev))
+                {
+                    progress?.Report(new ModInstallProgress(
+                        "Hashing existing files on disk...", done, distinct.Count, rel, totalBytes));
+                }
+            });
+        }, cancellationToken);
+
+        return await CommitAdoptedEntriesAsync(request, hashed, 0, "Adopted from disk", cancellationToken);
+    }
+
+    public static bool IsConfigLikePath(string canonicalRelativePath)
+    {
+        string norm = (canonicalRelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/');
+        if (norm.StartsWith("BepInEx/config/", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string fileName = Path.GetFileName(norm);
+        if (norm.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase) ||
+            norm.EndsWith(".ini", StringComparison.OrdinalIgnoreCase) ||
+            norm.EndsWith(".toml", StringComparison.OrdinalIgnoreCase) ||
+            norm.EndsWith(".yaml", StringComparison.OrdinalIgnoreCase) ||
+            norm.EndsWith(".yml", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (norm.StartsWith("BepInEx/", StringComparison.OrdinalIgnoreCase) &&
+            (norm.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ||
+             norm.EndsWith(".jsonc", StringComparison.OrdinalIgnoreCase) ||
+             norm.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        if (norm.StartsWith($"{ServerPathService.CanonicalServerDir}/user/mods/", StringComparison.OrdinalIgnoreCase) &&
+            (norm.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ||
+             norm.EndsWith(".jsonc", StringComparison.OrdinalIgnoreCase)) &&
+            (norm.Contains("/config/", StringComparison.OrdinalIgnoreCase) ||
+             norm.Contains("/configs/", StringComparison.OrdinalIgnoreCase) ||
+             fileName.Contains("config", StringComparison.OrdinalIgnoreCase) ||
+             fileName.Contains("settings", StringComparison.OrdinalIgnoreCase) ||
+             fileName.Contains("options", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private async Task<ModInstallResult> CommitAdoptedEntriesAsync(
+        ModInstallRequest request,
+        IReadOnlyList<ModFileEntry> entries,
+        int preservedConfigs,
+        string actionLabel,
+        CancellationToken cancellationToken)
+    {
+        await _opGate.WaitAsync(cancellationToken);
+        try
+        {
+            var snapshot = manifestStore.GetSnapshot();
+            EnsureNoOwnershipConflict(snapshot, request.ModId, entries.Select(f => f.RelativePath));
+
+            var newModEntry = new ModEntry
+            {
+                Name = request.Name.Trim(),
+                Tier = request.Tier,
+                SyncToHeadless = request.Tier == ModTiers.Enforced && request.SyncToHeadless,
+                Version = request.Version.Trim(),
+                ForgeId = request.ForgeId,
+                ForgeUrl = string.IsNullOrWhiteSpace(request.ForgeUrl) ? null : request.ForgeUrl.Trim(),
+                Description = request.Description.Trim(),
+                ConfigPolicy = request.ConfigPolicy,
+                UpdatedAt = DateTimeOffset.UtcNow,
+                Files = [.. entries.OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)]
+            };
+
+            await manifestStore.UpdateAsync(doc =>
+            {
+                doc.Mods[request.ModId] = newModEntry;
+                return doc;
+            }, cancellationToken);
+
+            var detailParts = new List<string>
+            {
+                $"{newModEntry.Files.Count} file(s)",
+                $"tier: {newModEntry.Tier}"
+            };
+            if (preservedConfigs > 0) detailParts.Add($"{preservedConfigs} config(s) preserved");
+
+            logger.LogInformation(
+                "EbiFetch: {Action} mod '{ModId}' ({Version}): {Files} file(s), {Preserved} config(s) preserved",
+                actionLabel, request.ModId, newModEntry.Version, newModEntry.Files.Count, preservedConfigs);
+
+            activityLog?.Record(
+                ActivityActions.Install,
+                request.ModId,
+                newModEntry.Name,
+                $"{actionLabel}: {newModEntry.Name} ({newModEntry.Version})",
+                string.Join(" · ", detailParts));
+
+            return new ModInstallResult(
+                request.ModId,
+                newModEntry,
+                newModEntry.Files.Count,
+                RemovedOrphanCount: 0,
+                DiscardedClutterCount: 0,
+                RestartRequired: false,
+                PreservedConfigCount: preservedConfigs);
+        }
+        finally
+        {
+            _opGate.Release();
+        }
+    }
+
+    private static string ComputeDiskFileSha256(string fullPath)
+    {
+        using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        return Convert.ToHexStringLower(SHA256.HashData(fs));
     }
 
     private static void ValidateRequest(ModInstallRequest request)
