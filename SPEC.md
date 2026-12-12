@@ -1,6 +1,8 @@
 # Project Specification: EbiFetch (SPT ModSync Server + Client)
 
-Build **EbiFetch**, a lightweight, deterministic mod synchronization system for Single Player Tarkov (SPT) / Fika, replacing legacy NarcoNet sync tooling. Prioritize simplicity, atomic state management, and zero configuration drift.
+Build **EbiFetch**, a lightweight, deterministic mod synchronization system for Single Player Tarkov (SPT) / Fika. Prioritize simplicity, atomic state management, and zero configuration drift.
+
+> **Inspiration:** EbiFetch is a ground-up implementation inspired by **Corter's ModSync** (the first practical SPT mod sync solution), **Bewa's ModGod** (a usable, full-featured web UI), and **NarcoNet** (carrying Corter's ModSync torch forward and introducing a practical pre-flight sync tool). EbiFetch blends the best ideas from each and wouldn't exist without them.
 
 ## Core Architecture & Guiding Principles
 - **Single Source of Truth:** Do NOT split server state across multiple JSON files. Maintain a single `manifest.json` on the server as the authoritative registry for all managed mods, their file trees, SHA-256 hashes, and deployment tiers.

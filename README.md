@@ -96,6 +96,15 @@ GOOS=windows GOARCH=amd64 go build -buildvcs=false -o ebifetch-ui.exe .
 
 </details>
 
+## Credits & Inspiration
+
+EbiFetch is a ground-up build inspired by the SPT mod-sync projects that came before it:
+- **Corter's ModSync** — for pioneering the first practical SPT mod sync solution.
+- **Bewa's ModGod** — for showing how usable a full-featured web management UI can be.
+- **NarcoNet** — for carrying Corter's ModSync torch forward and introducing a practical pre-flight sync tool.
+
+EbiFetch tries to blend the best ideas from each, and it wouldn't exist without them.
+
 ## License
 
-MIT
+[MIT](LICENSE)
