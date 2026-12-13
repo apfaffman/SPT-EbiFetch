@@ -111,6 +111,10 @@ EbiFetch is a ground-up build inspired by the SPT mod-sync projects that came be
 
 EbiFetch tries to blend the best ideas from each, and it wouldn't exist without them.
 
+## AI Disclosure
+
+I am not a software engineer—the code and documentation in this repository were written primarily with AI (LLM) tools. My role was defining the features and requirements, steering the design, and testing builds hands-on against live SPT and Fika servers, clients, and headless setups.
+
 ## License
 
 [MIT](LICENSE)
