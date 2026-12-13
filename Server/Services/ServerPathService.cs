@@ -23,6 +23,7 @@ public sealed class ServerPathService
     public string PendingDeleteRoot => Path.Combine(DataDir, "pending-delete");
     public string LogsRoot => Path.Combine(DataDir, "logs");
     public string ActivityLogPath => Path.Combine(DataDir, "activity.jsonl");
+    public string ClientPluginBundlePath => Path.Combine(ModFolder, "client", "EbiFetch.dll");
 
     public ServerPathService(ILogger<ServerPathService> logger)
         : this(DetectLayout(TryGetAssemblyDirectory(), Directory.GetCurrentDirectory()))

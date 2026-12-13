@@ -47,6 +47,9 @@ public sealed record ManifestDocument
     public DateTimeOffset UpdatedAt { get; init; } = DateTimeOffset.UtcNow;
     public bool StrictPruning { get; init; }
     public bool SyncServerModsToClients { get; init; }
+    public bool AutoSyncClientPlugin { get; init; } = true;
+    public bool ClientLogUploadsEnabled { get; init; }
+    public string? LogUploadToken { get; init; }
     public string? DisplayTimeZone { get; init; }
     public Dictionary<string, ModEntry> Mods { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -87,6 +90,8 @@ public sealed record ServerConfigExport
     public DateTimeOffset ExportedAt { get; init; } = DateTimeOffset.UtcNow;
     public bool StrictPruning { get; init; }
     public bool SyncServerModsToClients { get; init; }
+    public bool? AutoSyncClientPlugin { get; init; }
+    public bool? ClientLogUploadsEnabled { get; init; }
     public string? DisplayTimeZone { get; init; }
     public List<ExportedModEntry> Mods { get; init; } = [];
 
@@ -96,6 +101,8 @@ public sealed record ServerConfigExport
         ExportedAt = DateTimeOffset.UtcNow,
         StrictPruning = manifest.StrictPruning,
         SyncServerModsToClients = manifest.SyncServerModsToClients,
+        AutoSyncClientPlugin = manifest.AutoSyncClientPlugin,
+        ClientLogUploadsEnabled = manifest.ClientLogUploadsEnabled,
         DisplayTimeZone = manifest.DisplayTimeZone,
         Mods = manifest.Mods
             .OrderBy(kv => kv.Key.StartsWith("addon-", StringComparison.OrdinalIgnoreCase) ? 1 : 0)

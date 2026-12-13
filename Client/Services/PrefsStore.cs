@@ -43,6 +43,7 @@ public sealed class PrefsStore
                 var prefs = JsonConvert.DeserializeObject<ClientPrefs>(json) ?? new ClientPrefs();
                 prefs.ServerUrl ??= string.Empty;
                 prefs.ProfileId ??= string.Empty;
+                prefs.UploadToken ??= string.Empty;
                 prefs.EnabledOptionalMods = NormalizeDistinct(prefs.EnabledOptionalMods);
                 return prefs;
             }
@@ -62,6 +63,7 @@ public sealed class PrefsStore
                 ServerUrl = (prefs.ServerUrl ?? string.Empty).Trim().TrimEnd('/'),
                 ProfileId = (prefs.ProfileId ?? string.Empty).Trim(),
                 UploadLogs = prefs.UploadLogs,
+                UploadToken = (prefs.UploadToken ?? string.Empty).Trim(),
                 EnabledOptionalMods = NormalizeDistinct(prefs.EnabledOptionalMods)
             };
 

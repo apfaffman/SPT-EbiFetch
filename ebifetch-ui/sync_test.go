@@ -391,9 +391,11 @@ func TestLauncherDefaultsAndUploadLogsEndpoint(t *testing.T) {
 	}
 
 	var gotPath string
+	var gotToken string
 	var gotFiles []string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
+		gotToken = r.Header.Get("X-EbiFetch-Token")
 		mr, err := r.MultipartReader()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -416,8 +418,9 @@ func TestLauncherDefaultsAndUploadLogsEndpoint(t *testing.T) {
 	app := &AppServer{sptRoot: sptRoot, store: store, engine: engine}
 
 	reqBody, _ := json.Marshal(ClientPrefs{
-		ServerUrl: ts.URL,
-		ProfileId: defaults.ProfileId,
+		ServerUrl:   ts.URL,
+		ProfileId:   defaults.ProfileId,
+		UploadToken: "shared-upload-secret",
 	})
 	rec := httptest.NewRecorder()
 	app.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/upload-logs", bytes.NewReader(reqBody)))
@@ -427,6 +430,12 @@ func TestLauncherDefaultsAndUploadLogsEndpoint(t *testing.T) {
 	if gotPath != "/ebifetch/api/logs/670000000000000000000001" {
 		t.Fatalf("unexpected upload path: %q", gotPath)
 	}
+	if gotToken != "shared-upload-secret" {
+		t.Fatalf("expected X-EbiFetch-Token header to be forwarded, got %q", gotToken)
+	}
+	if saved, err := store.LoadPrefs(); err != nil || saved.UploadToken != "shared-upload-secret" {
+		t.Fatalf("expected uploadToken persisted in prefs, got %+v err=%v", saved, err)
+	}
 	if len(gotFiles) != 3 {
 		t.Fatalf("expected 3 uploaded logs (LogOutput, Player, Player-prev), got %v", gotFiles)
 	}
@@ -435,10 +444,14 @@ func TestLauncherDefaultsAndUploadLogsEndpoint(t *testing.T) {
 func TestSyncEngine_HeadlessAutoDetectSyncsOnlyHeadlessEnforced(t *testing.T) {
 	sptRoot := t.TempDir()
 	fikaPath := filepath.Join(sptRoot, "BepInEx", "plugins", "Fika", "Fika.Headless.dll")
+	fikaCorePath := filepath.Join(sptRoot, "BepInEx", "plugins", "Fika", "Fika.Core.dll")
 	if err := os.MkdirAll(filepath.Dir(fikaPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(fikaPath, []byte("fika-headless"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fikaCorePath, []byte("fika-core"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -497,6 +510,9 @@ func TestSyncEngine_HeadlessAutoDetectSyncsOnlyHeadlessEnforced(t *testing.T) {
 	}
 	if _, err := os.Stat(fikaPath); err != nil {
 		t.Fatalf("expected Fika.Headless.dll to be protected: %v", err)
+	}
+	if _, err := os.Stat(fikaCorePath); err != nil {
+		t.Fatalf("expected Fika.Core.dll to be protected on headless: %v", err)
 	}
 }
 

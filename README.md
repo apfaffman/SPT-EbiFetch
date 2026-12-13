@@ -6,43 +6,41 @@ EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins
 
 ### Server (`SPT_Runtime/user/mods/EbiFetch`)
 - **Web Mod Manager (`/ebifetch`):** Manage mods directly inside SPT's `:6969` Server Information Center (SIC) using your existing admin login.
-- **Forge & Archive Installs:** Install mods and addons straight from `sp-mod.com` by URL or ID, or upload `.zip` / `.7z` archives directly—fast native 7-Zip (`7zzs` / `7za.exe`) is bundled for multi-GB packs.
+- **Forge, Archive & Existing-Disk Installs:** Install mods and addons straight from `sp-mod.com` by URL or ID, upload `.zip` / `.7z` archives (with fast bundled native 7-Zip `7zzs` / `7za.exe`), or use **Scan Disk** to adopt mods already installed on your server without re-downloading.
 - **One-Click Updates & Clean Removal:** Batch-check Forge for updates, upgrade mods with automatic orphan cleanup, and delete mods cleanly with a **Server Restart Required** banner when server files change.
 - **Per-Mod Sync Rules:** Mark mods as **enforced** or **optional**, choose which enforced mods sync to **Fika headless** hosts, and pick whether configs are seeded once (`seed_if_missing`) or overwritten.
-- **Activity Log & Client Logs:** Review recent installs, updates, deletions, and option changes in **Activity Log**, and view or download players' uploaded `LogOutput` / `Player` logs in **Client Logs**.
-- **Backup & Restore:** Export your mod list and server sync options to JSON, then restore or migrate to a new server with one click.
+- **Activity Log & Opt-In Client Logs:** Review recent server changes in **Activity Log** (with configurable local display timezone) and optionally enable **Client Log Uploads** (off by default, with an optional Upload Token, 2 MiB compressed cap, and rate limiting).
+- **Backup, Restore & Disk Reconciliation:** Export your mod list, file hashes, and server options to JSON; importing onto an existing server automatically adopts matching mods from disk and preserves existing server configs.
 
 ### Client (`BepInEx/plugins/EbiFetch.dll`)
 - **Automatic Startup Sync:** Downloads required mods and your selected optional mods on launch, verifies file integrity, and prompts for a restart only when `.dll` / patcher files change.
 - **Safe Cleanup:** Removes mods you opt out of without touching your own unmanaged mods (optional **Strict Client Pruning** can be toggled on the server).
 - **In-Game `F12` Menu:** Toggle optional mods, enable automatic log uploads, or click **Upload Logs Now** directly from BepInEx's `F12` menu.
-- **Fika Headless Aware:** Automatically detects `Fika.Headless.dll` and syncs only mods flagged for headless hosts.
-- **Pre-Flight Helper (`ebifetch-ui`):** Optional standalone app you can drop in your SPT folder to browse optional mods, sync large packs, and upload logs from a local browser window before launching the game—sharing the exact same settings as `F12`.
+- **Fika Headless Aware:** Automatically detects `Fika.Headless.dll`, syncs only headless-flagged mods, protects `Fika.Core.dll` from Strict Pruning, and exits cleanly after DLL updates so Docker/systemd restarts automatically.
+- **Single-File Pre-Flight Helper (`ebifetch-ui`):** Standalone portable app (Windows & Linux, zero prerequisites) you drop in your SPT folder to browse optional mods, pre-stage large packs, and bootstrap `BepInEx/plugins/EbiFetch.dll` directly from the server—sharing the exact same settings as `F12`.
 
 ---
 
 ## Installation
 
-### Server & Client
-1. Extract `EbiFetch.zip` into your SPT root folder:
-   - Server files go to `SPT_Runtime/user/mods/EbiFetch/`.
-   - Client plugin goes to `BepInEx/plugins/EbiFetch.dll`.
-2. *(Optional)* Edit `SPT_Runtime/user/mods/EbiFetch/config.json` if you want to set an `uploadToken` for client log uploads (leave blank for LAN/Tailscale).
-3. Start the SPT server.
+### Server
+1. Extract `EbiFetch-v*.zip` into your SPT server root so server files land in `SPT_Runtime/user/mods/EbiFetch/` (includes bundled `client/EbiFetch.dll` and 7-Zip tools).
+2. Start the SPT server.
 
-### Pre-Flight Helper (`ebifetch-ui`)
-1. Copy `ebifetch-ui` (Linux) or `ebifetch-ui.exe` (Windows) into your SPT root folder (next to `EscapeFromTarkov.exe` and `BepInEx/`).
-2. Double-click `ebifetch-ui.exe` on Windows or run `./ebifetch-ui` on Linux.
+### Players (Two Ways)
+- **Easiest (1 file):** Drop `ebifetch-ui.exe` (Windows) or `ebifetch-ui` (Linux) into your SPT root folder (next to `EscapeFromTarkov.exe` and `BepInEx/`) and run it. Enter the server URL and click **Save & Sync Now** — it automatically pulls `BepInEx/plugins/EbiFetch.dll` and all server mods.
+  - *Windows note:* `ebifetch-ui.exe` is unsigned, so Windows SmartScreen may ask you to click **More info → Run anyway** on first launch. Close EFT before running it.
+- **Manual plugin install:** Copy `BepInEx/plugins/EbiFetch.dll` from the release zip into your SPT `BepInEx/plugins/` folder and launch SPT.
 
 ---
 
 ## Using the SIC Server UI
 
 1. Open `https://<server-ip>:6969`, sign in as an admin, and click the **EbiFetch** card.
-2. **Install Mods:** Go to **Install Mod** to look up a `sp-mod.com` mod or addon URL/ID, or upload a `.zip` / `.7z` archive.
+2. **Install or Adopt Mods:** Go to **Install Mod** to install from `sp-mod.com`, upload a `.zip` / `.7z` archive, or click **Scan Disk** to adopt existing unmanaged mods already on your server.
 3. **Manage Mods:** On **Installed Mods**, set each mod's **Sync Type** (`enforced` / `optional`), **Headless** checkbox, and **Config Policy**, click **Files** to inspect tracked paths, or click **Check Forge Updates** to update mods inline.
-4. **Logs & Activity:** Check **Activity Log** for recent server changes and **Client Logs** to inspect or download player logs by profile.
-5. **Options & Backups:** Open **Options** to toggle **Strict Client Pruning** or **Sync Server Mods to Clients**, or to export/import your server configuration.
+4. **Logs & Activity:** Check **Activity Log** for recent server changes and **Client Logs** to inspect or download player logs by profile (once enabled in **Options**).
+5. **Options & Backups:** Open **Options** to configure **Strict Client Pruning**, **Sync Server Mods to Clients**, **Auto-Sync EbiFetch Client Plugin**, **Client Log Uploads** (off by default, with optional Upload Token), **Display Timezone**, and **Backup & Restore**.
 
 ---
 

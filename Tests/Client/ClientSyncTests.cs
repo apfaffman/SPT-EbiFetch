@@ -49,7 +49,15 @@ public sealed class ClientSyncTests : IDisposable
         var loaded = _prefsStore.LoadPrefs();
         Assert.Equal("670000000000000000000001", loaded.ProfileId);
         Assert.True(loaded.UploadLogs);
+        Assert.Equal(string.Empty, loaded.UploadToken);
         Assert.Equal(["opt-a", "opt-b"], loaded.EnabledOptionalMods);
+
+        // Non-empty uploadToken persists and round-trips cleanly
+        loaded.UploadToken = "  my-upload-token  ";
+        _prefsStore.SavePrefs(loaded);
+        var rawWithToken = JObject.Parse(File.ReadAllText(_prefsStore.PrefsPath));
+        Assert.Equal("my-upload-token", (string?)rawWithToken["uploadToken"]);
+        Assert.Equal("my-upload-token", _prefsStore.LoadPrefs().UploadToken);
     }
 
     [Fact]
@@ -246,8 +254,10 @@ public sealed class ClientSyncTests : IDisposable
     public async Task SyncEngine_HeadlessMode_SyncsOnlyHeadlessTaggedEnforcedModsAndProtectsFikaHeadless()
     {
         string fikaHeadless = Path.Combine(_tempRoot, "BepInEx", "plugins", "Fika", "Fika.Headless.dll");
+        string fikaCore = Path.Combine(_tempRoot, "BepInEx", "plugins", "Fika", "Fika.Core.dll");
         Directory.CreateDirectory(Path.GetDirectoryName(fikaHeadless)!);
         await File.WriteAllTextAsync(fikaHeadless, "fika-headless");
+        await File.WriteAllTextAsync(fikaCore, "fika-core");
 
         byte[] sharedBytes = Encoding.UTF8.GetBytes("sain-shared");
         byte[] uiOnlyBytes = Encoding.UTF8.GetBytes("ui-only");
@@ -305,6 +315,7 @@ public sealed class ClientSyncTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "UIFixes.dll")));
         Assert.False(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "OptFX.dll")));
         Assert.True(File.Exists(fikaHeadless));
+        Assert.True(File.Exists(fikaCore));
     }
 
     [Fact]

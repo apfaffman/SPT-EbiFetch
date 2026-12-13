@@ -21,6 +21,7 @@ type ClientPrefs struct {
 	ServerUrl           string   `json:"serverUrl"`
 	ProfileId           string   `json:"profileId"`
 	UploadLogs          bool     `json:"uploadLogs"`
+	UploadToken         string   `json:"uploadToken,omitempty"`
 	EnabledOptionalMods []string `json:"enabledOptionalMods"`
 }
 
@@ -63,6 +64,7 @@ func (s *StateStore) LoadPrefs() (ClientPrefs, error) {
 	}
 	p.ServerUrl = strings.TrimRight(strings.TrimSpace(p.ServerUrl), "/")
 	p.ProfileId = strings.TrimSpace(p.ProfileId)
+	p.UploadToken = strings.TrimSpace(p.UploadToken)
 	p.EnabledOptionalMods = normalizeDistinct(p.EnabledOptionalMods)
 	return p, nil
 }
@@ -75,6 +77,7 @@ func (s *StateStore) SavePrefs(p ClientPrefs) error {
 		ServerUrl:           strings.TrimRight(strings.TrimSpace(p.ServerUrl), "/"),
 		ProfileId:           strings.TrimSpace(p.ProfileId),
 		UploadLogs:          p.UploadLogs,
+		UploadToken:         strings.TrimSpace(p.UploadToken),
 		EnabledOptionalMods: normalizeDistinct(p.EnabledOptionalMods),
 	}
 	return writeJSONAtomically(s.PrefsPath(), clean)

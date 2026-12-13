@@ -605,7 +605,7 @@ func (e *SyncEngine) findUnmanagedRemovals(manifest ManifestDocument, desired ma
 			if !isAllowedClientRelPath(norm, false) {
 				return nil
 			}
-			if _, ok := desired[lower]; ok || isProtectedStrictPath(norm) {
+			if _, ok := desired[lower]; ok || isProtectedStrictPath(norm, e.isHeadless) {
 				return nil
 			}
 			if colocated {
@@ -656,13 +656,14 @@ func topModDir(norm string) string {
 	return ""
 }
 
-func isProtectedStrictPath(norm string) bool {
+func isProtectedStrictPath(norm string, isHeadless bool) bool {
 	lower := strings.ToLower(norm)
 	return lower == strings.ToLower(selfPluginRelPath) ||
 		strings.HasPrefix(lower, "bepinex/plugins/spt/") ||
 		lower == "bepinex/patchers/spt-prepatch.dll" ||
 		strings.HasPrefix(lower, "bepinex/plugins/fika/fika.headless") ||
 		strings.HasPrefix(lower, "bepinex/plugins/fika/license-headless") ||
+		(isHeadless && strings.HasPrefix(lower, "bepinex/plugins/fika/fika.core")) ||
 		strings.HasSuffix(lower, ".ebifetch-old") ||
 		strings.HasSuffix(lower, ".ebifetch.part")
 }

@@ -17,7 +17,7 @@ using UnityEngine;
 
 namespace PFAFFO.EbiFetch;
 
-[BepInPlugin("PFAFFO.EbiFetch", "EbiFetch", "1.0.3")]
+[BepInPlugin("PFAFFO.EbiFetch", "EbiFetch", "1.1.0")]
 public sealed class Plugin : BaseUnityPlugin
 {
     private const string OptionalModsCategory = "EbiFetch - Optional Mods";
@@ -129,11 +129,26 @@ public sealed class Plugin : BaseUnityPlugin
         _uploadTokenEntry = Config.Bind(
             "General",
             "Upload Token",
-            string.Empty,
+            prefs.UploadToken,
             new ConfigDescription(
-                "Optional shared secret matching the server's config.json uploadToken (leave blank for LAN/Tailscale).",
+                "Optional shared secret matching the server's Upload Token (leave blank if not required by server).",
                 null,
                 new ConfigurationManagerAttributes { IsAdvanced = true, Order = 1 }));
+
+        _suppressConfigEvents = true;
+        _uploadTokenEntry.Value = prefs.UploadToken;
+        _suppressConfigEvents = false;
+
+        _uploadTokenEntry.SettingChanged += (_, _) =>
+        {
+            if (_suppressConfigEvents) return;
+            ClientPrefs current = _prefsStore.LoadPrefs();
+            current.UploadToken = (_uploadTokenEntry.Value ?? string.Empty).Trim();
+            _prefsStore.SavePrefs(current);
+            NotifyUser(string.IsNullOrEmpty(current.UploadToken)
+                ? "EbiFetch: Upload token cleared (saved to ebifetch-prefs.json)."
+                : "EbiFetch: Upload token saved to ebifetch-prefs.json.");
+        };
     }
 
     private IEnumerator RunStartupSyncCoroutine()
@@ -200,7 +215,18 @@ public sealed class Plugin : BaseUnityPlugin
         {
             Logger.LogWarning(
                 $"EbiFetch modified {result.RestartTriggerFiles.Count} DLL/patcher file(s). Please exit and restart SPT.");
-            if (!isHeadless)
+            if (isHeadless)
+            {
+                if (result.Added + result.Updated + result.Removed > 0)
+                {
+                    Logger.LogWarning(
+                        "EbiFetch: Headless host updated DLL/patcher files — exiting cleanly so Docker/systemd can restart with the updated mods.");
+                    LogUploader.SnapshotLogOutput(BepInEx.Paths.BepInExRootPath);
+                    Application.Quit();
+                    yield break;
+                }
+            }
+            else
             {
                 _overlay.RestartSummary =
                     $"Changes: +{result.Added} added, ~{result.Updated} updated, -{result.Removed} removed.";
@@ -316,7 +342,7 @@ public sealed class Plugin : BaseUnityPlugin
     {
         string serverUrl = prefs.ServerUrl;
         string profileId = prefs.ProfileId;
-        string token = _uploadTokenEntry.Value;
+        string token = !string.IsNullOrWhiteSpace(prefs.UploadToken) ? prefs.UploadToken : _uploadTokenEntry.Value;
         string sptRoot = BepInEx.Paths.GameRootPath;
         string bepInExRoot = BepInEx.Paths.BepInExRootPath;
         string consoleLogPath = Application.consoleLogPath;

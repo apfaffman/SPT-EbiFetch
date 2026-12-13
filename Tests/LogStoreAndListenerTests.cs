@@ -136,21 +136,106 @@ public sealed class LogStoreAndListenerTests : IDisposable
         await listener.HandleAsync(MongoId.Empty(), serverFileCtx);
         Assert.Equal(StatusCodes.Status404NotFound, serverFileCtx.Response.StatusCode);
 
+        // POST /ebifetch/api/logs/{profileId} is disabled by default -> 403
+        var disabledLogCtx = CreateMultipartLogContext("/ebifetch/api/logs/670000000000000000000001", token: "secret-token");
+        await listener.HandleAsync(MongoId.Empty(), disabledLogCtx);
+        Assert.Equal(StatusCodes.Status403Forbidden, disabledLogCtx.Response.StatusCode);
+
+        // Enable client log uploads and set a manifest-level token (overrides config.UploadToken)
+        await _manifestStore.SetClientLogUploadsEnabledAsync(true);
+        await _manifestStore.SetLogUploadTokenAsync("manifest-secret");
+
+        // Manifest endpoint must NEVER leak LogUploadToken
+        var manifestAfterTokenCtx = CreateContext("GET", "/ebifetch/api/manifest");
+        await listener.HandleAsync(MongoId.Empty(), manifestAfterTokenCtx);
+        string manifestAfterTokenJson = ReadResponseBody(manifestAfterTokenCtx);
+        Assert.DoesNotContain("manifest-secret", manifestAfterTokenJson, StringComparison.Ordinal);
+
         // POST /ebifetch/api/logs/{profileId} without token -> 401
         var noTokenCtx = CreateMultipartLogContext("/ebifetch/api/logs/670000000000000000000001", token: null);
         await listener.HandleAsync(MongoId.Empty(), noTokenCtx);
         Assert.Equal(StatusCodes.Status401Unauthorized, noTokenCtx.Response.StatusCode);
 
         // POST /ebifetch/api/logs/{unknown} with valid token -> 403
-        var badProfileCtx = CreateMultipartLogContext("/ebifetch/api/logs/670000000000000000000999", token: "secret-token");
+        var badProfileCtx = CreateMultipartLogContext("/ebifetch/api/logs/670000000000000000000999", token: "manifest-secret");
         await listener.HandleAsync(MongoId.Empty(), badProfileCtx);
         Assert.Equal(StatusCodes.Status403Forbidden, badProfileCtx.Response.StatusCode);
 
         // POST /ebifetch/api/logs/{valid} with valid token -> 200 & saved
-        var okLogCtx = CreateMultipartLogContext("/ebifetch/api/logs/670000000000000000000001", token: "secret-token");
+        var okLogCtx = CreateMultipartLogContext("/ebifetch/api/logs/670000000000000000000001", token: "manifest-secret");
         await listener.HandleAsync(MongoId.Empty(), okLogCtx);
         Assert.Equal(StatusCodes.Status200OK, okLogCtx.Response.StatusCode);
         Assert.Single(logStore.ListBatches("670000000000000000000001"));
+
+        // POST exceeding 2 MiB compressed request cap -> 413 Payload Too Large
+        var oversizedCtx = CreateMultipartLogContext("/ebifetch/api/logs/670000000000000000000001", token: "manifest-secret");
+        oversizedCtx.Request.ContentLength = (2 * 1024 * 1024) + 1;
+        await listener.HandleAsync(MongoId.Empty(), oversizedCtx);
+        Assert.Equal(StatusCodes.Status413PayloadTooLarge, oversizedCtx.Response.StatusCode);
+
+        // Rate limit: 6 uploads/min per IP+profile (2 slots already used above -> 4 more succeed, 7th returns 429)
+        for (int i = 0; i < 4; i++)
+        {
+            var slotCtx = CreateMultipartLogContext("/ebifetch/api/logs/670000000000000000000001", token: "manifest-secret");
+            await listener.HandleAsync(MongoId.Empty(), slotCtx);
+            Assert.Equal(StatusCodes.Status200OK, slotCtx.Response.StatusCode);
+        }
+
+        var rateLimitedCtx = CreateMultipartLogContext("/ebifetch/api/logs/670000000000000000000001", token: "manifest-secret");
+        await listener.HandleAsync(MongoId.Empty(), rateLimitedCtx);
+        Assert.Equal(StatusCodes.Status429TooManyRequests, rateLimitedCtx.Response.StatusCode);
+        Assert.Equal("60", rateLimitedCtx.Response.Headers["Retry-After"].ToString());
+    }
+
+    [Fact]
+    public async Task HttpListener_AutoSyncsBundledClientPlugin_WhenEnabledAndHidesWhenDisabled()
+    {
+        await _manifestStore.LoadAsync();
+
+        Directory.CreateDirectory(Path.GetDirectoryName(_paths.ClientPluginBundlePath)!);
+        await File.WriteAllTextAsync(_paths.ClientPluginBundlePath, "bundled-client-dll-bytes");
+
+        var config = new ServerConfigService(new ServerConfig());
+        var logStore = new LogStoreService(_paths, config, NullLogger<LogStoreService>.Instance);
+        var listener = new EbiFetchHttpListener(
+            _paths,
+            _manifestStore,
+            logStore,
+            config,
+            _ => true,
+            () => "4.1.6",
+            NullLogger<EbiFetchHttpListener>.Instance);
+
+        // Enabled by default: manifest advertises virtual ebifetch-client & file endpoint serves it
+        var manifestCtx = CreateContext("GET", "/ebifetch/api/manifest");
+        await listener.HandleAsync(MongoId.Empty(), manifestCtx);
+        var parsed = JsonSerializer.Deserialize<ManifestDocument>(ReadResponseBody(manifestCtx), ManifestDocument.JsonOptions)!;
+        Assert.True(parsed.AutoSyncClientPlugin);
+        Assert.True(parsed.Mods.TryGetValue(EbiFetchHttpListener.VirtualClientPluginModId, out var clientMod));
+        Assert.Equal(ModTiers.Enforced, clientMod!.Tier);
+        Assert.True(clientMod.SyncToHeadless);
+        Assert.Single(clientMod.Files);
+        Assert.Equal(EbiFetchHttpListener.ClientPluginRelativePath, clientMod.Files[0].RelativePath);
+
+        // Manifest on disk does NOT persist the virtual entry
+        Assert.False(_manifestStore.GetSnapshot().Mods.ContainsKey(EbiFetchHttpListener.VirtualClientPluginModId));
+
+        var fileCtx = CreateContext("GET", "/ebifetch/api/files/BepInEx/plugins/EbiFetch.dll");
+        await listener.HandleAsync(MongoId.Empty(), fileCtx);
+        Assert.Equal(StatusCodes.Status200OK, fileCtx.Response.StatusCode);
+        Assert.Equal("bundled-client-dll-bytes", ReadResponseBody(fileCtx));
+
+        // Disable AutoSyncClientPlugin -> removed from manifest and file download returns 404
+        await _manifestStore.SetAutoSyncClientPluginAsync(false);
+
+        var disabledManifestCtx = CreateContext("GET", "/ebifetch/api/manifest");
+        await listener.HandleAsync(MongoId.Empty(), disabledManifestCtx);
+        var disabledParsed = JsonSerializer.Deserialize<ManifestDocument>(ReadResponseBody(disabledManifestCtx), ManifestDocument.JsonOptions)!;
+        Assert.False(disabledParsed.Mods.ContainsKey(EbiFetchHttpListener.VirtualClientPluginModId));
+
+        var disabledFileCtx = CreateContext("GET", "/ebifetch/api/files/BepInEx/plugins/EbiFetch.dll");
+        await listener.HandleAsync(MongoId.Empty(), disabledFileCtx);
+        Assert.Equal(StatusCodes.Status404NotFound, disabledFileCtx.Response.StatusCode);
     }
 
     private static DefaultHttpContext CreateContext(string method, string path)

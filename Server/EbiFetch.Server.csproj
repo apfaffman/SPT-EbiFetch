@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <OutputType>Library</OutputType>
-    <Version>1.0.3</Version>
+    <Version>1.1.0</Version>
     <NoDefaultLaunchSettingsFile>true</NoDefaultLaunchSettingsFile>
     <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
@@ -82,6 +82,9 @@
     <MakeDir Directories="$(ModPackageDir)" />
     <Copy SourceFiles="@(ServerBundleFiles)" DestinationFolder="$(ModPackageDir)" />
     <Copy SourceFiles="@(ServerToolFiles)" DestinationFiles="@(ServerToolFiles->'$(ModPackageDir)\tools\%(RecursiveDir)%(Filename)%(Extension)')" />
+
+    <MakeDir Directories="$(ModPackageDir)\client" />
+    <Copy SourceFiles="$(ProjectDir)..\Client\bin\$(Configuration)\netstandard2.1\$(AssemblyName).dll" DestinationFolder="$(ModPackageDir)\client" />
 
     <MakeDir Directories="$(TempPackageDir)\BepInEx\plugins" />
     <Copy SourceFiles="$(ProjectDir)..\Client\bin\$(Configuration)\netstandard2.1\$(AssemblyName).dll" DestinationFolder="$(TempPackageDir)\BepInEx\plugins" />

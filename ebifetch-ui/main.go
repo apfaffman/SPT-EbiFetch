@@ -277,7 +277,7 @@ func (a *AppServer) handleSync(w http.ResponseWriter, r *http.Request) {
 	}
 	if prefs.UploadLogs && strings.TrimSpace(prefs.ProfileId) != "" {
 		send(SyncEvent{Type: "progress", Phase: "Uploading client logs..."})
-		uploaded, logErr := a.engine.UploadLogs(r.Context(), prefs, "")
+		uploaded, logErr := a.engine.UploadLogs(r.Context(), prefs, prefs.UploadToken)
 		if logErr != nil {
 			res.LogUploadErr = logErr.Error()
 		} else {
@@ -303,7 +303,7 @@ func (a *AppServer) handleUploadLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	uploaded, err := a.engine.UploadLogs(r.Context(), prefs, "")
+	uploaded, err := a.engine.UploadLogs(r.Context(), prefs, prefs.UploadToken)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return

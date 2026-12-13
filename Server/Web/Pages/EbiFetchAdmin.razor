@@ -1260,6 +1260,77 @@
                                         Off by default. When enabled, clients also download <code>SPT_Runtime/user/mods</code> files for their
                                         active mods (useful for mirroring a server's modpack to standalone/offline client installs).
                                     </MudText>
+
+                                    <MudDivider Class="my-2" />
+
+                                    <MudSwitch T="bool"
+                                               Value="@_manifest.AutoSyncClientPlugin"
+                                               ValueChanged="ToggleAutoSyncClientPluginAsync"
+                                               Color="Color.Success"
+                                               Disabled="@_isBusy"
+                                               Label="Auto-Sync EbiFetch Client Plugin (BepInEx/plugins/EbiFetch.dll)" />
+                                    <MudText Typo="Typo.body2" Color="Color.Secondary">
+                                        On by default. Serves the bundled <code>EbiFetch.dll</code> client plugin automatically to players and
+                                        headless hosts so friends only need <code>ebifetch-ui</code> to bootstrap everything and stay up to date.
+                                    </MudText>
+                                </MudStack>
+                            </MudCardContent>
+                        </MudCard>
+
+                        <MudCard Elevation="0" Class="spt-card">
+                            <MudCardHeader>
+                                <CardHeaderContent>
+                                    <MudText Typo="Typo.h6">Client Log Uploads</MudText>
+                                </CardHeaderContent>
+                            </MudCardHeader>
+                            <MudCardContent>
+                                <MudStack Spacing="2">
+                                    <MudSwitch T="bool"
+                                               Value="@_manifest.ClientLogUploadsEnabled"
+                                               ValueChanged="ToggleClientLogUploadsAsync"
+                                               Color="Color.Primary"
+                                               Disabled="@_isBusy"
+                                               Label="Enable Client Log Uploads (POST /ebifetch/api/logs/{profileId})" />
+                                    <MudText Typo="Typo.body2" Color="Color.Secondary">
+                                        Off by default for public-server safety. When enabled, players with a valid SPT profile ID can upload
+                                        gzipped client logs (2 MiB max compressed request, 6/min rate limit, latest 5 batches retained per profile).
+                                    </MudText>
+
+                                    <MudGrid Spacing="2" Class="mt-1">
+                                        <MudItem xs="12" md="6">
+                                            <MudTextField @bind-Value="_logUploadTokenInput"
+                                                          Label="Upload Token (optional shared secret)"
+                                                          Placeholder="Leave blank to allow valid SPT profile IDs without a token"
+                                                          Variant="Variant.Outlined"
+                                                          Margin="Margin.Dense"
+                                                          Disabled="@(_isBusy || !_manifest.ClientLogUploadsEnabled)" />
+                                        </MudItem>
+                                        <MudItem xs="12" md="6" Class="d-flex align-center gap-2">
+                                            <MudButton Variant="Variant.Outlined"
+                                                       Color="Color.Primary"
+                                                       StartIcon="@Icons.Material.Filled.VpnKey"
+                                                       Disabled="@(_isBusy || !_manifest.ClientLogUploadsEnabled)"
+                                                       OnClick="UseLogUploadTokenAsync">
+                                                Use Token
+                                            </MudButton>
+                                            <MudButton Variant="Variant.Text"
+                                                       Color="Color.Default"
+                                                       Disabled="@(_isBusy || !_manifest.ClientLogUploadsEnabled || string.IsNullOrEmpty(_manifest.LogUploadToken))"
+                                                       OnClick="ClearLogUploadTokenAsync">
+                                                Clear Token
+                                            </MudButton>
+                                        </MudItem>
+                                    </MudGrid>
+                                    <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                        @if (!string.IsNullOrEmpty(_manifest.LogUploadToken))
+                                        {
+                                            <span><strong>Token active:</strong> Share this token with players to enter in <code>F12</code> or <code>ebifetch-ui</code>. Click <strong>Use Token</strong> again to rotate, or <strong>Clear Token</strong> to allow tokenless uploads.</span>
+                                        }
+                                        else
+                                        {
+                                            <span>Optional. Click <strong>Use Token</strong> to generate a random token (or type your own first), or leave blank to allow any valid SPT profile ID.</span>
+                                        }
+                                    </MudText>
                                 </MudStack>
                             </MudCardContent>
                         </MudCard>
@@ -1470,6 +1541,7 @@
     private string _sptVersion = string.Empty;
     private TimeZoneInfo _displayTimeZone = TimeZoneInfo.Utc;
     private TimeZoneOption? _selectedTimeZoneOption;
+    private string _logUploadTokenInput = string.Empty;
     private string _modFilter = string.Empty;
     private string? _expandedModId;
     private string _fileFilter = string.Empty;
@@ -1653,6 +1725,7 @@
     private void ReloadAll()
     {
         _manifest = ManifestStore.GetSnapshot();
+        _logUploadTokenInput = _manifest.LogUploadToken ?? string.Empty;
         SyncDisplayTimeZone();
         RefreshLogs();
         RefreshActivityLog();
@@ -1817,6 +1890,61 @@
                     ? "Server mod syncing (SPT_Runtime/user/mods) to clients enabled."
                     : "Server mod syncing to clients disabled.",
                 Severity.Success);
+        });
+    }
+
+    private async Task ToggleAutoSyncClientPluginAsync(bool enabled)
+    {
+        await RunBusyAsync("Updating sync options...", async () =>
+        {
+            _manifest = await ManifestStore.SetAutoSyncClientPluginAsync(enabled);
+            Notify(
+                enabled
+                    ? "Auto-sync of EbiFetch client plugin enabled."
+                    : "Auto-sync of EbiFetch client plugin disabled.",
+                Severity.Success);
+        });
+    }
+
+    private async Task ToggleClientLogUploadsAsync(bool enabled)
+    {
+        await RunBusyAsync("Updating log upload options...", async () =>
+        {
+            _manifest = await ManifestStore.SetClientLogUploadsEnabledAsync(enabled);
+            Notify(
+                enabled
+                    ? "Client log uploads enabled."
+                    : "Client log uploads disabled.",
+                Severity.Success);
+        });
+    }
+
+    private async Task UseLogUploadTokenAsync()
+    {
+        string trimmed = _logUploadTokenInput.Trim();
+        bool generate = string.IsNullOrEmpty(trimmed) ||
+                        string.Equals(trimmed, _manifest.LogUploadToken, StringComparison.Ordinal);
+        string nextToken = generate
+            ? Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12)).ToLowerInvariant()
+            : trimmed;
+
+        await RunBusyAsync("Updating upload token...", async () =>
+        {
+            _manifest = await ManifestStore.SetLogUploadTokenAsync(nextToken);
+            _logUploadTokenInput = _manifest.LogUploadToken ?? string.Empty;
+            Notify(
+                generate ? "Generated and saved a new upload token." : "Custom upload token saved.",
+                Severity.Success);
+        });
+    }
+
+    private async Task ClearLogUploadTokenAsync()
+    {
+        await RunBusyAsync("Clearing upload token...", async () =>
+        {
+            _manifest = await ManifestStore.SetLogUploadTokenAsync(null);
+            _logUploadTokenInput = string.Empty;
+            Notify("Upload token cleared (valid profile IDs may upload without a token).", Severity.Success);
         });
     }
 
@@ -2335,6 +2463,14 @@
             {
                 _manifest = await ManifestStore.SetStrictPruningAsync(snapshotToImport.StrictPruning, ct);
                 _manifest = await ManifestStore.SetSyncServerModsToClientsAsync(snapshotToImport.SyncServerModsToClients, ct);
+                if (snapshotToImport.AutoSyncClientPlugin.HasValue)
+                {
+                    _manifest = await ManifestStore.SetAutoSyncClientPluginAsync(snapshotToImport.AutoSyncClientPlugin.Value, ct);
+                }
+                if (snapshotToImport.ClientLogUploadsEnabled.HasValue)
+                {
+                    _manifest = await ManifestStore.SetClientLogUploadsEnabledAsync(snapshotToImport.ClientLogUploadsEnabled.Value, ct);
+                }
                 if (!string.IsNullOrWhiteSpace(snapshotToImport.DisplayTimeZone) &&
                     TimeZoneHelper.TryResolve(snapshotToImport.DisplayTimeZone, out _))
                 {

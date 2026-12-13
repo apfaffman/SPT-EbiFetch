@@ -18,6 +18,11 @@ public sealed class ClientPrefs
     [JsonProperty("uploadLogs")]
     public bool UploadLogs { get; set; }
 
+    [JsonProperty("uploadToken", DefaultValueHandling = DefaultValueHandling.Ignore)]
+    public string UploadToken { get; set; } = string.Empty;
+
+    public bool ShouldSerializeUploadToken() => !string.IsNullOrEmpty(UploadToken);
+
     [JsonProperty("enabledOptionalMods")]
     public List<string> EnabledOptionalMods { get; set; } = new List<string>();
 }

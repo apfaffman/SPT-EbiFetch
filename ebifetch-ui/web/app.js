@@ -2,6 +2,7 @@ const els = {
   sptRoot: document.getElementById('spt-root'),
   serverUrl: document.getElementById('server-url'),
   profileId: document.getElementById('profile-id'),
+  uploadToken: document.getElementById('upload-token'),
   uploadLogs: document.getElementById('upload-logs'),
   search: document.getElementById('search-input'),
   optionalList: document.getElementById('optional-list'),
@@ -51,6 +52,7 @@ function buildPrefsPayload() {
   return {
     serverUrl: els.serverUrl.value.trim(),
     profileId: els.profileId.value.trim(),
+    uploadToken: els.uploadToken.value.trim(),
     uploadLogs: els.uploadLogs.checked,
     enabledOptionalMods: Array.from(state.enabled).sort(),
   };
@@ -151,6 +153,7 @@ async function loadState(useInputUrl = false) {
     if (!useInputUrl) {
       els.serverUrl.value = data.prefs.serverUrl || '';
       els.profileId.value = data.prefs.profileId || '';
+      els.uploadToken.value = data.prefs.uploadToken || '';
       els.uploadLogs.checked = !!data.prefs.uploadLogs;
     }
     state.enforcedMods = data.enforcedMods || [];

@@ -262,7 +262,7 @@ public sealed class SyncEngine : IDisposable
 
         if (manifest.StrictPruning)
         {
-            foreach (string extra in FindUnmanagedRemovals(manifest, desired))
+            foreach (string extra in FindUnmanagedRemovals(manifest, desired, headlessMode))
             {
                 removeSet.Add(extra);
             }
@@ -389,7 +389,8 @@ public sealed class SyncEngine : IDisposable
 
     private IEnumerable<string> FindUnmanagedRemovals(
         ManifestDto manifest,
-        Dictionary<string, DesiredClientFile> desired)
+        Dictionary<string, DesiredClientFile> desired,
+        bool isHeadless)
     {
         var desiredTopDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string rel in desired.Keys)
@@ -437,7 +438,7 @@ public sealed class SyncEngine : IDisposable
             {
                 string rel = NormalizeRelativePath(fullPath.Substring(_sptRoot.Length));
                 if (!IsAllowedClientRelativePath(rel)) continue;
-                if (desired.ContainsKey(rel) || IsProtectedStrictPath(rel)) continue;
+                if (desired.ContainsKey(rel) || IsProtectedStrictPath(rel, isHeadless)) continue;
                 if (isColocated && serverHostedFiles.Contains(rel)) continue;
 
                 string? top = TryGetTopModDir(rel);
@@ -472,12 +473,13 @@ public sealed class SyncEngine : IDisposable
         return null;
     }
 
-    private static bool IsProtectedStrictPath(string normPath) =>
+    private static bool IsProtectedStrictPath(string normPath, bool isHeadless) =>
         normPath.Equals(SelfPluginRelativePath, StringComparison.OrdinalIgnoreCase) ||
         normPath.StartsWith("BepInEx/plugins/spt/", StringComparison.OrdinalIgnoreCase) ||
         normPath.Equals("BepInEx/patchers/spt-prepatch.dll", StringComparison.OrdinalIgnoreCase) ||
         normPath.StartsWith("BepInEx/plugins/Fika/Fika.Headless", StringComparison.OrdinalIgnoreCase) ||
         normPath.StartsWith("BepInEx/plugins/Fika/LICENSE-HEADLESS", StringComparison.OrdinalIgnoreCase) ||
+        (isHeadless && normPath.StartsWith("BepInEx/plugins/Fika/Fika.Core", StringComparison.OrdinalIgnoreCase)) ||
         normPath.EndsWith(OldFileSuffix, StringComparison.OrdinalIgnoreCase) ||
         normPath.EndsWith(PartFileSuffix, StringComparison.OrdinalIgnoreCase);
 

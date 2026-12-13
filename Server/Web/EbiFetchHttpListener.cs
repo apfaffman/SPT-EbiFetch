@@ -5,6 +5,7 @@ using System.Text.Json;
 using EbiFetch.Server.Models;
 using EbiFetch.Server.Services;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Logging;
 using SPTarkov.DI.Annotations;
 using SPTarkov.Server.Core.DI;
@@ -24,8 +25,18 @@ namespace EbiFetch.Server.Web;
 public sealed class EbiFetchHttpListener : IHttpListener
 {
     public const string ApiPrefix = "/ebifetch/api/";
+    public const string ClientPluginRelativePath = "BepInEx/plugins/EbiFetch.dll";
+    public const string VirtualClientPluginModId = "ebifetch-client";
+    public const long MaxCompressedLogRequestBytes = 2L * 1024 * 1024; // 2 MiB compressed multipart cap
+    private const int MaxLogUploadsPerWindow = 6;
+    private static readonly TimeSpan LogUploadRateWindow = TimeSpan.FromMinutes(1);
     private const string FilesPrefix = "/ebifetch/api/files/";
     private const string LogsPrefix = "/ebifetch/api/logs/";
+
+    private readonly object _clientPluginCacheLock = new();
+    private (string FullPath, long Length, DateTime LastWriteUtc, string Sha256)? _clientPluginCache;
+    private readonly object _rateLock = new();
+    private readonly Dictionary<string, Queue<DateTimeOffset>> _uploadRateWindows = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly HashSet<string> AlreadyCompressedExts = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -134,7 +145,7 @@ public sealed class EbiFetchHttpListener : IHttpListener
         var manifest = _manifestStore.GetSnapshot();
         var payload = new
         {
-            serverVersion = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.0.3",
+            serverVersion = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.1.0",
             sptVersion = _sptVersionProvider(),
             modCount = manifest.Mods.Count
         };
@@ -145,8 +156,34 @@ public sealed class EbiFetchHttpListener : IHttpListener
     private async Task HandleManifestAsync(HttpContext context, CancellationToken cancellationToken)
     {
         var manifest = await _manifestStore.RehashModifiedFilesAsync(cancellationToken);
+
+        // Never leak the server's secret LogUploadToken on the unauthenticated manifest endpoint.
+        var publicMods = new Dictionary<string, ModEntry>(manifest.Mods, StringComparer.OrdinalIgnoreCase);
+        if (manifest.AutoSyncClientPlugin &&
+            !ContainsClientPath(publicMods, ClientPluginRelativePath) &&
+            TryGetBundledClientPlugin(out _, out var clientEntry))
+        {
+            string version = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.1.0";
+            publicMods[VirtualClientPluginModId] = new ModEntry
+            {
+                Name = "EbiFetch Client Plugin",
+                Tier = ModTiers.Enforced,
+                SyncToHeadless = true,
+                Version = version,
+                Description = "Auto-synced EbiFetch client plugin.",
+                ConfigPolicy = ConfigPolicies.SeedIfMissing,
+                Files = [clientEntry]
+            };
+        }
+
+        var publicManifest = manifest with
+        {
+            LogUploadToken = null,
+            Mods = publicMods
+        };
+
         context.Response.Headers["X-EbiFetch-Spt-Version"] = _sptVersionProvider();
-        await WriteJsonAsync(context, StatusCodes.Status200OK, manifest, cancellationToken);
+        await WriteJsonAsync(context, StatusCodes.Status200OK, publicManifest, cancellationToken);
     }
 
     private async Task HandleFileDownloadAsync(
@@ -156,15 +193,28 @@ public sealed class EbiFetchHttpListener : IHttpListener
     {
         string relativePath = Uri.UnescapeDataString(encodedRelativePath).Replace('\\', '/').TrimStart('/');
 
-        // Strict allowlist: serve ONLY client-side files tracked in manifest.json.
+        // Strict allowlist: serve ONLY client-side files tracked in manifest.json
+        // (plus the bundled EbiFetch client plugin when AutoSyncClientPlugin is enabled).
+        string? fullPath = null;
         var entry = _manifestStore.FindClientFile(relativePath);
-        if (entry is null)
+        if (entry is not null)
+        {
+            fullPath = _paths.ResolveSafeFullPath(entry.RelativePath);
+        }
+        else if (relativePath.Equals(ClientPluginRelativePath, StringComparison.OrdinalIgnoreCase) &&
+                 _manifestStore.GetSnapshot().AutoSyncClientPlugin &&
+                 TryGetBundledClientPlugin(out string bundledPath, out var bundledEntry))
+        {
+            entry = bundledEntry;
+            fullPath = bundledPath;
+        }
+
+        if (entry is null || string.IsNullOrEmpty(fullPath))
         {
             await WriteJsonErrorAsync(context, StatusCodes.Status404NotFound, "File is not in client manifest.", cancellationToken);
             return;
         }
 
-        string fullPath = _paths.ResolveSafeFullPath(entry.RelativePath);
         if (!File.Exists(fullPath))
         {
             await WriteJsonErrorAsync(context, StatusCodes.Status404NotFound, "Tracked file is missing on server disk.", cancellationToken);
@@ -203,7 +253,16 @@ public sealed class EbiFetchHttpListener : IHttpListener
         string profileId,
         CancellationToken cancellationToken)
     {
-        string configuredToken = _configService.Current.UploadToken;
+        var manifest = _manifestStore.GetSnapshot();
+        if (!manifest.ClientLogUploadsEnabled)
+        {
+            await WriteJsonErrorAsync(context, StatusCodes.Status403Forbidden, "Client log uploads are disabled on this server.", cancellationToken);
+            return;
+        }
+
+        string configuredToken = !string.IsNullOrEmpty(manifest.LogUploadToken)
+            ? manifest.LogUploadToken
+            : _configService.Current.UploadToken;
         if (!string.IsNullOrEmpty(configuredToken))
         {
             string provided = context.Request.Headers["X-EbiFetch-Token"].ToString();
@@ -220,13 +279,48 @@ public sealed class EbiFetchHttpListener : IHttpListener
             return;
         }
 
+        string remoteIp = context.Connection.RemoteIpAddress?.ToString() ?? "local";
+        if (!TryAcquireLogUploadSlot($"{remoteIp}:{profileId}"))
+        {
+            context.Response.Headers["Retry-After"] = "60";
+            await WriteJsonErrorAsync(context, StatusCodes.Status429TooManyRequests, "Too many log uploads. Please wait a minute and try again.", cancellationToken);
+            return;
+        }
+
         if (!context.Request.HasFormContentType)
         {
             await WriteJsonErrorAsync(context, StatusCodes.Status400BadRequest, "Expected multipart/form-data upload.", cancellationToken);
             return;
         }
 
-        var form = await context.Request.ReadFormAsync(cancellationToken);
+        if (context.Request.ContentLength is > MaxCompressedLogRequestBytes)
+        {
+            await WriteJsonErrorAsync(context, StatusCodes.Status413PayloadTooLarge, "Log upload exceeds the 2 MiB compressed request size limit.", cancellationToken);
+            return;
+        }
+
+        IFormCollection form;
+        try
+        {
+            var formOptions = new FormOptions
+            {
+                MultipartBodyLengthLimit = MaxCompressedLogRequestBytes,
+                ValueLengthLimit = 64 * 1024,
+                MultipartHeadersLengthLimit = 16 * 1024
+            };
+            form = await new FormFeature(context.Request, formOptions).ReadFormAsync(cancellationToken);
+        }
+        catch (InvalidDataException ex) when (ex.Message.Contains("limit", StringComparison.OrdinalIgnoreCase))
+        {
+            await WriteJsonErrorAsync(context, StatusCodes.Status413PayloadTooLarge, "Log upload exceeds the 2 MiB compressed request size limit.", cancellationToken);
+            return;
+        }
+        catch (InvalidDataException ex)
+        {
+            await WriteJsonErrorAsync(context, StatusCodes.Status400BadRequest, ex.Message, cancellationToken);
+            return;
+        }
+
         if (form.Files.Count == 0)
         {
             await WriteJsonErrorAsync(context, StatusCodes.Status400BadRequest, "No log files attached.", cancellationToken);
@@ -259,6 +353,118 @@ public sealed class EbiFetchHttpListener : IHttpListener
             {
                 await s.DisposeAsync();
             }
+        }
+    }
+
+    private static bool ContainsClientPath(Dictionary<string, ModEntry> mods, string relativePath)
+    {
+        foreach (var mod in mods.Values)
+        {
+            foreach (var f in mod.Files)
+            {
+                if (f.RelativePath.Equals(relativePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryGetBundledClientPlugin(out string fullPath, out ModFileEntry entry)
+    {
+        string candidate = _paths.ClientPluginBundlePath;
+        if (!File.Exists(candidate))
+        {
+            string fallback = Path.Combine(_paths.GameRoot, "BepInEx", "plugins", "EbiFetch.dll");
+            if (!File.Exists(fallback))
+            {
+                fullPath = string.Empty;
+                entry = null!;
+                return false;
+            }
+
+            candidate = fallback;
+        }
+
+        var fi = new FileInfo(candidate);
+        lock (_clientPluginCacheLock)
+        {
+            if (_clientPluginCache is { } cached &&
+                string.Equals(cached.FullPath, candidate, StringComparison.Ordinal) &&
+                cached.Length == fi.Length &&
+                cached.LastWriteUtc == fi.LastWriteTimeUtc)
+            {
+                fullPath = cached.FullPath;
+                entry = new ModFileEntry
+                {
+                    RelativePath = ClientPluginRelativePath,
+                    Sha256 = cached.Sha256,
+                    Size = cached.Length,
+                    Side = FileSides.Client
+                };
+                return true;
+            }
+        }
+
+        string sha256;
+        using (var fs = new FileStream(candidate, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            sha256 = Convert.ToHexStringLower(SHA256.HashData(fs));
+        }
+
+        lock (_clientPluginCacheLock)
+        {
+            _clientPluginCache = (candidate, fi.Length, fi.LastWriteTimeUtc, sha256);
+        }
+
+        fullPath = candidate;
+        entry = new ModFileEntry
+        {
+            RelativePath = ClientPluginRelativePath,
+            Sha256 = sha256,
+            Size = fi.Length,
+            Side = FileSides.Client
+        };
+        return true;
+    }
+
+    private bool TryAcquireLogUploadSlot(string key)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DateTimeOffset cutoff = now - LogUploadRateWindow;
+
+        lock (_rateLock)
+        {
+            if (_uploadRateWindows.Count > 512)
+            {
+                foreach (string k in _uploadRateWindows.Keys.ToList())
+                {
+                    var q = _uploadRateWindows[k];
+                    while (q.Count > 0 && q.Peek() < cutoff) q.Dequeue();
+                    if (q.Count == 0) _uploadRateWindows.Remove(k);
+                }
+            }
+
+            if (!_uploadRateWindows.TryGetValue(key, out var timestamps))
+            {
+                timestamps = new Queue<DateTimeOffset>();
+                _uploadRateWindows[key] = timestamps;
+            }
+
+            while (timestamps.Count > 0 && timestamps.Peek() < cutoff)
+            {
+                timestamps.Dequeue();
+            }
+
+            if (timestamps.Count >= MaxLogUploadsPerWindow)
+            {
+                return false;
+            }
+
+            timestamps.Enqueue(now);
+            return true;
         }
     }
 

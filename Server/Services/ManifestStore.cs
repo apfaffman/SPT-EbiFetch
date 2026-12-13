@@ -58,6 +58,9 @@ public sealed class ManifestStore(
                 UpdatedAt = loaded?.UpdatedAt ?? DateTimeOffset.UtcNow,
                 StrictPruning = loaded?.StrictPruning ?? false,
                 SyncServerModsToClients = loaded?.SyncServerModsToClients ?? false,
+                AutoSyncClientPlugin = loaded?.AutoSyncClientPlugin ?? true,
+                ClientLogUploadsEnabled = loaded?.ClientLogUploadsEnabled ?? false,
+                LogUploadToken = string.IsNullOrWhiteSpace(loaded?.LogUploadToken) ? null : loaded.LogUploadToken.Trim(),
                 DisplayTimeZone = TimeZoneHelper.NormalizeId(loaded?.DisplayTimeZone),
                 Mods = mods
             };
@@ -289,6 +292,60 @@ public sealed class ManifestStore(
         if (prev != enabled)
         {
             activityLog?.Record(ActivityActions.Config, null, "Server Options", $"Sync server mods to clients {(enabled ? "enabled" : "disabled")}");
+        }
+
+        return updated;
+    }
+
+    public async Task<ManifestDocument> SetAutoSyncClientPluginAsync(bool enabled, CancellationToken cancellationToken = default)
+    {
+        bool prev = true;
+        var updated = await UpdateAsync(doc =>
+        {
+            prev = doc.AutoSyncClientPlugin;
+            return doc with { AutoSyncClientPlugin = enabled };
+        }, cancellationToken);
+
+        if (prev != enabled)
+        {
+            activityLog?.Record(ActivityActions.Config, null, "Server Options", $"Auto-sync EbiFetch client plugin {(enabled ? "enabled" : "disabled")}");
+        }
+
+        return updated;
+    }
+
+    public async Task<ManifestDocument> SetClientLogUploadsEnabledAsync(bool enabled, CancellationToken cancellationToken = default)
+    {
+        bool prev = false;
+        var updated = await UpdateAsync(doc =>
+        {
+            prev = doc.ClientLogUploadsEnabled;
+            return doc with { ClientLogUploadsEnabled = enabled };
+        }, cancellationToken);
+
+        if (prev != enabled)
+        {
+            activityLog?.Record(ActivityActions.Config, null, "Server Options", $"Client log uploads {(enabled ? "enabled" : "disabled")}");
+        }
+
+        return updated;
+    }
+
+    public async Task<ManifestDocument> SetLogUploadTokenAsync(string? token, CancellationToken cancellationToken = default)
+    {
+        string? normalized = string.IsNullOrWhiteSpace(token) ? null : token.Trim();
+        string? prev = null;
+        var updated = await UpdateAsync(doc =>
+        {
+            prev = doc.LogUploadToken;
+            return doc with { LogUploadToken = normalized };
+        }, cancellationToken);
+
+        if (!string.Equals(prev, normalized, StringComparison.Ordinal))
+        {
+            // Never log the raw secret value.
+            string msg = normalized is null ? "Client log upload token cleared" : "Client log upload token updated";
+            activityLog?.Record(ActivityActions.Config, null, "Server Options", msg);
         }
 
         return updated;
