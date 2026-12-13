@@ -48,6 +48,7 @@ public sealed class ArchiveNormalizerTests
     [InlineData("BepInEx/plugins/../../evil.dll")]
     [InlineData("/etc/passwd")]
     [InlineData(@"C:\Windows\System32\evil.dll")]
+    [InlineData("BepInEx/plugins/Mod.dll:evil")]
     public void BuildPlan_RefusesUnsafePaths(string rawPath)
     {
         var entries = new List<ArchiveRawEntry>

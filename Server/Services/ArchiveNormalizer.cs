@@ -34,6 +34,7 @@ public static partial class ArchiveNormalizer
     public const int MaxEntries = 20_000;
     public const long MaxUnpackedBytes = 16L * 1024 * 1024 * 1024; // 16 GiB
     public const long MaxCompressionRatio = 200;
+    public static readonly TimeSpan SevenZipExtractionTimeout = TimeSpan.FromMinutes(20);
     private const long RatioFloorBytes = 1024 * 1024; // 1 MiB
     private const int UnixFileTypeMask = 0xF000;
     private const int UnixSymlink = 0xA000;
@@ -204,12 +205,16 @@ public static partial class ArchiveNormalizer
         using var proc = Process.Start(psi)
                          ?? throw new InvalidOperationException($"Failed to start '{exePath}'.");
 
-        using var reg = cancellationToken.Register(() =>
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(SevenZipExtractionTimeout);
+        CancellationToken effectiveCt = timeoutCts.Token;
+
+        using var reg = effectiveCt.Register(() =>
         {
             try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
         });
 
-        var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
+        var stderrTask = proc.StandardError.ReadToEndAsync(effectiveCt);
         var stdoutTask = Task.Run(async () =>
         {
             int lastPct = -1;
@@ -248,9 +253,18 @@ public static partial class ArchiveNormalizer
                     }
                 }
             }
-        }, cancellationToken);
+        }, effectiveCt);
 
-        await Task.WhenAll(stdoutTask, stderrTask, proc.WaitForExitAsync(cancellationToken));
+        try
+        {
+            await Task.WhenAll(stdoutTask, stderrTask, proc.WaitForExitAsync(effectiveCt));
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Native 7-Zip extraction timed out after {SevenZipExtractionTimeout.TotalMinutes:0} minutes.");
+        }
+
         cancellationToken.ThrowIfCancellationRequested();
 
         if (proc.ExitCode != 0)
@@ -465,7 +479,7 @@ public static partial class ArchiveNormalizer
         }
 
         string posix = rawPath.Replace('\\', '/');
-        if (posix.StartsWith('/') || (posix.Length >= 2 && char.IsLetter(posix[0]) && posix[1] == ':'))
+        if (posix.StartsWith('/') || posix.Contains(':'))
         {
             return false;
         }

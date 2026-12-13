@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -10,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,11 +26,15 @@ import (
 //go:embed web/*
 var webFS embed.FS
 
+const csrfHeaderName = "X-EbiFetch-CSRF"
+
 type AppServer struct {
-	sptRoot string
-	store   *StateStore
-	engine  *SyncEngine
-	syncMu  sync.Mutex
+	sptRoot   string
+	store     *StateStore
+	engine    *SyncEngine
+	syncMu    sync.Mutex
+	csrfMu    sync.Mutex
+	csrfToken string
 }
 
 type ModView struct {
@@ -45,6 +53,7 @@ type ModView struct {
 
 type StateResponse struct {
 	SptRoot       string      `json:"sptRoot"`
+	CSRFToken     string      `json:"csrfToken"`
 	Prefs         ClientPrefs `json:"prefs"`
 	EnforcedMods  []ModView   `json:"enforcedMods"`
 	OptionalMods  []ModView   `json:"optionalMods"`
@@ -85,7 +94,68 @@ func main() {
 	}
 }
 
+func (a *AppServer) ensureCSRFToken() string {
+	a.csrfMu.Lock()
+	defer a.csrfMu.Unlock()
+	if a.csrfToken == "" {
+		buf := make([]byte, 16)
+		if _, err := rand.Read(buf); err != nil {
+			panic(fmt.Errorf("failed to generate CSRF token: %w", err))
+		}
+		a.csrfToken = hex.EncodeToString(buf)
+	}
+	return a.csrfToken
+}
+
+func isLoopbackHost(hostport string) bool {
+	h := strings.TrimSpace(hostport)
+	if h == "" {
+		return false
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	h = strings.Trim(h, "[]")
+	return strings.EqualFold(h, "localhost") || h == "127.0.0.1" || h == "::1"
+}
+
+func (a *AppServer) securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Reject DNS-rebinding requests with non-loopback Host headers.
+		if !isLoopbackHost(r.Host) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden host header"})
+			return
+		}
+
+		// Protect all state-changing endpoints against cross-origin CSRF.
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				u, err := url.Parse(origin)
+				if err != nil || !isLoopbackHost(u.Host) {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request blocked"})
+					return
+				}
+			}
+			if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" &&
+				!strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-site request blocked"})
+				return
+			}
+
+			expected := a.ensureCSRFToken()
+			provided := strings.TrimSpace(r.Header.Get(csrfHeaderName))
+			if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "missing or invalid CSRF token"})
+				return
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (a *AppServer) Routes() http.Handler {
+	_ = a.ensureCSRFToken()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/state", a.handleState)
 	mux.HandleFunc("/api/prefs", a.handleSavePrefs)
@@ -97,7 +167,7 @@ func (a *AppServer) Routes() http.Handler {
 		panic(err)
 	}
 	mux.Handle("/", http.FileServer(http.FS(sub)))
-	return mux
+	return a.securityMiddleware(mux)
 }
 
 func (a *AppServer) handleState(w http.ResponseWriter, r *http.Request) {
@@ -131,8 +201,12 @@ func (a *AppServer) handleState(w http.ResponseWriter, r *http.Request) {
 		prefs.ServerUrl = normalizeServerURL(override)
 	}
 
+	csrf := a.ensureCSRFToken()
+	w.Header().Set(csrfHeaderName, csrf)
+
 	resp := StateResponse{
 		SptRoot:      a.sptRoot,
+		CSRFToken:    csrf,
 		Prefs:        prefs,
 		EnforcedMods: []ModView{},
 		OptionalMods: []ModView{},

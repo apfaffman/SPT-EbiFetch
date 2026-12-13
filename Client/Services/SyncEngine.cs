@@ -369,8 +369,7 @@ public sealed class SyncEngine : IDisposable
     public static bool IsAllowedClientRelativePath(string relativePath, bool allowServerMods = false)
     {
         string norm = NormalizeRelativePath(relativePath);
-        if (norm.Length == 0 || norm.Contains("..") || norm.Contains('\0')) return false;
-        if (norm.Length >= 2 && char.IsLetter(norm[0]) && norm[1] == ':') return false;
+        if (norm.Length == 0 || norm.Contains("..") || norm.Contains('\0') || norm.Contains(':')) return false;
 
         if (norm.StartsWith("BepInEx/plugins/", StringComparison.OrdinalIgnoreCase) ||
             norm.StartsWith("BepInEx/config/", StringComparison.OrdinalIgnoreCase) ||

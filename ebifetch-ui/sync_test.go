@@ -183,15 +183,17 @@ func TestSyncEngine_SelfSignedTLS_Gzip_SeedIfMissing_LedgerCleanup(t *testing.T)
 	app := &AppServer{sptRoot: sptRoot, store: store, engine: engine}
 	routes := app.Routes()
 
-	// 1. Sync via POST /api/sync with opt-1 enabled.
+	// 1. Sync via POST /api/sync with opt-1 enabled (using valid loopback Host + CSRF token).
 	body1, _ := json.Marshal(ClientPrefs{
 		ServerUrl:           ts.URL,
 		ProfileId:           "670000000000000000000001",
 		UploadLogs:          true,
 		EnabledOptionalMods: []string{"opt-1"},
 	})
+	syncReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/sync", bytes.NewReader(body1))
+	syncReq.Header.Set(csrfHeaderName, app.ensureCSRFToken())
 	rec := httptest.NewRecorder()
-	routes.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewReader(body1)))
+	routes.ServeHTTP(rec, syncReq)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/sync status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -236,7 +238,7 @@ func TestSyncEngine_SelfSignedTLS_Gzip_SeedIfMissing_LedgerCleanup(t *testing.T)
 
 	// 2. Check GET /api/state returns enforced + optional mods with client file sizes.
 	stateRec := httptest.NewRecorder()
-	routes.ServeHTTP(stateRec, httptest.NewRequest(http.MethodGet, "/api/state", nil))
+	routes.ServeHTTP(stateRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/api/state", nil))
 	var stateResp StateResponse
 	if err := json.Unmarshal(stateRec.Body.Bytes(), &stateResp); err != nil {
 		t.Fatalf("decode /api/state: %v", err)
@@ -416,14 +418,27 @@ func TestLauncherDefaultsAndUploadLogsEndpoint(t *testing.T) {
 	store := NewStateStore(sptRoot)
 	engine := NewSyncEngine(sptRoot, store, ts.Client())
 	app := &AppServer{sptRoot: sptRoot, store: store, engine: engine}
+	handler := app.Routes()
+
+	stateRec := httptest.NewRecorder()
+	handler.ServeHTTP(stateRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/api/state", nil))
+	if stateRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/state status=%d body=%s", stateRec.Code, stateRec.Body.String())
+	}
+	csrfToken := stateRec.Header().Get(csrfHeaderName)
+	if csrfToken == "" {
+		t.Fatalf("expected non-empty %s header on /api/state", csrfHeaderName)
+	}
 
 	reqBody, _ := json.Marshal(ClientPrefs{
 		ServerUrl:   ts.URL,
 		ProfileId:   defaults.ProfileId,
 		UploadToken: "shared-upload-secret",
 	})
+	uploadReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/upload-logs", bytes.NewReader(reqBody))
+	uploadReq.Header.Set(csrfHeaderName, csrfToken)
 	rec := httptest.NewRecorder()
-	app.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/upload-logs", bytes.NewReader(reqBody)))
+	handler.ServeHTTP(rec, uploadReq)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/upload-logs status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -679,5 +694,66 @@ func TestSyncEngine_EscapeFromTarkovDataLedgerOnlyPreservesVanilla(t *testing.T)
 	}
 	if _, err := os.Stat(filepath.Join(sptRoot, "EscapeFromTarkov_Data", "StreamingAssets")); err != nil {
 		t.Fatalf("StreamingAssets dir must not be pruned: %v", err)
+	}
+}
+
+func TestAppServer_BlocksDNSRebindingAndCrossOriginCSRF(t *testing.T) {
+	sptRoot := t.TempDir()
+	store := NewStateStore(sptRoot)
+	engine := NewSyncEngine(sptRoot, store, http.DefaultClient)
+	app := &AppServer{sptRoot: sptRoot, store: store, engine: engine}
+	handler := app.Routes()
+
+	// 1. Non-loopback Host header (DNS rebinding) -> 403
+	rebindRec := httptest.NewRecorder()
+	handler.ServeHTTP(rebindRec, httptest.NewRequest(http.MethodGet, "http://evil.example:8765/api/state", nil))
+	if rebindRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-loopback Host, got %d", rebindRec.Code)
+	}
+
+	// 2. Valid loopback GET /api/state returns per-session CSRF token
+	stateRec := httptest.NewRecorder()
+	handler.ServeHTTP(stateRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/api/state", nil))
+	if stateRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on loopback GET /api/state, got %d", stateRec.Code)
+	}
+	var st StateResponse
+	if err := json.Unmarshal(stateRec.Body.Bytes(), &st); err != nil || st.CSRFToken == "" {
+		t.Fatalf("expected csrfToken in StateResponse, got %+v err=%v", st, err)
+	}
+
+	body := []byte(`{"serverUrl":"https://127.0.0.1:6969"}`)
+
+	// 3. POST without CSRF token -> 403
+	noCsrfRec := httptest.NewRecorder()
+	handler.ServeHTTP(noCsrfRec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/prefs", bytes.NewReader(body)))
+	if noCsrfRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF token, got %d", noCsrfRec.Code)
+	}
+
+	// 4. POST with valid CSRF token but cross-origin Origin header -> 403
+	crossOriginReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/prefs", bytes.NewReader(body))
+	crossOriginReq.Header.Set(csrfHeaderName, st.CSRFToken)
+	crossOriginReq.Header.Set("Origin", "https://attacker.example")
+	crossOriginRec := httptest.NewRecorder()
+	handler.ServeHTTP(crossOriginRec, crossOriginReq)
+	if crossOriginRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin Origin header, got %d", crossOriginRec.Code)
+	}
+
+	// 5. POST with valid loopback Host, same-origin Origin, and CSRF token -> 200
+	okReq := httptest.NewRequest(http.MethodPost, "http://localhost:8765/api/prefs", bytes.NewReader(body))
+	okReq.Header.Set(csrfHeaderName, st.CSRFToken)
+	okReq.Header.Set("Origin", "http://localhost:8765")
+	okReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	okRec := httptest.NewRecorder()
+	handler.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid CSRF + loopback Origin, got %d body=%s", okRec.Code, okRec.Body.String())
+	}
+
+	// 6. NTFS Alternate Data Stream paths rejected by allowlist
+	if isAllowedClientRelPath("BepInEx/plugins/Mod.dll:evil", true) {
+		t.Fatalf("expected NTFS ADS path to be rejected")
 	}
 }

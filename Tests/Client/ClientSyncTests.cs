@@ -524,6 +524,16 @@ public sealed class ClientSyncTests : IDisposable
         Assert.True(capturedBody!.Length > 0);
     }
 
+    [Theory]
+    [InlineData("../evil.dll")]
+    [InlineData("BepInEx/plugins/../../evil.dll")]
+    [InlineData(@"C:\Windows\System32\evil.dll")]
+    [InlineData("BepInEx/plugins/Mod.dll:ads")]
+    public void SyncEngine_IsAllowedClientRelativePath_RejectsTraversalDriveAndAds(string badPath)
+    {
+        Assert.False(SyncEngine.IsAllowedClientRelativePath(badPath, allowServerMods: true));
+    }
+
     private static ManifestFileDto MakeFile(string relPath, byte[] bytes, string side) => new()
     {
         RelativePath = relPath,

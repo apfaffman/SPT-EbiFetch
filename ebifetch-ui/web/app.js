@@ -20,7 +20,7 @@ const els = {
   progressFile: document.getElementById('progress-file'),
 };
 
-let state = { enforcedMods: [], optionalMods: [], enabled: new Set() };
+let state = { enforcedMods: [], optionalMods: [], enabled: new Set(), csrfToken: '' };
 
 function formatBytes(bytes) {
   const units = ['B', 'KB', 'MB', 'GB'];
@@ -149,6 +149,7 @@ async function loadState(useInputUrl = false) {
   try {
     const res = await fetch(`/api/state${qs}`);
     const data = await res.json();
+    state.csrfToken = data.csrfToken || res.headers.get('X-EbiFetch-CSRF') || state.csrfToken;
     els.sptRoot.textContent = `SPT Root: ${data.sptRoot}`;
     if (!useInputUrl) {
       els.serverUrl.value = data.prefs.serverUrl || '';
@@ -188,7 +189,10 @@ async function runSync() {
   try {
     const res = await fetch('/api/sync', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-EbiFetch-CSRF': state.csrfToken,
+      },
       body: JSON.stringify(payload),
     });
 
@@ -263,7 +267,10 @@ async function uploadLogsNow() {
   try {
     const res = await fetch('/api/upload-logs', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-EbiFetch-CSRF': state.csrfToken,
+      },
       body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => ({}));

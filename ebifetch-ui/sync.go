@@ -22,6 +22,7 @@ import (
 
 const (
 	selfPluginRelPath = "BepInEx/plugins/EbiFetch.dll"
+	oldFileSuffix     = ".ebifetch-old"
 	maxSyncWorkers    = 4
 )
 
@@ -454,10 +455,15 @@ func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL string, file
 	}
 
 	if err := os.Rename(partPath, destPath); err != nil {
-		_ = os.Remove(destPath)
+		// Windows cannot overwrite an existing or loaded DLL via Rename directly:
+		// try moving the old file aside (swept on next run) before retrying.
+		aside := fmt.Sprintf("%s.%d%s", destPath, time.Now().UnixNano(), oldFileSuffix)
+		if errAside := os.Rename(destPath, aside); errAside != nil {
+			_ = os.Remove(destPath)
+		}
 		if err2 := os.Rename(partPath, destPath); err2 != nil {
 			_ = os.Remove(partPath)
-			return fmt.Errorf("installing %s: %w", file.RelativePath, err2)
+			return fmt.Errorf("installing %s: file may be locked by another process (close EscapeFromTarkov.exe / SPT and retry): %w", file.RelativePath, err2)
 		}
 	}
 	return nil
@@ -669,10 +675,7 @@ func isProtectedStrictPath(norm string, isHeadless bool) bool {
 }
 
 func isAllowedClientRelPath(norm string, allowServerMods bool) bool {
-	if norm == "" || strings.Contains(norm, "..") || strings.ContainsRune(norm, 0) {
-		return false
-	}
-	if len(norm) >= 2 && norm[1] == ':' {
+	if norm == "" || strings.Contains(norm, "..") || strings.ContainsRune(norm, 0) || strings.ContainsRune(norm, ':') {
 		return false
 	}
 	lower := strings.ToLower(norm)
