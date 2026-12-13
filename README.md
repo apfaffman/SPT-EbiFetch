@@ -42,7 +42,9 @@ EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins
 
 ## Using the SIC Server UI
 
-1. Open `https://<server-ip>:6969`, sign in as an admin, and click the **EbiFetch** card.
+> **Security recommendation:** Unlike some SIC mod tiles, EbiFetch enforces SIC Administrator login (`https://<server-ip>:6969/credentials`). Before opening your server to others, **strongly consider creating a non-default Administrator account** (and removing or changing any default credentials) on SIC's **User Credentials** page.
+
+1. Open `https://<server-ip>:6969`, click the **EbiFetch** tile, and sign in with an **Administrator** account from SIC's **User Credentials** page (`https://<server-ip>:6969/credentials`).
 2. **Install or Adopt Mods:** Go to **Install Mod** to install from `sp-mod.com`, upload a `.zip` / `.7z` archive, or click **Scan Disk** to adopt existing unmanaged mods already on your server.
 3. **Manage Mods:** On **Installed Mods**, set each mod's **Sync Type** (`enforced` / `optional`), **Headless** checkbox, and **Config Policy**, click **Files** to inspect tracked paths, or click **Check Forge Updates** to update mods inline.
 4. **Logs & Activity:** Check **Activity Log** for recent server changes and **Client Logs** to inspect or download player logs by profile (once enabled in **Options**).
