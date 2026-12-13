@@ -8,7 +8,7 @@ EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins
 - **Web Mod Manager (`/ebifetch`):** Manage mods directly inside SPT's `:6969` Server Information Center (SIC) using your existing admin login.
 - **Forge, Archive & Existing-Disk Installs:** Install mods and addons straight from `sp-mod.com` by URL or ID, upload `.zip` / `.7z` archives (with fast bundled native 7-Zip `7zzs` / `7za.exe`), or use **Scan Disk** to adopt mods already installed on your server without re-downloading.
 - **One-Click Updates & Clean Removal:** Batch-check Forge for updates, upgrade mods with automatic orphan cleanup, and delete mods cleanly with a **Server Restart Required** banner when server files change.
-- **Per-Mod Sync Rules:** Mark mods as **enforced** or **optional**, choose which enforced mods sync to **Fika headless** hosts, and pick whether configs are seeded once (`seed_if_missing`) or overwritten.
+- **Per-Mod Sync Rules:** Mark mods as **enforced** or **optional**, choose which enforced mods sync to **Fika headless** clients, and pick whether configs are seeded once (`seed_if_missing`) or overwritten.
 - **Activity Log & Opt-In Client Logs:** Review recent server changes in **Activity Log** (with configurable local display timezone) and optionally enable **Client Log Uploads** (off by default, with an optional Upload Token, 2 MiB compressed cap, and rate limiting).
 - **Backup, Restore & Disk Reconciliation:** Export your mod list, file hashes, and server options to JSON; importing onto an existing server automatically adopts matching mods from disk and preserves existing server configs.
 
@@ -16,7 +16,7 @@ EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins
 - **Automatic Startup Sync:** Downloads required mods and your selected optional mods on launch, verifies file integrity, and prompts for a restart only when `.dll` / patcher files change.
 - **Safe Cleanup:** Removes mods you opt out of without touching your own unmanaged mods (optional **Strict Client Pruning** can be toggled on the server).
 - **In-Game `F12` Menu:** Toggle optional mods, enable automatic log uploads, or click **Upload Logs Now** directly from BepInEx's `F12` menu.
-- **Fika Headless Aware:** Automatically detects `Fika.Headless.dll`, syncs only headless-flagged mods, protects `Fika.Core.dll` from Strict Pruning, and exits cleanly after DLL updates so Docker/systemd restarts automatically.
+- **Fika Headless Aware:** Automatically detects `Fika.Headless.dll`, syncs only headless-flagged mods, and exits after DLL updates so the headless client can restart with the new plugins.
 - **Single-File Pre-Flight Helper (`ebifetch-ui`):** Standalone portable app (Windows & Linux, zero prerequisites) you drop in your SPT folder to browse optional mods, pre-stage large packs, and bootstrap `BepInEx/plugins/EbiFetch.dll` directly from the server—sharing the exact same settings as `F12`.
 
 ---
@@ -31,6 +31,12 @@ EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins
 - **Easiest (1 file):** Drop `ebifetch-ui.exe` (Windows) or `ebifetch-ui` (Linux) into your SPT root folder (next to `EscapeFromTarkov.exe` and `BepInEx/`) and run it. Enter the server URL and click **Save & Sync Now** — it automatically pulls `BepInEx/plugins/EbiFetch.dll` and all server mods.
   - *Windows note:* `ebifetch-ui.exe` is unsigned, so Windows SmartScreen may ask you to click **More info → Run anyway** on first launch. Close EFT before running it.
 - **Manual plugin install:** Copy `BepInEx/plugins/EbiFetch.dll` from the release zip into your SPT `BepInEx/plugins/` folder and launch SPT.
+
+### Headless Clients (Fika Headless)
+1. Copy `BepInEx/plugins/EbiFetch.dll` from the release zip into your headless client's `BepInEx/plugins/` folder.
+2. In the server SIC UI (**Installed Mods**), check **Headless** on every enforced mod the headless client should receive.
+3. Start or restart the headless client. EbiFetch auto-detects `Fika.Headless.dll`, reads the server URL from SPT/Fika automatically, syncs only headless-flagged mods, and exits after a detected DLL update so your restart loop, headless manager, or container can relaunch it with the updated plugins.
+   - *Optional:* If your headless setup does not populate `RequestHandler.Host`, create `BepInEx/config/ebifetch-prefs.json` with `{"serverUrl": "https://<server-ip>:6969"}`.
 
 ---
 
