@@ -85,19 +85,22 @@ SPT-EbiFetch/
 # Run all C# tests (server + client)
 dotnet test EbiFetch.sln
 
-# Build Release and generate EbiFetch.zip at repo root
-dotnet build EbiFetch.sln -c Release -m:1 -p:SptDir=/path/to/SPT
-
 # Optional: copy client DLL directly to a local SPT install
 dotnet build Client/EbiFetch.Client.csproj -p:DeployToSpt=true -p:SptDir=/path/to/SPT
 ```
 
 ```sh
-# Test and build ebifetch-ui (Linux & Windows)
+# Test and build ebifetch-ui (Linux & Windows) before packaging the C# Release
 cd ebifetch-ui
 go test -v -race ./...
-go build -buildvcs=false -o ebifetch-ui .
-GOOS=windows GOARCH=amd64 go build -buildvcs=false -o ebifetch-ui.exe .
+mkdir -p bin
+go build -buildvcs=false -o bin/ebifetch-ui .
+GOOS=windows GOARCH=amd64 go build -buildvcs=false -o bin/ebifetch-ui.exe .
+cd ..
+
+# Build Release and generate EbiFetch-v*.zip at the repo root
+# The Release target packages ebifetch-ui/bin/ebifetch-ui and ebifetch-ui/bin/ebifetch-ui.exe
+dotnet build EbiFetch.sln -c Release -m:1 -p:SptDir=/path/to/SPT
 ```
 
 </details>
