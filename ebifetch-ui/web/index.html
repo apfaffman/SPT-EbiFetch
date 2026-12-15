@@ -52,7 +52,10 @@
 
     <section class="card">
       <div class="section-head">
-        <h2>Optional Mods <span id="optional-count" class="badge">0</span></h2>
+        <div>
+          <h2>Optional Mods <span id="optional-count" class="badge">0</span></h2>
+          <span id="optional-summary" class="muted small"></span>
+        </div>
         <input id="search-input" type="search" placeholder="Filter optional mods…" />
       </div>
       <div id="optional-list" class="mod-list"></div>
@@ -61,7 +64,7 @@
     <section class="card">
       <div class="section-head">
         <h2>Enforced Mods (Read-Only) <span id="enforced-count" class="badge">0</span></h2>
-        <span class="muted small">Always synced by server policy</span>
+        <span id="enforced-summary" class="muted small">Always synced by server policy</span>
       </div>
       <div id="enforced-list" class="mod-list"></div>
     </section>

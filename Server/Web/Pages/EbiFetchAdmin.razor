@@ -131,9 +131,15 @@
             <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap">
                 <div>
                     <MudText Typo="Typo.h4" Class="spt-title">EbiFetch Mod Sync</MudText>
-                    <MudText Typo="Typo.body2" Color="Color.Secondary">v@_ebiFetchVersion</MudText>
+                    <MudText Typo="Typo.body2" Color="Color.Secondary">
+                        v@_ebiFetchVersion
+                        @if (_lastForgeCheckUtc.HasValue)
+                        {
+                            <span> · Forge checked @FormatTimestamp(_lastForgeCheckUtc.Value, "HH:mm", includeZone: true)</span>
+                        }
+                    </MudText>
                 </div>
-                <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
+                <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center" Wrap="Wrap.Wrap">
                     <MudTooltip Text="Return to landing page">
                         <MudIconButton Icon="@Icons.Material.Filled.Home"
                                        Variant="Variant.Outlined"
@@ -148,6 +154,21 @@
                                OnClick="ReloadAll">
                         Refresh
                     </MudButton>
+                    @{
+                        var safeUpdateCount = GetSafeAvailableUpdates().Count;
+                    }
+                    @if (safeUpdateCount >= 2)
+                    {
+                        <MudTooltip Text="Sequentially install all non-blocked Forge updates (blocked updates are skipped)">
+                            <MudButton Variant="Variant.Filled"
+                                       Color="Color.Warning"
+                                       StartIcon="@Icons.Material.Filled.Download"
+                                       Disabled="@_isBusy"
+                                       OnClick="UpdateAllForgeModsAsync">
+                                Update All (@safeUpdateCount)
+                            </MudButton>
+                        </MudTooltip>
+                    }
                     <MudButton Variant="Variant.Filled"
                                Color="Color.Primary"
                                StartIcon="@Icons.Material.Filled.SystemUpdateAlt"
@@ -189,6 +210,15 @@
                                         Cancel Import
                                     </MudButton>
                                 }
+                                @if (_batchUpdateCts is not null)
+                                {
+                                    <MudButton Size="Size.Small"
+                                               Variant="Variant.Outlined"
+                                               Color="Color.Error"
+                                               OnClick="CancelBatchUpdate">
+                                        Cancel Updates
+                                    </MudButton>
+                                }
                             </MudStack>
                         </MudStack>
                         <MudProgressLinear Color="Color.Primary"
@@ -209,13 +239,37 @@
                 <MudTabPanel Text="@($"Installed Mods ({_manifest.Mods.Count})")" Icon="@Icons.Material.Filled.Extension">
                     <MudStack Spacing="3" Class="pt-4">
                         <MudTextField @bind-Value="_modFilter"
-                                      Placeholder="Filter installed mods by name, ID, or description..."
+                                      Placeholder="Filter installed mods by name, ID, type (server/client/hybrid), or description..."
                                       Adornment="Adornment.Start"
                                       AdornmentIcon="@Icons.Material.Filled.Search"
                                       Immediate="true"
                                       Clearable="true"
                                       Variant="Variant.Outlined"
                                       Margin="Margin.Dense" />
+
+                        @{
+                            int cntAll = _manifest.Mods.Count;
+                            int cntServer = _manifest.Mods.Values.Count(m => GetModScopeType(m) == "Server");
+                            int cntClient = _manifest.Mods.Values.Count(m => GetModScopeType(m) == "Client");
+                            int cntHybrid = _manifest.Mods.Values.Count(m => GetModScopeType(m) == "Hybrid");
+                            int cntEnforced = _manifest.Mods.Values.Count(m => IsClientSyncedMod(m) && m.Tier == ModTiers.Enforced);
+                            int cntOptional = _manifest.Mods.Values.Count(m => IsClientSyncedMod(m) && m.Tier == ModTiers.Optional);
+                            int cntHeadless = _manifest.Mods.Values.Count(m => IsClientSyncedMod(m) && m.Tier == ModTiers.Enforced && m.SyncToHeadless);
+                            int cntUpdates = _manifest.Mods.Keys.Count(id => _updates.TryGetValue(id, out var u) && (u.Status == "update" || u.Status == "blocked"));
+                        }
+                        <MudStack Row="true" Spacing="1" Wrap="Wrap.Wrap" AlignItems="AlignItems.Center">
+                            <MudChip T="string" Size="Size.Small" Color="@(_modQuickFilter == "all" ? Color.Primary : Color.Default)" Variant="@(_modQuickFilter == "all" ? Variant.Filled : Variant.Outlined)" OnClick="@(() => _modQuickFilter = "all")">All (@cntAll)</MudChip>
+                            <MudChip T="string" Size="Size.Small" Color="@(_modQuickFilter == "server" ? Color.Warning : Color.Default)" Variant="@(_modQuickFilter == "server" ? Variant.Filled : Variant.Outlined)" OnClick="@(() => _modQuickFilter = _modQuickFilter == "server" ? "all" : "server")">Server (@cntServer)</MudChip>
+                            <MudChip T="string" Size="Size.Small" Color="@(_modQuickFilter == "client" ? Color.Info : Color.Default)" Variant="@(_modQuickFilter == "client" ? Variant.Filled : Variant.Outlined)" OnClick="@(() => _modQuickFilter = _modQuickFilter == "client" ? "all" : "client")">Client (@cntClient)</MudChip>
+                            <MudChip T="string" Size="Size.Small" Color="@(_modQuickFilter == "hybrid" ? Color.Secondary : Color.Default)" Variant="@(_modQuickFilter == "hybrid" ? Variant.Filled : Variant.Outlined)" OnClick="@(() => _modQuickFilter = _modQuickFilter == "hybrid" ? "all" : "hybrid")">Hybrid (@cntHybrid)</MudChip>
+                            <MudChip T="string" Size="Size.Small" Color="@(_modQuickFilter == "enforced" ? Color.Primary : Color.Default)" Variant="@(_modQuickFilter == "enforced" ? Variant.Filled : Variant.Outlined)" OnClick="@(() => _modQuickFilter = _modQuickFilter == "enforced" ? "all" : "enforced")">Enforced (@cntEnforced)</MudChip>
+                            <MudChip T="string" Size="Size.Small" Color="@(_modQuickFilter == "optional" ? Color.Success : Color.Default)" Variant="@(_modQuickFilter == "optional" ? Variant.Filled : Variant.Outlined)" OnClick="@(() => _modQuickFilter = _modQuickFilter == "optional" ? "all" : "optional")">Optional (@cntOptional)</MudChip>
+                            <MudChip T="string" Size="Size.Small" Color="@(_modQuickFilter == "headless" ? Color.Info : Color.Default)" Variant="@(_modQuickFilter == "headless" ? Variant.Filled : Variant.Outlined)" OnClick="@(() => _modQuickFilter = _modQuickFilter == "headless" ? "all" : "headless")">Headless (@cntHeadless)</MudChip>
+                            @if (cntUpdates > 0)
+                            {
+                                <MudChip T="string" Size="Size.Small" Color="@(_modQuickFilter == "updates" ? Color.Warning : Color.Warning)" Variant="@(_modQuickFilter == "updates" ? Variant.Filled : Variant.Outlined)" OnClick="@(() => _modQuickFilter = _modQuickFilter == "updates" ? "all" : "updates")">Updates (@cntUpdates)</MudChip>
+                            }
+                        </MudStack>
 
                         @if (!FilteredMods.Any())
                         {
@@ -237,6 +291,11 @@
                                     <MudTh>
                                         <MudTableSortLabel SortBy="@(new Func<KeyValuePair<string, ModEntry>, object>(x => x.Value.Version))">
                                             Version
+                                        </MudTableSortLabel>
+                                    </MudTh>
+                                    <MudTh Style="white-space:nowrap;">
+                                        <MudTableSortLabel SortBy="@(new Func<KeyValuePair<string, ModEntry>, object>(x => $"{GetModScopeType(x.Value)}:{x.Value.Name.ToLowerInvariant()}"))">
+                                            Type
                                         </MudTableSortLabel>
                                     </MudTh>
                                     <MudTh>
@@ -408,6 +467,19 @@
                                         </MudStack>
                                     </MudTd>
 
+                                    <MudTd DataLabel="Type" Style="white-space:nowrap;">
+                                        @{
+                                            string scopeType = GetModScopeType(serverCount, clientCount);
+                                        }
+                                        <MudChip T="string"
+                                                 Size="Size.Small"
+                                                 Color="@GetModScopeColor(scopeType)"
+                                                 Variant="Variant.Outlined"
+                                                 Style="margin:0; height:22px;">
+                                            @scopeType
+                                        </MudChip>
+                                    </MudTd>
+
                                     <MudTd DataLabel="Files">
                                         @{
                                             bool isExpanded = string.Equals(_expandedModId, modId, StringComparison.OrdinalIgnoreCase);
@@ -443,24 +515,36 @@
                                         }
                                     </MudTd>
 
+                                    @{
+                                        bool isClientSynced = clientCount > 0 || _manifest.SyncServerModsToClients;
+                                    }
                                     <MudTd DataLabel="Sync Type" Style="min-width:130px">
-                                        <MudSelect T="string"
-                                                   Value="@mod.Tier"
-                                                   ValueChanged="@(t => ChangeTierAsync(modId, t))"
-                                                   Dense="true"
-                                                   Margin="Margin.Dense"
-                                                   Variant="Variant.Outlined"
-                                                   Disabled="@_isBusy"
-                                                   Class="@GetTierClass(mod.Tier)">
-                                            <MudSelectItem Value="@ModTiers.Enforced"><span class="ebi-tier-enforced">enforced</span></MudSelectItem>
-                                            <MudSelectItem Value="@ModTiers.Optional"><span class="ebi-tier-optional">optional</span></MudSelectItem>
-                                        </MudSelect>
+                                        @if (isClientSynced)
+                                        {
+                                            <MudSelect T="string"
+                                                       Value="@mod.Tier"
+                                                       ValueChanged="@(t => ChangeTierAsync(modId, t))"
+                                                       Dense="true"
+                                                       Margin="Margin.Dense"
+                                                       Variant="Variant.Outlined"
+                                                       Disabled="@_isBusy"
+                                                       Class="@GetTierClass(mod.Tier)">
+                                                <MudSelectItem Value="@ModTiers.Enforced"><span class="ebi-tier-enforced">enforced</span></MudSelectItem>
+                                                <MudSelectItem Value="@ModTiers.Optional"><span class="ebi-tier-optional">optional</span></MudSelectItem>
+                                            </MudSelect>
+                                        }
+                                        else
+                                        {
+                                            <MudTooltip Text="Server-only mod (not synced to clients unless 'Sync Server Mods to Clients' is enabled in Options)">
+                                                <MudText Typo="Typo.caption" Color="Color.Secondary">Server only</MudText>
+                                            </MudTooltip>
+                                        }
                                     </MudTd>
 
                                     <MudTd DataLabel="Headless" Style="width:90px; text-align:center">
-                                        @if (mod.Tier == ModTiers.Enforced)
+                                        @if (isClientSynced && mod.Tier == ModTiers.Enforced)
                                         {
-                                            <MudTooltip Text="Also sync this enforced mod to Fika headless hosts">
+                                            <MudTooltip Text="Also sync this enforced mod to Fika headless clients">
                                                 <MudCheckBox T="bool"
                                                              Value="@mod.SyncToHeadless"
                                                              ValueChanged="@(v => ChangeSyncToHeadlessAsync(modId, v))"
@@ -469,19 +553,30 @@
                                                              Disabled="@_isBusy" />
                                             </MudTooltip>
                                         }
+                                        else
+                                        {
+                                            <MudText Typo="Typo.caption" Color="Color.Secondary">—</MudText>
+                                        }
                                     </MudTd>
 
                                     <MudTd DataLabel="Config Policy" Style="min-width:165px">
-                                        <MudSelect T="string"
-                                                   Value="@mod.ConfigPolicy"
-                                                   ValueChanged="@(p => ChangeConfigPolicyAsync(modId, p))"
-                                                   Dense="true"
-                                                   Margin="Margin.Dense"
-                                                   Variant="Variant.Outlined"
-                                                   Disabled="@_isBusy">
-                                            <MudSelectItem Value="@ConfigPolicies.SeedIfMissing">seed_if_missing</MudSelectItem>
-                                            <MudSelectItem Value="@ConfigPolicies.Overwrite">overwrite</MudSelectItem>
-                                        </MudSelect>
+                                        @if (isClientSynced)
+                                        {
+                                            <MudSelect T="string"
+                                                       Value="@mod.ConfigPolicy"
+                                                       ValueChanged="@(p => ChangeConfigPolicyAsync(modId, p))"
+                                                       Dense="true"
+                                                       Margin="Margin.Dense"
+                                                       Variant="Variant.Outlined"
+                                                       Disabled="@_isBusy">
+                                                <MudSelectItem Value="@ConfigPolicies.SeedIfMissing">seed_if_missing</MudSelectItem>
+                                                <MudSelectItem Value="@ConfigPolicies.Overwrite">overwrite</MudSelectItem>
+                                            </MudSelect>
+                                        }
+                                        else
+                                        {
+                                            <MudText Typo="Typo.caption" Color="Color.Secondary">—</MudText>
+                                        }
                                     </MudTd>
 
                                     <MudTd DataLabel="Actions" Style="text-align:right; white-space:nowrap">
@@ -536,7 +631,7 @@
                                             .OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)
                                             .ToList();
                                         <MudTr>
-                                            <td colspan="8" style="padding: 8px 16px 14px 16px; background: rgba(0,0,0,0.18);">
+                                            <td colspan="9" style="padding: 8px 16px 14px 16px; background: rgba(0,0,0,0.18);">
                                                 <MudStack Spacing="2">
                                                     <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
                                                         <MudStack Row="true" AlignItems="AlignItems.Center" Wrap="Wrap.Wrap" Spacing="1">
@@ -626,7 +721,7 @@
                                             .ToList();
                                         int editRemainingCount = editExisting.Count - _editPendingRemovePaths.Count + _editPendingAddPaths.Count;
                                         <MudTr>
-                                            <td colspan="8" style="padding: 12px 16px 16px 16px; background: rgba(0,0,0,0.22);">
+                                            <td colspan="9" style="padding: 12px 16px 16px 16px; background: rgba(0,0,0,0.22);">
                                                 <MudStack Spacing="2">
                                                     <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
                                                         <MudText Typo="Typo.subtitle2">
@@ -1823,6 +1918,9 @@
     private TimeZoneOption? _selectedTimeZoneOption;
     private string _logUploadTokenInput = string.Empty;
     private string _modFilter = string.Empty;
+    private string _modQuickFilter = "all";
+    private DateTimeOffset? _lastForgeCheckUtc;
+    private CancellationTokenSource? _batchUpdateCts;
     private string? _expandedModId;
     private string _fileFilter = string.Empty;
 
@@ -1919,13 +2017,62 @@
              d.Key.Contains(_adoptFilter, StringComparison.OrdinalIgnoreCase) ||
              d.SuggestedModId.Contains(_adoptFilter, StringComparison.OrdinalIgnoreCase)));
 
+    private bool IsClientSyncedMod(ModEntry mod) =>
+        _manifest.SyncServerModsToClients || mod.Files.Any(f => f.Side == FileSides.Client);
+
+    private bool MatchesQuickFilter(KeyValuePair<string, ModEntry> kv) => _modQuickFilter switch
+    {
+        "server" => GetModScopeType(kv.Value) == "Server",
+        "client" => GetModScopeType(kv.Value) == "Client",
+        "hybrid" => GetModScopeType(kv.Value) == "Hybrid",
+        "enforced" => IsClientSyncedMod(kv.Value) && kv.Value.Tier == ModTiers.Enforced,
+        "optional" => IsClientSyncedMod(kv.Value) && kv.Value.Tier == ModTiers.Optional,
+        "headless" => IsClientSyncedMod(kv.Value) && kv.Value.Tier == ModTiers.Enforced && kv.Value.SyncToHeadless,
+        "updates" => _updates.TryGetValue(kv.Key, out var u) && (u.Status == "update" || u.Status == "blocked"),
+        _ => true
+    };
+
     private IEnumerable<KeyValuePair<string, ModEntry>> FilteredMods =>
         _manifest.Mods
-            .Where(kv => string.IsNullOrWhiteSpace(_modFilter) ||
-                         kv.Key.Contains(_modFilter, StringComparison.OrdinalIgnoreCase) ||
-                         kv.Value.Name.Contains(_modFilter, StringComparison.OrdinalIgnoreCase) ||
-                         kv.Value.Description.Contains(_modFilter, StringComparison.OrdinalIgnoreCase))
+            .Where(kv => MatchesQuickFilter(kv) &&
+                         (string.IsNullOrWhiteSpace(_modFilter) ||
+                          kv.Key.Contains(_modFilter, StringComparison.OrdinalIgnoreCase) ||
+                          kv.Value.Name.Contains(_modFilter, StringComparison.OrdinalIgnoreCase) ||
+                          kv.Value.Description.Contains(_modFilter, StringComparison.OrdinalIgnoreCase) ||
+                          GetModScopeType(kv.Value).Contains(_modFilter, StringComparison.OrdinalIgnoreCase)))
             .OrderBy(kv => kv.Value.Name, StringComparer.OrdinalIgnoreCase);
+
+    private static string GetModScopeType(ModEntry mod)
+    {
+        bool hasServer = false;
+        bool hasClient = false;
+        foreach (var f in mod.Files)
+        {
+            if (f.Side == FileSides.Server) hasServer = true;
+            else if (f.Side == FileSides.Client) hasClient = true;
+            if (hasServer && hasClient) return "Hybrid";
+        }
+
+        if (hasServer) return "Server";
+        if (hasClient) return "Client";
+        return "—";
+    }
+
+    private static string GetModScopeType(int serverCount, int clientCount) => (serverCount > 0, clientCount > 0) switch
+    {
+        (true, true) => "Hybrid",
+        (true, false) => "Server",
+        (false, true) => "Client",
+        _ => "—"
+    };
+
+    private static Color GetModScopeColor(string scopeType) => scopeType switch
+    {
+        "Hybrid" => Color.Secondary,
+        "Server" => Color.Warning,
+        "Client" => Color.Info,
+        _ => Color.Default
+    };
 
     private IEnumerable<ActivityEntry> FilteredActivity =>
         _activityEntries.Where(e =>
@@ -1949,6 +2096,9 @@
         _noticeCts?.Cancel();
         _noticeCts?.Dispose();
         _noticeCts = null;
+        _batchUpdateCts?.Cancel();
+        _batchUpdateCts?.Dispose();
+        _batchUpdateCts = null;
     }
 
     private void Notify(string message, Severity severity = Severity.Info)
@@ -2133,6 +2283,7 @@
         {
             _pendingBlockedUpdateModId = null;
             _updates = await ForgeClient.CheckUpdatesAsync(_manifest.Mods, _sptVersion, forceRefresh: force);
+            _lastForgeCheckUtc = DateTimeOffset.UtcNow;
             int avail = _updates.Values.Count(u => u.Status == "update");
             int blocked = _updates.Values.Count(u => u.Status == "blocked");
             string summary = blocked > 0
@@ -2140,6 +2291,96 @@
                 : $"Checked {_updates.Count} Forge-linked mod(s): {avail} update(s) available.";
             Notify(summary, Severity.Info);
         });
+    }
+
+    private List<(string ModId, ModEntry Mod, ForgeUpdateStatus Update)> GetSafeAvailableUpdates()
+    {
+        var list = new List<(string, ModEntry, ForgeUpdateStatus)>();
+        foreach (var (modId, mod) in _manifest.Mods)
+        {
+            if (!_updates.TryGetValue(modId, out var upd) || upd.Status != "update") continue;
+            bool canUpdate = !string.IsNullOrWhiteSpace(upd.DownloadUrl) ||
+                             (!string.IsNullOrWhiteSpace(upd.LatestVersion) && (upd.ModId > 0 || mod.ForgeId is > 0));
+            if (canUpdate)
+            {
+                list.Add((modId, mod, upd));
+            }
+        }
+        return list.OrderBy(x => x.Item2.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private void CancelBatchUpdate()
+    {
+        try { _batchUpdateCts?.Cancel(); } catch { /* ignore */ }
+    }
+
+    private async Task UpdateAllForgeModsAsync()
+    {
+        var queue = GetSafeAvailableUpdates();
+        if (queue.Count == 0) return;
+
+        _pendingBlockedUpdateModId = null;
+        _batchUpdateCts = new CancellationTokenSource();
+        var ct = _batchUpdateCts.Token;
+
+        int succeeded = 0;
+        int failed = 0;
+        bool cancelled = false;
+
+        try
+        {
+            await RunBusyAsync($"Updating {queue.Count} mod(s) from Forge...", async () =>
+            {
+                for (int i = 0; i < queue.Count; i++)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        cancelled = true;
+                        break;
+                    }
+
+                    var (modId, existing, upd) = queue[i];
+                    _busyMessage = $"[{i + 1}/{queue.Count}] Updating {existing.Name} → {upd.LatestVersion}...";
+                    _busyPercent = null;
+                    _busyDetail = string.Empty;
+                    StateHasChanged();
+
+                    try
+                    {
+                        await InstallSingleForgeUpdateCoreAsync(modId, existing, upd, $"[{i + 1}/{queue.Count}] ", ct);
+                        succeeded++;
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        cancelled = true;
+                        break;
+                    }
+                    catch
+                    {
+                        failed++;
+                    }
+                }
+
+                ForgeClient.InvalidateUpdateCache();
+                _manifest = ManifestStore.GetSnapshot();
+                if (_modQuickFilter == "updates" && _updates.Values.All(u => u.Status != "update" && u.Status != "blocked"))
+                {
+                    _modQuickFilter = "all";
+                }
+
+                string msg = cancelled
+                    ? $"Batch update cancelled after {succeeded} succeeded, {failed} failed."
+                    : (failed == 0
+                        ? $"Updated {succeeded} mod(s) from Forge."
+                        : $"Batch update finished: {succeeded} succeeded, {failed} failed.");
+                Notify(msg, failed > 0 || cancelled ? Severity.Warning : Severity.Success);
+            });
+        }
+        finally
+        {
+            _batchUpdateCts?.Dispose();
+            _batchUpdateCts = null;
+        }
     }
 
     private async Task ChangeTierAsync(string modId, string newTier)
@@ -2255,69 +2496,83 @@
         _pendingBlockedUpdateModId = null;
         await RunBusyAsync($"Downloading {existing.Name} {update.LatestVersion}...", async () =>
         {
-            string downloadUrl = update.DownloadUrl;
-            string detailUrl = update.DetailUrl;
-            bool isAddon = ForgeClient.TryParseAddonId(existing.ForgeUrl, out int addonId) ||
-                           ForgeClient.TryParseAddonId(modId, out addonId);
-            if (string.IsNullOrWhiteSpace(downloadUrl))
-            {
-                int resourceId = isAddon ? addonId : (existing.ForgeId ?? update.ModId);
-                if (resourceId <= 0)
-                {
-                    throw new InvalidOperationException($"Cannot resolve download URL for '{existing.Name}': missing Forge ID.");
-                }
-
-                var info = isAddon
-                    ? await ForgeClient.GetAddonAsync(resourceId)
-                    : await ForgeClient.GetModAsync(resourceId);
-                var matched = info.Versions.FirstOrDefault(v =>
-                    v.Version.Equals(update.LatestVersion, StringComparison.OrdinalIgnoreCase))
-                    ?? info.Versions.FirstOrDefault();
-                if (matched is null || string.IsNullOrWhiteSpace(matched.DownloadUrl))
-                {
-                    throw new InvalidOperationException($"Forge did not return a download URL for {existing.Name} {update.LatestVersion}.");
-                }
-
-                downloadUrl = matched.DownloadUrl;
-                if (string.IsNullOrWhiteSpace(detailUrl))
-                {
-                    detailUrl = info.DetailUrl;
-                }
-            }
-
-            string archivePath = await ForgeClient.DownloadArchiveAsync(
-                downloadUrl, Paths.StagingRoot, progress: CreateDownloadProgress($"Downloading {existing.Name} {update.LatestVersion}..."));
-            string? dlDir = Path.GetDirectoryName(archivePath);
-            try
-            {
-                var result = await Installer.InstallOrUpdateFromArchiveAsync(archivePath, new ModInstallRequest
-                {
-                    ModId = modId,
-                    Name = existing.Name,
-                    Tier = existing.Tier,
-                    SyncToHeadless = existing.SyncToHeadless,
-                    Version = update.LatestVersion,
-                    ForgeId = isAddon ? null : (existing.ForgeId ?? (update.ModId > 0 ? update.ModId : null)),
-                    ForgeUrl = existing.ForgeUrl ?? detailUrl,
-                    Description = existing.Description,
-                    ConfigPolicy = existing.ConfigPolicy
-                }, progress: CreateInstallProgress());
-
-                ForgeClient.InvalidateUpdateCache();
-                _updates.Remove(modId);
-                _manifest = ManifestStore.GetSnapshot();
-                Notify(
-                    $"Updated {existing.Name} to {update.LatestVersion} ({result.AddedOrUpdatedCount} files, {result.RemovedOrphanCount} orphans removed).",
-                    Severity.Success);
-            }
-            finally
-            {
-                if (!string.IsNullOrEmpty(dlDir))
-                {
-                    try { Directory.Delete(dlDir, recursive: true); } catch { /* ignore */ }
-                }
-            }
+            var result = await InstallSingleForgeUpdateCoreAsync(modId, existing, update, string.Empty, CancellationToken.None);
+            ForgeClient.InvalidateUpdateCache();
+            _manifest = ManifestStore.GetSnapshot();
+            Notify(
+                $"Updated {existing.Name} to {update.LatestVersion} ({result.AddedOrUpdatedCount} files, {result.RemovedOrphanCount} orphans removed).",
+                Severity.Success);
         });
+    }
+
+    private async Task<ModInstallResult> InstallSingleForgeUpdateCoreAsync(
+        string modId,
+        ModEntry existing,
+        ForgeUpdateStatus update,
+        string progressPrefix,
+        CancellationToken cancellationToken)
+    {
+        string downloadUrl = update.DownloadUrl;
+        string detailUrl = update.DetailUrl;
+        bool isAddon = ForgeClient.TryParseAddonId(existing.ForgeUrl, out int addonId) ||
+                       ForgeClient.TryParseAddonId(modId, out addonId);
+        if (string.IsNullOrWhiteSpace(downloadUrl))
+        {
+            int resourceId = isAddon ? addonId : (existing.ForgeId ?? update.ModId);
+            if (resourceId <= 0)
+            {
+                throw new InvalidOperationException($"Cannot resolve download URL for '{existing.Name}': missing Forge ID.");
+            }
+
+            var info = isAddon
+                ? await ForgeClient.GetAddonAsync(resourceId, cancellationToken)
+                : await ForgeClient.GetModAsync(resourceId, cancellationToken);
+            var matched = info.Versions.FirstOrDefault(v =>
+                v.Version.Equals(update.LatestVersion, StringComparison.OrdinalIgnoreCase))
+                ?? info.Versions.FirstOrDefault();
+            if (matched is null || string.IsNullOrWhiteSpace(matched.DownloadUrl))
+            {
+                throw new InvalidOperationException($"Forge did not return a download URL for {existing.Name} {update.LatestVersion}.");
+            }
+
+            downloadUrl = matched.DownloadUrl;
+            if (string.IsNullOrWhiteSpace(detailUrl))
+            {
+                detailUrl = info.DetailUrl;
+            }
+        }
+
+        string archivePath = await ForgeClient.DownloadArchiveAsync(
+            downloadUrl,
+            Paths.StagingRoot,
+            cancellationToken,
+            progress: CreateDownloadProgress($"{progressPrefix}Downloading {existing.Name} {update.LatestVersion}..."));
+        string? dlDir = Path.GetDirectoryName(archivePath);
+        try
+        {
+            var result = await Installer.InstallOrUpdateFromArchiveAsync(archivePath, new ModInstallRequest
+            {
+                ModId = modId,
+                Name = existing.Name,
+                Tier = existing.Tier,
+                SyncToHeadless = existing.SyncToHeadless,
+                Version = update.LatestVersion,
+                ForgeId = isAddon ? null : (existing.ForgeId ?? (update.ModId > 0 ? update.ModId : null)),
+                ForgeUrl = existing.ForgeUrl ?? detailUrl,
+                Description = existing.Description,
+                ConfigPolicy = existing.ConfigPolicy
+            }, cancellationToken, progress: CreateInstallProgress());
+
+            _updates.Remove(modId);
+            return result;
+        }
+        finally
+        {
+            if (!string.IsNullOrEmpty(dlDir))
+            {
+                try { Directory.Delete(dlDir, recursive: true); } catch { /* ignore */ }
+            }
+        }
     }
 
     private async Task ConfirmDeleteModAsync(string modId)

@@ -8,7 +8,9 @@ const els = {
   optionalList: document.getElementById('optional-list'),
   enforcedList: document.getElementById('enforced-list'),
   optionalCount: document.getElementById('optional-count'),
+  optionalSummary: document.getElementById('optional-summary'),
   enforcedCount: document.getElementById('enforced-count'),
+  enforcedSummary: document.getElementById('enforced-summary'),
   btnUploadLogs: document.getElementById('btn-upload-logs'),
   btnReload: document.getElementById('btn-reload'),
   btnSync: document.getElementById('btn-sync'),
@@ -70,6 +72,37 @@ function renderLists() {
 
   els.optionalCount.textContent = String(state.optionalMods.length);
   els.enforcedCount.textContent = String(state.enforcedMods.length);
+
+  let optSelectedCount = 0;
+  let optSelectedBytes = 0;
+  let optPendingDownloadBytes = 0;
+  let optPendingRemoveCount = 0;
+  for (const m of state.optionalMods) {
+    const isChecked = state.enabled.has(m.id);
+    if (isChecked) {
+      optSelectedCount++;
+      optSelectedBytes += m.clientBytes || 0;
+      if (!m.managedOnDisk) optPendingDownloadBytes += m.clientBytes || 0;
+    } else if (m.managedOnDisk) {
+      optPendingRemoveCount++;
+    }
+  }
+  const optParts = [`${optSelectedCount} selected (${formatBytes(optSelectedBytes)})`];
+  if (optPendingDownloadBytes > 0) optParts.push(`+${formatBytes(optPendingDownloadBytes)} to download`);
+  if (optPendingRemoveCount > 0) optParts.push(`-${optPendingRemoveCount} to remove`);
+  els.optionalSummary.textContent = state.optionalMods.length > 0 ? optParts.join(' · ') : '';
+
+  let enfTotalBytes = 0;
+  let enfPendingBytes = 0;
+  for (const m of state.enforcedMods) {
+    enfTotalBytes += m.clientBytes || 0;
+    if (!m.managedOnDisk) enfPendingBytes += m.clientBytes || 0;
+  }
+  els.enforcedSummary.textContent = state.enforcedMods.length === 0
+    ? 'Always synced by server policy'
+    : (enfPendingBytes > 0
+      ? `Total: ${formatBytes(enfTotalBytes)} · +${formatBytes(enfPendingBytes)} pending download`
+      : `Total: ${formatBytes(enfTotalBytes)} · All synced`);
 
   if (filteredOpt.length === 0) {
     els.optionalList.innerHTML = `<p class="muted small">${
