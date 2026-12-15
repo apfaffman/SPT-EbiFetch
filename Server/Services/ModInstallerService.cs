@@ -46,6 +46,29 @@ public sealed record ModDeleteResult(
     int StagedForRestartCount,
     bool RestartRequired);
 
+public sealed record ModAttributeUpdateRequest
+{
+    public required string ModId { get; init; }
+    public required string Name { get; init; }
+    public required string Version { get; init; }
+    public int? ForgeId { get; init; }
+    public string? ForgeUrl { get; init; }
+    public string Description { get; init; } = string.Empty;
+    public IReadOnlyList<string> AddPaths { get; init; } = [];
+    public IReadOnlyList<string> RemovePaths { get; init; } = [];
+}
+
+public sealed record ModAttributeUpdateResult(
+    string ModId,
+    ModEntry Entry,
+    int AddedPathCount,
+    int RemovedPathCount);
+
+public sealed record DiskPathSuggestion(
+    string RelativePath,
+    bool IsDirectory,
+    string Side);
+
 /// <summary>
 /// Stages mod archives, computes SHA-256 hashes, diffs updates against manifest.json,
 /// applies files atomically, removes orphaned files, and handles clean mod deletion.
@@ -506,6 +529,464 @@ public sealed partial class ModInstallerService(
         }, cancellationToken);
 
         return await CommitAdoptedEntriesAsync(request, hashed, 0, "Adopted from disk", cancellationToken);
+    }
+
+    private static readonly HashSet<string> ProtectedEditablePaths = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "BepInEx/plugins/EbiFetch.dll",
+        "BepInEx/config/BepInEx.cfg",
+        "BepInEx/config/ebifetch-prefs.json",
+        "BepInEx/config/.ebifetch-ledger.json",
+        "BepInEx/config/PFAFFO.EbiFetch.cfg"
+    };
+
+    /// <summary>
+    /// Validates a user-supplied file or folder path against tracked SPT/BepInEx roots and expands
+    /// directories into trackable non-clutter files existing on server disk.
+    /// </summary>
+    public IReadOnlyList<(string RelativePath, string Side)> ExpandDiskPath(string rawPath)
+    {
+        if (!ArchiveNormalizer.TryCleanArchivePath(rawPath, out string cleaned) || string.IsNullOrEmpty(cleaned))
+        {
+            throw new InvalidOperationException($"Path '{rawPath}' is invalid or unsafe.");
+        }
+
+        if (!ArchiveNormalizer.TryNormalizeTrackedPath(cleaned, out string canonical, out string side))
+        {
+            throw new InvalidOperationException(
+                $"Path '{rawPath}' must be inside a tracked root (SPT_Runtime/user/mods, BepInEx/plugins, BepInEx/patchers, BepInEx/config, or EscapeFromTarkov_Data).");
+        }
+
+        if (paths.IsProtectedSelfPath(canonical) || ProtectedEditablePaths.Contains(canonical))
+        {
+            throw new InvalidOperationException($"Refusing to track protected EbiFetch/core path '{canonical}'.");
+        }
+
+        string fullPath = paths.ResolveSafeFullPath(canonical);
+        if (File.Exists(fullPath))
+        {
+            var fi = new FileInfo(fullPath);
+            if (fi.LinkTarget is not null)
+            {
+                throw new InvalidOperationException($"Refusing symbolic link '{canonical}'.");
+            }
+
+            return [(canonical, side)];
+        }
+
+        if (Directory.Exists(fullPath))
+        {
+            var di = new DirectoryInfo(fullPath);
+            if (di.LinkTarget is not null)
+            {
+                throw new InvalidOperationException($"Refusing symbolic link directory '{canonical}'.");
+            }
+
+            var results = new List<(string RelativePath, string Side)>();
+            foreach (string childFull in Directory.EnumerateFiles(fullPath, "*", SearchOption.AllDirectories))
+            {
+                var childInfo = new FileInfo(childFull);
+                if (childInfo.LinkTarget is not null)
+                {
+                    continue;
+                }
+
+                string relFromDir = Path.GetRelativePath(fullPath, childFull).Replace('\\', '/').TrimStart('/');
+                string childCanonical = $"{canonical.TrimEnd('/')}/{relFromDir}";
+                if (ArchiveNormalizer.IsClutterPath(childCanonical) ||
+                    paths.IsProtectedSelfPath(childCanonical) ||
+                    ProtectedEditablePaths.Contains(childCanonical))
+                {
+                    continue;
+                }
+
+                results.Add((childCanonical, side));
+            }
+
+            if (results.Count == 0)
+            {
+                throw new InvalidOperationException($"Directory '{canonical}' contains no trackable files.");
+            }
+
+            results.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.RelativePath, b.RelativePath));
+            return results;
+        }
+
+        throw new FileNotFoundException($"Path '{canonical}' does not exist on server disk.", fullPath);
+    }
+
+    /// <summary>
+    /// Lists existing untracked files and folders on server disk under tracked roots so the Edit Mod
+    /// autocomplete can suggest valid paths without typos. Excludes protected EbiFetch/SPT core files,
+    /// clutter, and files already owned by any managed mod.
+    /// </summary>
+    public IReadOnlyList<DiskPathSuggestion> ListAvailableDiskPaths(string modId)
+    {
+        var snapshot = manifestStore.GetSnapshot();
+        var ownedByAny = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var ownedByOthers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (id, mod) in snapshot.Mods)
+        {
+            bool isOther = !string.Equals(id, modId, StringComparison.OrdinalIgnoreCase);
+            foreach (var f in mod.Files)
+            {
+                ownedByAny.Add(f.RelativePath);
+                if (isOther)
+                {
+                    ownedByOthers.Add(f.RelativePath);
+                }
+            }
+        }
+
+        var suggestions = new List<DiskPathSuggestion>();
+        var buckets = new (string DiskRel, string CanonicalPrefix, string Side, int MaxDepth)[]
+        {
+            ($"{paths.ActualServerDir}/user/mods", $"{ServerPathService.CanonicalServerDir}/user/mods", FileSides.Server, 6),
+            ("BepInEx/plugins", "BepInEx/plugins", FileSides.Client, 6),
+            ("BepInEx/patchers", "BepInEx/patchers", FileSides.Client, 6),
+            ("BepInEx/config", "BepInEx/config", FileSides.Client, 6),
+            ("EscapeFromTarkov_Data", "EscapeFromTarkov_Data", FileSides.Client, 6)
+        };
+
+        foreach (var (diskRel, canonicalPrefix, side, maxDepth) in buckets)
+        {
+            string rootFull = Path.Combine(paths.GameRoot, diskRel.Replace('/', Path.DirectorySeparatorChar));
+            if (!Directory.Exists(rootFull))
+            {
+                continue;
+            }
+
+            var dirsWithUntracked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var dirsWithOtherOwner = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var fileSuggestions = new List<DiskPathSuggestion>();
+
+            ScanAvailableBucket(
+                rootFull,
+                rootFull,
+                canonicalPrefix,
+                side,
+                depth: 0,
+                maxDepth: maxDepth,
+                ownedByAny: ownedByAny,
+                ownedByOthers: ownedByOthers,
+                dirsWithUntracked: dirsWithUntracked,
+                dirsWithOtherOwner: dirsWithOtherOwner,
+                fileSuggestions: fileSuggestions);
+
+            foreach (string dirPath in dirsWithUntracked.OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!dirsWithOtherOwner.Contains(dirPath))
+                {
+                    suggestions.Add(new DiskPathSuggestion(dirPath, IsDirectory: true, side));
+                }
+            }
+
+            suggestions.AddRange(fileSuggestions.OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase));
+        }
+
+        return suggestions
+            .OrderByDescending(s => s.IsDirectory)
+            .ThenBy(s => s.RelativePath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private void ScanAvailableBucket(
+        string bucketRootFull,
+        string currentDirFull,
+        string canonicalPrefix,
+        string side,
+        int depth,
+        int maxDepth,
+        HashSet<string> ownedByAny,
+        HashSet<string> ownedByOthers,
+        HashSet<string> dirsWithUntracked,
+        HashSet<string> dirsWithOtherOwner,
+        List<DiskPathSuggestion> fileSuggestions)
+    {
+        if (depth > maxDepth || fileSuggestions.Count >= 4000)
+        {
+            return;
+        }
+
+        IEnumerable<string> files;
+        try { files = Directory.EnumerateFiles(currentDirFull); }
+        catch { return; }
+
+        foreach (string fileFull in files)
+        {
+            var fi = new FileInfo(fileFull);
+            if (fi.LinkTarget is not null) continue;
+
+            string relFromBucket = Path.GetRelativePath(bucketRootFull, fileFull).Replace('\\', '/').TrimStart('/');
+            string canonical = $"{canonicalPrefix}/{relFromBucket}";
+
+            if (ArchiveNormalizer.IsClutterPath(canonical) ||
+                paths.IsProtectedSelfPath(canonical) ||
+                ProtectedEditablePaths.Contains(canonical) ||
+                canonical.StartsWith("BepInEx/plugins/spt/", StringComparison.OrdinalIgnoreCase) ||
+                canonical.Equals("BepInEx/patchers/spt-prepatch.dll", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (ownedByOthers.Contains(canonical))
+            {
+                MarkAncestorDirs(canonicalPrefix, relFromBucket, dirsWithOtherOwner);
+                continue;
+            }
+
+            if (!ownedByAny.Contains(canonical))
+            {
+                fileSuggestions.Add(new DiskPathSuggestion(canonical, IsDirectory: false, side));
+                MarkAncestorDirs(canonicalPrefix, relFromBucket, dirsWithUntracked);
+            }
+        }
+
+        if (depth >= maxDepth)
+        {
+            return;
+        }
+
+        IEnumerable<string> subDirs;
+        try { subDirs = Directory.EnumerateDirectories(currentDirFull); }
+        catch { return; }
+
+        foreach (string subDir in subDirs)
+        {
+            var di = new DirectoryInfo(subDir);
+            if (di.LinkTarget is not null) continue;
+
+            string relFromBucket = Path.GetRelativePath(bucketRootFull, subDir).Replace('\\', '/').TrimStart('/');
+            string canonicalDir = $"{canonicalPrefix}/{relFromBucket}";
+
+            if (paths.IsProtectedSelfPath(canonicalDir) ||
+                canonicalDir.Equals("BepInEx/plugins/spt", StringComparison.OrdinalIgnoreCase) ||
+                di.Name.Equals("__MACOSX", StringComparison.OrdinalIgnoreCase) ||
+                di.Name.StartsWith(".git", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            ScanAvailableBucket(
+                bucketRootFull,
+                subDir,
+                canonicalPrefix,
+                side,
+                depth + 1,
+                maxDepth,
+                ownedByAny,
+                ownedByOthers,
+                dirsWithUntracked,
+                dirsWithOtherOwner,
+                fileSuggestions);
+        }
+    }
+
+    private static void MarkAncestorDirs(string canonicalPrefix, string relFromBucket, HashSet<string> targetSet)
+    {
+        int slash = relFromBucket.LastIndexOf('/');
+        while (slash > 0)
+        {
+            string parentRel = relFromBucket[..slash];
+            targetSet.Add($"{canonicalPrefix}/{parentRel}");
+            slash = parentRel.LastIndexOf('/');
+        }
+    }
+
+    /// <summary>
+    /// Updates a managed mod's metadata (name, version, Forge link, description) and tracked file list
+    /// without deleting untracked files from disk. Newly added paths are validated and hashed from disk.
+    /// </summary>
+    public async Task<ModAttributeUpdateResult> UpdateModAttributesAsync(
+        ModAttributeUpdateRequest request,
+        CancellationToken cancellationToken = default,
+        IProgress<ModInstallProgress>? progress = null)
+    {
+        if (string.IsNullOrWhiteSpace(request.ModId))
+        {
+            throw new ArgumentException("ModId is required.", nameof(request));
+        }
+
+        string nextName = (request.Name ?? string.Empty).Trim();
+        if (nextName.Length == 0)
+        {
+            throw new ArgumentException("Mod name cannot be empty.", nameof(request));
+        }
+
+        string nextVersion = (request.Version ?? string.Empty).Trim();
+        if (nextVersion.Length == 0)
+        {
+            throw new ArgumentException("Version cannot be empty.", nameof(request));
+        }
+
+        string nextDescription = (request.Description ?? string.Empty).Trim();
+        string? nextForgeUrl = string.IsNullOrWhiteSpace(request.ForgeUrl) ? null : request.ForgeUrl.Trim();
+        int? nextForgeId = request.ForgeId is > 0 ? request.ForgeId : null;
+
+        var snapshot = manifestStore.GetSnapshot();
+        if (!snapshot.Mods.TryGetValue(request.ModId, out var existing))
+        {
+            throw new KeyNotFoundException($"Mod '{request.ModId}' is not in manifest.");
+        }
+
+        var ownedByOthers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (otherId, otherMod) in snapshot.Mods)
+        {
+            if (string.Equals(otherId, request.ModId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            foreach (var f in otherMod.Files)
+            {
+                ownedByOthers[f.RelativePath] = otherMod.Name;
+            }
+        }
+
+        var removeSet = new HashSet<string>(
+            request.RemovePaths
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Select(p => p.Replace('\\', '/').TrimStart('/')),
+            StringComparer.OrdinalIgnoreCase);
+
+        var remainingFiles = existing.Files
+            .Where(f => !removeSet.Contains(f.RelativePath))
+            .ToList();
+        int removedCount = existing.Files.Count - remainingFiles.Count;
+
+        var remainingSet = new HashSet<string>(
+            remainingFiles.Select(f => f.RelativePath),
+            StringComparer.OrdinalIgnoreCase);
+
+        var toHash = new List<(string RelativePath, string Side, string FullPath)>();
+        var seenAdd = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string rawAdd in request.AddPaths)
+        {
+            if (string.IsNullOrWhiteSpace(rawAdd))
+            {
+                continue;
+            }
+
+            foreach (var (canonical, side) in ExpandDiskPath(rawAdd))
+            {
+                if (ownedByOthers.TryGetValue(canonical, out string? ownerName))
+                {
+                    throw new InvalidOperationException(
+                        $"Path '{canonical}' is already tracked by another mod ('{ownerName}').");
+                }
+
+                if (remainingSet.Contains(canonical) || !seenAdd.Add(canonical))
+                {
+                    continue;
+                }
+
+                toHash.Add((canonical, side, paths.ResolveSafeFullPath(canonical)));
+            }
+        }
+
+        if (remainingFiles.Count + toHash.Count == 0)
+        {
+            throw new InvalidOperationException(
+                "A mod must track at least one file. Use the Delete button to remove a mod.");
+        }
+
+        var addedEntries = new ModFileEntry[toHash.Count];
+        if (toHash.Count > 0)
+        {
+            int doneCount = 0;
+            await Task.Run(() =>
+            {
+                var opts = new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8),
+                    CancellationToken = cancellationToken
+                };
+                Parallel.For(0, toHash.Count, opts, i =>
+                {
+                    var (rel, side, full) = toHash[i];
+                    var fi = new FileInfo(full);
+                    addedEntries[i] = new ModFileEntry
+                    {
+                        RelativePath = rel,
+                        Sha256 = ComputeDiskFileSha256(full),
+                        Size = fi.Length,
+                        Side = side
+                    };
+                    int done = Interlocked.Increment(ref doneCount);
+                    progress?.Report(new ModInstallProgress("Hashing added paths...", done, toHash.Count, rel, fi.Length));
+                });
+            }, cancellationToken);
+        }
+
+        var finalFiles = remainingFiles
+            .Concat(addedEntries)
+            .OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        await _opGate.WaitAsync(cancellationToken);
+        try
+        {
+            ModEntry? savedEntry = null;
+            List<string> changes = [];
+
+            await manifestStore.UpdateAsync(doc =>
+            {
+                if (!doc.Mods.TryGetValue(request.ModId, out var current))
+                {
+                    throw new KeyNotFoundException($"Mod '{request.ModId}' is not in manifest.");
+                }
+
+                if (!string.Equals(current.Name, nextName, StringComparison.Ordinal))
+                    changes.Add($"name '{current.Name}' → '{nextName}'");
+                if (!string.Equals(current.Version, nextVersion, StringComparison.Ordinal))
+                    changes.Add($"version {current.Version} → {nextVersion}");
+                if (current.ForgeId != nextForgeId || !string.Equals(current.ForgeUrl, nextForgeUrl, StringComparison.OrdinalIgnoreCase))
+                    changes.Add(nextForgeUrl is null && nextForgeId is null ? "Forge link cleared" : "Forge link updated");
+                if (!string.Equals(current.Description, nextDescription, StringComparison.Ordinal))
+                    changes.Add("description updated");
+                if (addedEntries.Length > 0)
+                    changes.Add($"+{addedEntries.Length} path(s)");
+                if (removedCount > 0)
+                    changes.Add($"-{removedCount} path(s)");
+
+                bool bumpUpdatedAt = addedEntries.Length > 0 || removedCount > 0 ||
+                                     !string.Equals(current.Version, nextVersion, StringComparison.Ordinal);
+
+                savedEntry = current with
+                {
+                    Name = nextName,
+                    Version = nextVersion,
+                    ForgeId = nextForgeId,
+                    ForgeUrl = nextForgeUrl,
+                    Description = nextDescription,
+                    Files = finalFiles,
+                    UpdatedAt = bumpUpdatedAt ? DateTimeOffset.UtcNow : current.UpdatedAt
+                };
+
+                doc.Mods[request.ModId] = savedEntry;
+                return doc;
+            }, cancellationToken);
+
+            if (changes.Count > 0)
+            {
+                activityLog?.Record(
+                    ActivityActions.Config,
+                    request.ModId,
+                    nextName,
+                    $"Edited mod attributes ({string.Join(", ", changes)})");
+            }
+
+            logger.LogInformation(
+                "EbiFetch: updated attributes for '{ModId}' ({Added} added, {Removed} untracked).",
+                request.ModId, addedEntries.Length, removedCount);
+
+            return new ModAttributeUpdateResult(request.ModId, savedEntry!, addedEntries.Length, removedCount);
+        }
+        finally
+        {
+            _opGate.Release();
+        }
     }
 
     public static bool IsConfigLikePath(string canonicalRelativePath)

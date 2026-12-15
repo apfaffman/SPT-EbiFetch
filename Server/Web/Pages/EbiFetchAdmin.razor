@@ -504,12 +504,23 @@
                                         }
                                         else
                                         {
-                                            <MudIconButton Icon="@Icons.Material.Filled.Delete"
-                                                           Color="Color.Error"
-                                                           Size="Size.Small"
-                                                           Disabled="@_isBusy"
-                                                           OnClick="@(() => _pendingDeleteModId = modId)"
-                                                           aria-label="Delete mod" />
+                                            bool isEditingRow = string.Equals(_editingModId, modId, StringComparison.OrdinalIgnoreCase);
+                                            <MudTooltip Text="Edit mod attributes & tracked paths">
+                                                <MudIconButton Icon="@Icons.Material.Filled.Edit"
+                                                               Color="@(isEditingRow ? Color.Primary : Color.Default)"
+                                                               Size="Size.Small"
+                                                               Disabled="@_isBusy"
+                                                               OnClick="@(() => ToggleEditMod(modId, mod))"
+                                                               aria-label="Edit mod" />
+                                            </MudTooltip>
+                                            <MudTooltip Text="Delete mod">
+                                                <MudIconButton Icon="@Icons.Material.Filled.Delete"
+                                                               Color="Color.Error"
+                                                               Size="Size.Small"
+                                                               Disabled="@_isBusy"
+                                                               OnClick="@(() => _pendingDeleteModId = modId)"
+                                                               aria-label="Delete mod" />
+                                            </MudTooltip>
                                         }
                                     </MudTd>
                                 </RowTemplate>
@@ -594,6 +605,275 @@
                                                             Showing first @MaxVisibleTrackedFiles of @filteredFiles.Count matching files — use the filter box or root chips above to narrow results.
                                                         </MudText>
                                                     }
+                                                </MudStack>
+                                            </td>
+                                        </MudTr>
+                                    }
+                                    else if (string.Equals(_editingModId, context.Key, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        var editExisting = context.Value.Files;
+                                        var editFilteredExisting = editExisting
+                                            .Where(f => string.IsNullOrWhiteSpace(_editPathFilter) ||
+                                                        f.RelativePath.Contains(_editPathFilter, StringComparison.OrdinalIgnoreCase) ||
+                                                        f.Side.Contains(_editPathFilter, StringComparison.OrdinalIgnoreCase))
+                                            .OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)
+                                            .ToList();
+                                        var editFilteredAdded = _editPendingAddPaths
+                                            .Where(f => string.IsNullOrWhiteSpace(_editPathFilter) ||
+                                                        f.RelativePath.Contains(_editPathFilter, StringComparison.OrdinalIgnoreCase) ||
+                                                        f.Side.Contains(_editPathFilter, StringComparison.OrdinalIgnoreCase))
+                                            .OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)
+                                            .ToList();
+                                        int editRemainingCount = editExisting.Count - _editPendingRemovePaths.Count + _editPendingAddPaths.Count;
+                                        <MudTr>
+                                            <td colspan="8" style="padding: 12px 16px 16px 16px; background: rgba(0,0,0,0.22);">
+                                                <MudStack Spacing="2">
+                                                    <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
+                                                        <MudText Typo="Typo.subtitle2">
+                                                            Edit Mod Attributes — <code>@context.Key</code>
+                                                        </MudText>
+                                                        <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                                            @editRemainingCount tracked file(s) after save
+                                                            @if (_editPendingAddPaths.Count > 0 || _editPendingRemovePaths.Count > 0)
+                                                            {
+                                                                <span> · +@_editPendingAddPaths.Count to add / -@_editPendingRemovePaths.Count to untrack</span>
+                                                            }
+                                                        </MudText>
+                                                    </MudStack>
+
+                                                    <MudGrid Spacing="2">
+                                                        <MudItem xs="12" sm="6" md="4">
+                                                            <MudTextField @bind-Value="_editName"
+                                                                          Label="Mod Name"
+                                                                          Variant="Variant.Outlined"
+                                                                          Margin="Margin.Dense"
+                                                                          Disabled="@_isBusy" />
+                                                        </MudItem>
+                                                        <MudItem xs="12" sm="6" md="2">
+                                                            <MudTextField @bind-Value="_editVersion"
+                                                                          Label="Version"
+                                                                          Variant="Variant.Outlined"
+                                                                          Margin="Margin.Dense"
+                                                                          Disabled="@_isBusy" />
+                                                        </MudItem>
+                                                        <MudItem xs="12" sm="9" md="4">
+                                                            <MudTextField @bind-Value="_editForgeInput"
+                                                                          Label="Forge URL or Mod/Addon ID"
+                                                                          Placeholder="e.g. 2441, sp-mod.com/mod/..., /addon/..., or blank"
+                                                                          Variant="Variant.Outlined"
+                                                                          Margin="Margin.Dense"
+                                                                          Disabled="@_isBusy" />
+                                                        </MudItem>
+                                                        <MudItem xs="12" sm="3" md="2" Class="d-flex align-center">
+                                                            <MudButton Variant="Variant.Outlined"
+                                                                       Color="Color.Info"
+                                                                       StartIcon="@Icons.Material.Filled.Search"
+                                                                       Disabled="@(_isBusy || string.IsNullOrWhiteSpace(_editForgeInput))"
+                                                                       OnClick="LookupEditForgeAsync"
+                                                                       FullWidth="true">
+                                                                Lookup
+                                                            </MudButton>
+                                                        </MudItem>
+                                                        <MudItem xs="12">
+                                                            <MudTextField @bind-Value="_editDescription"
+                                                                          Label="Description"
+                                                                          Variant="Variant.Outlined"
+                                                                          Margin="Margin.Dense"
+                                                                          Lines="2"
+                                                                          Disabled="@_isBusy" />
+                                                        </MudItem>
+                                                    </MudGrid>
+
+                                                    <MudDivider Class="my-1" />
+
+                                                    <MudStack Spacing="1">
+                                                        <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                                            <strong>Tracked Paths:</strong> Add an existing file or folder from server disk, or untrack paths from <code>manifest.json</code> (untracking does not delete files from disk).
+                                                        </MudText>
+                                                        <MudGrid Spacing="2">
+                                                            <MudItem xs="12" sm="9" md="10">
+                                                                <MudAutocomplete T="string"
+                                                                                 @bind-Value="_editNewPathInput"
+                                                                                 Label="Add file or folder path on server disk"
+                                                                                 Placeholder="Click or type to search existing server files & folders..."
+                                                                                 SearchFunc="SearchEditDiskPathsAsync"
+                                                                                 CoerceText="true"
+                                                                                 CoerceValue="true"
+                                                                                 Clearable="true"
+                                                                                 ResetValueOnEmptyText="true"
+                                                                                 MaxItems="60"
+                                                                                 MinCharacters="0"
+                                                                                 Dense="true"
+                                                                                 Variant="Variant.Outlined"
+                                                                                 Margin="Margin.Dense"
+                                                                                 Disabled="@_isBusy">
+                                                                    <ItemTemplate Context="pathValue">
+                                                                        @{
+                                                                            bool isDir = _editAvailableDirSet.Contains(pathValue);
+                                                                        }
+                                                                        <div class="d-flex align-center justify-space-between" style="width:100%; gap:8px;">
+                                                                            <code style="font-size:0.78rem; word-break:break-all;">@pathValue</code>
+                                                                            <MudChip T="string"
+                                                                                     Size="Size.Small"
+                                                                                     Color="@(isDir ? Color.Primary : Color.Default)"
+                                                                                     Variant="Variant.Outlined"
+                                                                                     Style="margin:0; height:18px; flex-shrink:0;">
+                                                                                @(isDir ? "folder" : "file")
+                                                                            </MudChip>
+                                                                        </div>
+                                                                    </ItemTemplate>
+                                                                </MudAutocomplete>
+                                                            </MudItem>
+                                                            <MudItem xs="12" sm="3" md="2" Class="d-flex align-center">
+                                                                <MudButton Variant="Variant.Outlined"
+                                                                           Color="Color.Primary"
+                                                                           StartIcon="@Icons.Material.Filled.Add"
+                                                                           Disabled="@(_isBusy || string.IsNullOrWhiteSpace(_editNewPathInput))"
+                                                                           OnClick="@(() => StageAddEditPath(context.Key))"
+                                                                           FullWidth="true">
+                                                                    Add Path
+                                                                </MudButton>
+                                                            </MudItem>
+                                                        </MudGrid>
+                                                        <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                                            @if (_editAvailablePaths.Count == 0)
+                                                            {
+                                                                <span>No untracked paths available on disk under tracked roots (already-tracked files are hidden).</span>
+                                                            }
+                                                            else
+                                                            {
+                                                                <span>@_editAvailablePaths.Count untracked path(s) available on disk (already-tracked files are hidden).</span>
+                                                            }
+                                                        </MudText>
+                                                    </MudStack>
+
+                                                    <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
+                                                        <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="1" Wrap="Wrap.Wrap">
+                                                            <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                                                Showing @editFilteredAdded.Count queued add(s) &amp; @editFilteredExisting.Count existing path(s)
+                                                            </MudText>
+                                                            @if (_editPendingAddPaths.Count > 0)
+                                                            {
+                                                                <MudButton Size="Size.Small" Variant="Variant.Text" Color="Color.Warning" OnClick="@(() => _editPendingAddPaths.Clear())">
+                                                                    Clear Queued Adds
+                                                                </MudButton>
+                                                            }
+                                                            @if (_editPendingRemovePaths.Count > 0)
+                                                            {
+                                                                <MudButton Size="Size.Small" Variant="Variant.Text" Color="Color.Info" OnClick="@(() => _editPendingRemovePaths.Clear())">
+                                                                    Undo All Untracks
+                                                                </MudButton>
+                                                            }
+                                                        </MudStack>
+                                                        <MudTextField @bind-Value="_editPathFilter"
+                                                                      Placeholder="Filter tracked paths..."
+                                                                      Adornment="Adornment.Start"
+                                                                      AdornmentIcon="@Icons.Material.Filled.Search"
+                                                                      Immediate="true"
+                                                                      Clearable="true"
+                                                                      Margin="Margin.Dense"
+                                                                      Variant="Variant.Outlined"
+                                                                      Style="max-width: 280px;" />
+                                                    </MudStack>
+
+                                                    <div style="max-height: 280px; overflow-y: auto; border: 1px solid rgba(255,255,255,0.08); border-radius: 4px;">
+                                                        <MudSimpleTable Dense="true" Hover="true" FixedHeader="true" Elevation="0">
+                                                            <thead>
+                                                                <tr>
+                                                                    <th style="width: 82px;">Side</th>
+                                                                    <th>Relative Path</th>
+                                                                    <th style="width: 95px; text-align:right;">Size</th>
+                                                                    <th style="width: 90px; text-align:right;">Track</th>
+                                                                </tr>
+                                                            </thead>
+                                                            <tbody>
+                                                                @foreach (var addItem in editFilteredAdded.Take(MaxVisibleTrackedFiles))
+                                                                {
+                                                                    string addRel = addItem.RelativePath;
+                                                                    <tr>
+                                                                        <td>
+                                                                            <MudChip T="string" Size="Size.Small" Color="Color.Success" Variant="Variant.Outlined" Style="margin:0; height:20px;">
+                                                                                +new
+                                                                            </MudChip>
+                                                                        </td>
+                                                                        <td>
+                                                                            <code style="font-size: 0.78rem; word-break: break-all;">@addRel</code>
+                                                                            <MudText Typo="Typo.caption" Color="Color.Secondary" Class="ml-1">(@addItem.Side)</MudText>
+                                                                        </td>
+                                                                        <td style="text-align:right; white-space:nowrap;">—</td>
+                                                                        <td style="text-align:right;">
+                                                                            <MudTooltip Text="Remove queued addition">
+                                                                                <MudIconButton Icon="@Icons.Material.Filled.Close"
+                                                                                               Size="Size.Small"
+                                                                                               Color="Color.Warning"
+                                                                                               OnClick="@(() => UnstageAddedEditPath(addRel))" />
+                                                                            </MudTooltip>
+                                                                        </td>
+                                                                    </tr>
+                                                                }
+                                                                @foreach (var f in editFilteredExisting.Take(Math.Max(0, MaxVisibleTrackedFiles - editFilteredAdded.Count)))
+                                                                {
+                                                                    string relPath = f.RelativePath;
+                                                                    bool markedRemove = _editPendingRemovePaths.Contains(relPath);
+                                                                    <tr style="@(markedRemove ? "opacity: 0.5; text-decoration: line-through;" : string.Empty)">
+                                                                        <td>
+                                                                            <MudChip T="string"
+                                                                                     Size="Size.Small"
+                                                                                     Color="@(f.Side == FileSides.Client ? Color.Info : Color.Secondary)"
+                                                                                     Variant="Variant.Text"
+                                                                                     Style="margin:0; height:20px;">
+                                                                                @f.Side
+                                                                            </MudChip>
+                                                                        </td>
+                                                                        <td><code style="font-size: 0.78rem; word-break: break-all;">@relPath</code></td>
+                                                                        <td style="text-align:right; white-space:nowrap;">@FormatBytes(f.Size)</td>
+                                                                        <td style="text-align:right;">
+                                                                            @if (markedRemove)
+                                                                            {
+                                                                                <MudTooltip Text="Keep tracked (undo)">
+                                                                                    <MudIconButton Icon="@Icons.Material.Filled.Undo"
+                                                                                                   Size="Size.Small"
+                                                                                                   Color="Color.Info"
+                                                                                                   OnClick="@(() => _editPendingRemovePaths.Remove(relPath))" />
+                                                                                </MudTooltip>
+                                                                            }
+                                                                            else
+                                                                            {
+                                                                                <MudTooltip Text="Untrack from manifest (keeps file on disk)">
+                                                                                    <MudIconButton Icon="@Icons.Material.Filled.RemoveCircleOutline"
+                                                                                                   Size="Size.Small"
+                                                                                                   Color="Color.Error"
+                                                                                                   OnClick="@(() => _editPendingRemovePaths.Add(relPath))" />
+                                                                                </MudTooltip>
+                                                                            }
+                                                                        </td>
+                                                                    </tr>
+                                                                }
+                                                            </tbody>
+                                                        </MudSimpleTable>
+                                                    </div>
+
+                                                    @if (editFilteredExisting.Count + editFilteredAdded.Count > MaxVisibleTrackedFiles)
+                                                    {
+                                                        <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                                            Showing first @MaxVisibleTrackedFiles of @(editFilteredExisting.Count + editFilteredAdded.Count) paths — use the filter box above to find specific files.
+                                                        </MudText>
+                                                    }
+
+                                                    <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
+                                                        <MudButton Variant="Variant.Filled"
+                                                                   Color="Color.Success"
+                                                                   StartIcon="@Icons.Material.Filled.Save"
+                                                                   Disabled="@(_isBusy || string.IsNullOrWhiteSpace(_editName) || string.IsNullOrWhiteSpace(_editVersion) || editRemainingCount <= 0)"
+                                                                   OnClick="@(() => SaveEditModAsync(context.Key))">
+                                                            Save Changes
+                                                        </MudButton>
+                                                        <MudButton Variant="Variant.Text"
+                                                                   Disabled="@_isBusy"
+                                                                   OnClick="CloseEditMod">
+                                                            Cancel
+                                                        </MudButton>
+                                                    </MudStack>
                                                 </MudStack>
                                             </td>
                                         </MudTr>
@@ -1545,6 +1825,19 @@
     private string _modFilter = string.Empty;
     private string? _expandedModId;
     private string _fileFilter = string.Empty;
+
+    // Inline mod attribute/path edit state
+    private string? _editingModId;
+    private string _editName = string.Empty;
+    private string _editVersion = string.Empty;
+    private string _editForgeInput = string.Empty;
+    private string _editDescription = string.Empty;
+    private string _editNewPathInput = string.Empty;
+    private string _editPathFilter = string.Empty;
+    private List<(string RelativePath, string Side)> _editPendingAddPaths = [];
+    private HashSet<string> _editPendingRemovePaths = new(StringComparer.OrdinalIgnoreCase);
+    private IReadOnlyList<DiskPathSuggestion> _editAvailablePaths = [];
+    private HashSet<string> _editAvailableDirSet = new(StringComparer.OrdinalIgnoreCase);
     private bool _isBusy;
     private string _busyMessage = string.Empty;
     private string _busyDetail = string.Empty;
@@ -2304,9 +2597,235 @@
         }
         else
         {
+            _editingModId = null;
             _expandedModId = modId;
             _fileFilter = string.Empty;
         }
+    }
+
+    private void ToggleEditMod(string modId, ModEntry mod)
+    {
+        if (string.Equals(_editingModId, modId, StringComparison.OrdinalIgnoreCase))
+        {
+            CloseEditMod();
+            return;
+        }
+
+        _expandedModId = null;
+        _pendingDeleteModId = null;
+        _editingModId = modId;
+        _editName = mod.Name;
+        _editVersion = mod.Version;
+        _editForgeInput = !string.IsNullOrWhiteSpace(mod.ForgeUrl)
+            ? mod.ForgeUrl
+            : (mod.ForgeId is > 0 ? mod.ForgeId.Value.ToString() : string.Empty);
+        _editDescription = mod.Description;
+        _editNewPathInput = string.Empty;
+        _editPathFilter = string.Empty;
+        _editPendingAddPaths = [];
+        _editPendingRemovePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        RefreshEditAvailablePaths(modId);
+    }
+
+    private void RefreshEditAvailablePaths(string modId)
+    {
+        _editAvailablePaths = Installer.ListAvailableDiskPaths(modId);
+        _editAvailableDirSet = new HashSet<string>(
+            _editAvailablePaths.Where(p => p.IsDirectory).Select(p => p.RelativePath),
+            StringComparer.OrdinalIgnoreCase);
+    }
+
+    private Task<IEnumerable<string>> SearchEditDiskPathsAsync(string? value, CancellationToken _)
+    {
+        var queued = new HashSet<string>(_editPendingAddPaths.Select(p => p.RelativePath), StringComparer.OrdinalIgnoreCase);
+        IEnumerable<DiskPathSuggestion> source = _editAvailablePaths.Where(p => !queued.Contains(p.RelativePath));
+
+        if (!string.IsNullOrWhiteSpace(value))
+        {
+            string q = value.Trim().Replace('\\', '/');
+            source = source.Where(p => p.RelativePath.Contains(q, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return Task.FromResult(source.Take(60).Select(p => p.RelativePath));
+    }
+
+    private void CloseEditMod()
+    {
+        _editingModId = null;
+        _editNewPathInput = string.Empty;
+        _editPathFilter = string.Empty;
+        _editPendingAddPaths = [];
+        _editPendingRemovePaths.Clear();
+        _editAvailablePaths = [];
+        _editAvailableDirSet.Clear();
+    }
+
+    private async Task LookupEditForgeAsync()
+    {
+        if (!ForgeClient.TryParseForgeResource(_editForgeInput, out int resourceId, out bool isAddon))
+        {
+            Notify("Enter a valid sp-mod.com mod/addon URL or numeric Forge ID.", Severity.Warning);
+            return;
+        }
+
+        string label = isAddon ? $"Forge addon #{resourceId}" : $"Forge mod #{resourceId}";
+        await RunBusyAsync($"Looking up {label}...", async () =>
+        {
+            var info = isAddon
+                ? await ForgeClient.GetAddonAsync(resourceId)
+                : await ForgeClient.GetModAsync(resourceId);
+
+            _editForgeInput = info.DetailUrl;
+            if (!string.IsNullOrWhiteSpace(info.Name))
+            {
+                _editName = info.Name;
+            }
+            if (!string.IsNullOrWhiteSpace(info.Description))
+            {
+                _editDescription = info.Description;
+            }
+
+            Notify($"Matched {info.Name} ({info.DetailUrl}). Click Save Changes to apply.", Severity.Info);
+        });
+    }
+
+    private void StageAddEditPath(string modId)
+    {
+        string raw = _editNewPathInput.Trim();
+        if (raw.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var expanded = Installer.ExpandDiskPath(raw);
+            var existingPaths = _manifest.Mods.TryGetValue(modId, out var currentMod)
+                ? new HashSet<string>(currentMod.Files.Select(f => f.RelativePath), StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var queuedPaths = new HashSet<string>(_editPendingAddPaths.Select(p => p.RelativePath), StringComparer.OrdinalIgnoreCase);
+
+            var ownedByOthers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (otherId, otherMod) in _manifest.Mods)
+            {
+                if (string.Equals(otherId, modId, StringComparison.OrdinalIgnoreCase)) continue;
+                foreach (var f in otherMod.Files)
+                {
+                    ownedByOthers[f.RelativePath] = otherMod.Name;
+                }
+            }
+
+            int added = 0;
+            int restored = 0;
+            foreach (var item in expanded)
+            {
+                if (ownedByOthers.TryGetValue(item.RelativePath, out string? ownerName))
+                {
+                    Notify($"Cannot add '{item.RelativePath}': already tracked by '{ownerName}'.", Severity.Warning);
+                    return;
+                }
+
+                if (_editPendingRemovePaths.Remove(item.RelativePath))
+                {
+                    restored++;
+                    continue;
+                }
+
+                if (existingPaths.Contains(item.RelativePath) || !queuedPaths.Add(item.RelativePath))
+                {
+                    continue;
+                }
+
+                _editPendingAddPaths.Add(item);
+                added++;
+            }
+
+            _editNewPathInput = string.Empty;
+            if (added == 0 && restored == 0)
+            {
+                Notify("All matched file(s) are already tracked by this mod.", Severity.Info);
+            }
+            else
+            {
+                Notify($"Queued {added} new file(s){(restored > 0 ? $" (restored {restored})" : string.Empty)}. Click Save Changes to apply.", Severity.Info);
+            }
+        }
+        catch (Exception ex)
+        {
+            Notify(ex.Message, Severity.Error);
+        }
+    }
+
+    private void UnstageAddedEditPath(string relativePath)
+    {
+        _editPendingAddPaths.RemoveAll(p => string.Equals(p.RelativePath, relativePath, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private async Task SaveEditModAsync(string modId)
+    {
+        string name = _editName.Trim();
+        string version = _editVersion.Trim();
+        string description = _editDescription.Trim();
+        string rawForge = _editForgeInput.Trim();
+
+        await RunBusyAsync($"Saving attributes for {name}...", async () =>
+        {
+            int? forgeId = null;
+            string? forgeUrl = null;
+
+            if (!string.IsNullOrWhiteSpace(rawForge))
+            {
+                if (ForgeClient.TryParseForgeResource(rawForge, out int parsedId, out bool isAddon))
+                {
+                    if (!isAddon)
+                    {
+                        forgeId = parsedId;
+                    }
+
+                    try
+                    {
+                        var info = isAddon
+                            ? await ForgeClient.GetAddonAsync(parsedId)
+                            : await ForgeClient.GetModAsync(parsedId);
+                        forgeUrl = info.DetailUrl;
+                        if (string.IsNullOrWhiteSpace(description) && !string.IsNullOrWhiteSpace(info.Description))
+                        {
+                            description = info.Description;
+                        }
+                    }
+                    catch
+                    {
+                        forgeUrl = rawForge.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                            ? rawForge
+                            : $"https://sp-mod.com/{(isAddon ? "addon" : "mod")}/{parsedId}";
+                    }
+                }
+                else
+                {
+                    forgeUrl = rawForge;
+                }
+            }
+
+            var res = await Installer.UpdateModAttributesAsync(new ModAttributeUpdateRequest
+            {
+                ModId = modId,
+                Name = name,
+                Version = version,
+                ForgeId = forgeId,
+                ForgeUrl = forgeUrl,
+                Description = description,
+                AddPaths = _editPendingAddPaths.Select(p => p.RelativePath).ToList(),
+                RemovePaths = _editPendingRemovePaths.ToList()
+            }, progress: CreateInstallProgress());
+
+            ForgeClient.InvalidateUpdateCache();
+            _updates.Remove(modId);
+            _manifest = ManifestStore.GetSnapshot();
+            CloseEditMod();
+            Notify(
+                $"Saved '{res.Entry.Name}' (+{res.AddedPathCount} path(s), -{res.RemovedPathCount} untracked).",
+                Severity.Success);
+        });
     }
 
     private void ToggleRootFilter(string root)

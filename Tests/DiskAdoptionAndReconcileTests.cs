@@ -186,6 +186,122 @@ public sealed class DiskAdoptionAndReconcileTests : IDisposable
         Assert.DoesNotContain(remaining, d => d.Key.Contains("CoolServer", StringComparison.OrdinalIgnoreCase));
     }
 
+    [Fact]
+    public async Task UpdateModAttributesAsync_EditsMetadataAddsFileAndDirUntracksSafelyAndRejectsBadPaths()
+    {
+        await _store.LoadAsync();
+
+        // Install two mods so we can test cross-mod path ownership conflict too
+        string zipA = CreateZip("modA.zip", new()
+        {
+            ["BepInEx/plugins/ModA/ModA.dll"] = "moda-dll",
+            ["BepInEx/config/ModA.cfg"] = "a=1"
+        });
+        await _installer.InstallOrUpdateFromArchiveAsync(zipA, new ModInstallRequest
+        {
+            ModId = "mod-a",
+            Name = "Mod A",
+            Version = "1.0.0",
+            Tier = ModTiers.Enforced
+        });
+
+        string zipB = CreateZip("modB.zip", new()
+        {
+            ["BepInEx/plugins/ModB/ModB.dll"] = "modb-dll"
+        });
+        await _installer.InstallOrUpdateFromArchiveAsync(zipB, new ModInstallRequest
+        {
+            ModId = "mod-b",
+            Name = "Mod B",
+            Version = "1.0.0",
+            Tier = ModTiers.Optional
+        });
+
+        // Create extra files on disk (a single server config + a client folder containing a DLL and clutter README.md)
+        WriteFile("SPT_Runtime/user/mods/ModAServer/Server.dll", "srv-dll-v1");
+        WriteFile("BepInEx/plugins/ModAExtra/Helper.dll", "helper-dll");
+        WriteFile("BepInEx/plugins/ModAExtra/README.md", "ignored-clutter");
+        WriteFile("BepInEx/plugins/EbiFetch.dll", "protected-self");
+
+        // Verify disk path autocomplete suggests untracked folders & files while hiding tracked/protected/clutter paths
+        var suggestions = _installer.ListAvailableDiskPaths("mod-a");
+        Assert.Contains(suggestions, s => s.RelativePath == "BepInEx/plugins/ModAExtra" && s.IsDirectory);
+        Assert.Contains(suggestions, s => s.RelativePath == "BepInEx/plugins/ModAExtra/Helper.dll" && !s.IsDirectory);
+        Assert.Contains(suggestions, s => s.RelativePath == "SPT_Runtime/user/mods/ModAServer/Server.dll" && s.Side == FileSides.Server);
+        Assert.DoesNotContain(suggestions, s => s.RelativePath.Contains("ModB", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(suggestions, s => s.RelativePath.Contains("EbiFetch.dll", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(suggestions, s => s.RelativePath.EndsWith("README.md", StringComparison.OrdinalIgnoreCase));
+
+        // 1. Update metadata, link Forge mod, add single file + whole directory, and untrack ModA.cfg
+        var updated = await _installer.UpdateModAttributesAsync(new ModAttributeUpdateRequest
+        {
+            ModId = "mod-a",
+            Name = "Mod A Renamed",
+            Version = "1.2.0",
+            ForgeId = 3562,
+            ForgeUrl = "https://sp-mod.com/mod/3562/smoker",
+            Description = "Updated description",
+            AddPaths = ["SPT_Runtime/user/mods/ModAServer/Server.dll", "BepInEx/plugins/ModAExtra"],
+            RemovePaths = ["BepInEx/config/ModA.cfg"]
+        });
+
+        Assert.Equal("Mod A Renamed", updated.Entry.Name);
+        Assert.Equal("1.2.0", updated.Entry.Version);
+        Assert.Equal(3562, updated.Entry.ForgeId);
+        Assert.Equal("https://sp-mod.com/mod/3562/smoker", updated.Entry.ForgeUrl);
+        Assert.Equal("Updated description", updated.Entry.Description);
+        Assert.Equal(2, updated.AddedPathCount);
+        Assert.Equal(1, updated.RemovedPathCount);
+
+        // Clutter skipped, sides inferred, hashes match disk, untracked file still exists on disk!
+        Assert.Equal(3, updated.Entry.Files.Count);
+        Assert.Contains(updated.Entry.Files, f => f.RelativePath == "SPT_Runtime/user/mods/ModAServer/Server.dll" && f.Side == FileSides.Server && f.Sha256 == Sha("srv-dll-v1"));
+        Assert.Contains(updated.Entry.Files, f => f.RelativePath == "BepInEx/plugins/ModAExtra/Helper.dll" && f.Side == FileSides.Client && f.Sha256 == Sha("helper-dll"));
+        Assert.DoesNotContain(updated.Entry.Files, f => f.RelativePath.EndsWith("README.md", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(updated.Entry.Files, f => f.RelativePath == "BepInEx/config/ModA.cfg");
+        Assert.True(File.Exists(FullPath("BepInEx/config/ModA.cfg")));
+
+        // 2. Unlink Forge cleanly
+        var unlinked = await _installer.UpdateModAttributesAsync(new ModAttributeUpdateRequest
+        {
+            ModId = "mod-a",
+            Name = "Mod A Renamed",
+            Version = "1.2.0",
+            ForgeId = null,
+            ForgeUrl = null,
+            Description = ""
+        });
+        Assert.Null(unlinked.Entry.ForgeId);
+        Assert.Null(unlinked.Entry.ForgeUrl);
+
+        // 3. Reject unsafe, protected, missing, cross-mod conflicting, and 0-file updates
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _installer.UpdateModAttributesAsync(new ModAttributeUpdateRequest
+        {
+            ModId = "mod-a", Name = "Mod A", Version = "1.2.0",
+            AddPaths = ["BepInEx/plugins/ModB/ModB.dll"]
+        }));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _installer.UpdateModAttributesAsync(new ModAttributeUpdateRequest
+        {
+            ModId = "mod-a", Name = "Mod A", Version = "1.2.0",
+            AddPaths = ["BepInEx/plugins/EbiFetch.dll"]
+        }));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _installer.UpdateModAttributesAsync(new ModAttributeUpdateRequest
+        {
+            ModId = "mod-a", Name = "Mod A", Version = "1.2.0",
+            AddPaths = ["../outside.dll"]
+        }));
+        await Assert.ThrowsAsync<FileNotFoundException>(() => _installer.UpdateModAttributesAsync(new ModAttributeUpdateRequest
+        {
+            ModId = "mod-a", Name = "Mod A", Version = "1.2.0",
+            AddPaths = ["BepInEx/plugins/DoesNotExist.dll"]
+        }));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _installer.UpdateModAttributesAsync(new ModAttributeUpdateRequest
+        {
+            ModId = "mod-b", Name = "Mod B", Version = "1.0.0",
+            RemovePaths = ["BepInEx/plugins/ModB/ModB.dll"]
+        }));
+    }
+
     private string FullPath(string canonicalRel) =>
         Path.Combine(_tempRoot, canonicalRel.Replace('/', Path.DirectorySeparatorChar));
 
