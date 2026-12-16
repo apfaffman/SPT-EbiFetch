@@ -542,6 +542,14 @@ public sealed class ForgeClient : IDisposable
         using var resp = await _dlHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         resp.EnsureSuccessStatusCode();
 
+        // Guard against an HTTPS -> HTTP redirect downgrade to an external host.
+        if (resp.RequestMessage?.RequestUri is { } finalUri &&
+            finalUri.Scheme != Uri.UriSchemeHttps &&
+            !(finalUri.Scheme == Uri.UriSchemeHttp && (finalUri.Host is "127.0.0.1" or "localhost")))
+        {
+            throw new InvalidOperationException($"Refusing insecure redirect target '{finalUri}'.");
+        }
+
         long? totalBytes = resp.Content.Headers.ContentLength;
         string fileName = ResolveArchiveFileName(resp);
         string subDir = Path.Combine(stagingRoot, $"forge-{Guid.NewGuid():N}");

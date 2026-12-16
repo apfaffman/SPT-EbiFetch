@@ -27,16 +27,23 @@ public sealed class EbiFetchHttpListener : IHttpListener
     public const string ApiPrefix = "/ebifetch/api/";
     public const string ClientPluginRelativePath = "BepInEx/plugins/EbiFetch.dll";
     public const string VirtualClientPluginModId = "ebifetch-client";
+    private static readonly string[] BundledHelperNames = ["ebifetch-ui.exe", "ebifetch-ui"];
     public const long MaxCompressedLogRequestBytes = 2L * 1024 * 1024; // 2 MiB compressed multipart cap
+    public const int MaxStatusReportBytes = 16 * 1024; // 16 KiB JSON status check-in cap
     private const int MaxLogUploadsPerWindow = 6;
+    private const int MaxStatusReportsPerWindow = 20;
     private static readonly TimeSpan LogUploadRateWindow = TimeSpan.FromMinutes(1);
     private const string FilesPrefix = "/ebifetch/api/files/";
     private const string LogsPrefix = "/ebifetch/api/logs/";
+    private const string StatusPrefix = "/ebifetch/api/status/";
 
     private readonly object _clientPluginCacheLock = new();
     private (string FullPath, long Length, DateTime LastWriteUtc, string Sha256)? _clientPluginCache;
+    private readonly Dictionary<string, (string FullPath, long Length, DateTime LastWriteUtc, string Sha256)> _helperCache =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly object _rateLock = new();
     private readonly Dictionary<string, Queue<DateTimeOffset>> _uploadRateWindows = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Queue<DateTimeOffset>> _statusRateWindows = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly HashSet<string> AlreadyCompressedExts = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -46,6 +53,7 @@ public sealed class EbiFetchHttpListener : IHttpListener
     private readonly ServerPathService _paths;
     private readonly ManifestStore _manifestStore;
     private readonly LogStoreService _logStore;
+    private readonly ClientStatusService? _clientStatus;
     private readonly ServerConfigService _configService;
     private readonly Func<string, bool> _profileExists;
     private readonly Func<string> _sptVersionProvider;
@@ -55,6 +63,7 @@ public sealed class EbiFetchHttpListener : IHttpListener
         ServerPathService paths,
         ManifestStore manifestStore,
         LogStoreService logStore,
+        ClientStatusService clientStatus,
         ServerConfigService configService,
         SaveServer saveServer,
         ILogger<EbiFetchHttpListener> logger)
@@ -65,7 +74,8 @@ public sealed class EbiFetchHttpListener : IHttpListener
             configService,
             id => MongoId.IsValidMongoId(id) && saveServer.ProfileExists(new MongoId(id)),
             () => ProgramStatics.SPT_VERSION().ToString(),
-            logger)
+            logger,
+            clientStatus)
     {
     }
 
@@ -76,11 +86,13 @@ public sealed class EbiFetchHttpListener : IHttpListener
         ServerConfigService configService,
         Func<string, bool> profileExists,
         Func<string> sptVersionProvider,
-        ILogger<EbiFetchHttpListener> logger)
+        ILogger<EbiFetchHttpListener> logger,
+        ClientStatusService? clientStatus = null)
     {
         _paths = paths;
         _manifestStore = manifestStore;
         _logStore = logStore;
+        _clientStatus = clientStatus;
         _configService = configService;
         _profileExists = profileExists;
         _sptVersionProvider = sptVersionProvider;
@@ -124,6 +136,13 @@ public sealed class EbiFetchHttpListener : IHttpListener
                 return;
             }
 
+            if (HttpMethods.IsPost(method) && path.StartsWith(StatusPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                string profileId = Uri.UnescapeDataString(path[StatusPrefix.Length..].Trim('/'));
+                await HandleClientStatusAsync(context, profileId, cancellationToken);
+                return;
+            }
+
             await WriteJsonErrorAsync(context, StatusCodes.Status404NotFound, "Unknown EbiFetch API endpoint.", cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -145,7 +164,7 @@ public sealed class EbiFetchHttpListener : IHttpListener
         var manifest = _manifestStore.GetSnapshot();
         var payload = new
         {
-            serverVersion = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.1.3",
+            serverVersion = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.2.0",
             sptVersion = _sptVersionProvider(),
             modCount = manifest.Mods.Count
         };
@@ -163,7 +182,7 @@ public sealed class EbiFetchHttpListener : IHttpListener
             !ContainsClientPath(publicMods, ClientPluginRelativePath) &&
             TryGetBundledClientPlugin(out _, out var clientEntry))
         {
-            string version = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.1.3";
+            string version = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.2.0";
             publicMods[VirtualClientPluginModId] = new ModEntry
             {
                 Name = "EbiFetch Client Plugin",
@@ -176,9 +195,20 @@ public sealed class EbiFetchHttpListener : IHttpListener
             };
         }
 
+        List<ClientHelperEntry>? helpers = null;
+        if (manifest.AutoSyncClientPlugin)
+        {
+            var found = GetBundledClientHelpers();
+            if (found.Count > 0)
+            {
+                helpers = found;
+            }
+        }
+
         var publicManifest = manifest with
         {
             LogUploadToken = null,
+            ClientHelpers = helpers,
             Mods = publicMods
         };
 
@@ -207,6 +237,18 @@ public sealed class EbiFetchHttpListener : IHttpListener
         {
             entry = bundledEntry;
             fullPath = bundledPath;
+        }
+        else if (_manifestStore.GetSnapshot().AutoSyncClientPlugin &&
+                 TryGetBundledHelper(relativePath, out string helperFullPath, out var helperEntry))
+        {
+            entry = new ModFileEntry
+            {
+                RelativePath = helperEntry.RelativePath,
+                Sha256 = helperEntry.Sha256,
+                Size = helperEntry.Size,
+                Side = FileSides.Client
+            };
+            fullPath = helperFullPath;
         }
 
         if (entry is null || string.IsNullOrEmpty(fullPath))
@@ -356,6 +398,163 @@ public sealed class EbiFetchHttpListener : IHttpListener
         }
     }
 
+    private async Task HandleClientStatusAsync(
+        HttpContext context,
+        string profileId,
+        CancellationToken cancellationToken)
+    {
+        if (_clientStatus is null)
+        {
+            await WriteJsonErrorAsync(context, StatusCodes.Status503ServiceUnavailable, "Client status tracking is not initialized.", cancellationToken);
+            return;
+        }
+
+        if (!LogStoreService.IsSafeProfileId(profileId) || !_profileExists(profileId))
+        {
+            await WriteJsonErrorAsync(context, StatusCodes.Status403Forbidden, "Unknown or invalid profileId.", cancellationToken);
+            return;
+        }
+
+        string remoteIp = context.Connection.RemoteIpAddress?.ToString() ?? "local";
+        if (!TryAcquireRateSlot(_statusRateWindows, $"{remoteIp}:{profileId}", MaxStatusReportsPerWindow))
+        {
+            context.Response.Headers["Retry-After"] = "60";
+            await WriteJsonErrorAsync(context, StatusCodes.Status429TooManyRequests, "Too many status check-ins.", cancellationToken);
+            return;
+        }
+
+        if (context.Request.ContentLength is > MaxStatusReportBytes)
+        {
+            await WriteJsonErrorAsync(context, StatusCodes.Status413PayloadTooLarge, "Status report exceeds 16 KiB limit.", cancellationToken);
+            return;
+        }
+
+        using var ms = new MemoryStream();
+        byte[] buffer = new byte[4096];
+        int totalRead = 0;
+        int n;
+        while ((n = await context.Request.Body.ReadAsync(buffer, cancellationToken)) > 0)
+        {
+            totalRead += n;
+            if (totalRead > MaxStatusReportBytes)
+            {
+                await WriteJsonErrorAsync(context, StatusCodes.Status413PayloadTooLarge, "Status report exceeds 16 KiB limit.", cancellationToken);
+                return;
+            }
+            ms.Write(buffer, 0, n);
+        }
+
+        ClientStatusReport? report;
+        try
+        {
+            ms.Position = 0;
+            report = await JsonSerializer.DeserializeAsync<ClientStatusReport>(ms, ManifestDocument.JsonOptions, cancellationToken);
+        }
+        catch (JsonException)
+        {
+            await WriteJsonErrorAsync(context, StatusCodes.Status400BadRequest, "Invalid JSON status report.", cancellationToken);
+            return;
+        }
+
+        if (report is null)
+        {
+            await WriteJsonErrorAsync(context, StatusCodes.Status400BadRequest, "Empty status report.", cancellationToken);
+            return;
+        }
+
+        var saved = await _clientStatus.RecordAsync(profileId, report, cancellationToken);
+        await WriteJsonAsync(context, StatusCodes.Status200OK, new { ok = true, recordedAt = saved.LastSeenUtc }, cancellationToken);
+    }
+
+    public ModFileEntry? GetBundledClientPluginEntry() =>
+        TryGetBundledClientPlugin(out _, out var entry) ? entry : null;
+
+    private List<ClientHelperEntry> GetBundledClientHelpers()
+    {
+        var list = new List<ClientHelperEntry>();
+        foreach (string name in BundledHelperNames)
+        {
+            if (TryGetBundledHelper(name, out _, out var helper))
+            {
+                list.Add(helper);
+            }
+        }
+        return list;
+    }
+
+    private bool TryGetBundledHelper(string relativePath, out string fullPath, out ClientHelperEntry helper)
+    {
+        fullPath = string.Empty;
+        helper = null!;
+
+        string? canonicalName = Array.Find(
+            BundledHelperNames,
+            n => n.Equals(relativePath, StringComparison.OrdinalIgnoreCase));
+        if (canonicalName is null)
+        {
+            return false;
+        }
+
+        string? candidate = null;
+        string bundled = Path.Combine(_paths.ClientBundleDir, canonicalName);
+        if (File.Exists(bundled))
+        {
+            candidate = bundled;
+        }
+        else
+        {
+            string fallback = Path.Combine(_paths.GameRoot, canonicalName);
+            if (File.Exists(fallback))
+            {
+                candidate = fallback;
+            }
+        }
+
+        if (candidate is null)
+        {
+            return false;
+        }
+
+        var fi = new FileInfo(candidate);
+        lock (_clientPluginCacheLock)
+        {
+            if (_helperCache.TryGetValue(canonicalName, out var cached) &&
+                string.Equals(cached.FullPath, candidate, StringComparison.OrdinalIgnoreCase) &&
+                cached.Length == fi.Length &&
+                cached.LastWriteUtc == fi.LastWriteTimeUtc)
+            {
+                fullPath = candidate;
+                helper = new ClientHelperEntry
+                {
+                    RelativePath = canonicalName,
+                    Sha256 = cached.Sha256,
+                    Size = cached.Length
+                };
+                return true;
+            }
+        }
+
+        string sha256;
+        using (var fs = new FileStream(candidate, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            sha256 = Convert.ToHexStringLower(SHA256.HashData(fs));
+        }
+
+        lock (_clientPluginCacheLock)
+        {
+            _helperCache[canonicalName] = (candidate, fi.Length, fi.LastWriteTimeUtc, sha256);
+        }
+
+        fullPath = candidate;
+        helper = new ClientHelperEntry
+        {
+            RelativePath = canonicalName,
+            Sha256 = sha256,
+            Size = fi.Length
+        };
+        return true;
+    }
+
     private static bool ContainsClientPath(Dictionary<string, ModEntry> mods, string relativePath)
     {
         foreach (var mod in mods.Values)
@@ -430,27 +629,30 @@ public sealed class EbiFetchHttpListener : IHttpListener
         return true;
     }
 
-    private bool TryAcquireLogUploadSlot(string key)
+    private bool TryAcquireLogUploadSlot(string key) =>
+        TryAcquireRateSlot(_uploadRateWindows, key, MaxLogUploadsPerWindow);
+
+    private bool TryAcquireRateSlot(Dictionary<string, Queue<DateTimeOffset>> windows, string key, int maxPerWindow)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         DateTimeOffset cutoff = now - LogUploadRateWindow;
 
         lock (_rateLock)
         {
-            if (_uploadRateWindows.Count > 512)
+            if (windows.Count > 512)
             {
-                foreach (string k in _uploadRateWindows.Keys.ToList())
+                foreach (string k in windows.Keys.ToList())
                 {
-                    var q = _uploadRateWindows[k];
+                    var q = windows[k];
                     while (q.Count > 0 && q.Peek() < cutoff) q.Dequeue();
-                    if (q.Count == 0) _uploadRateWindows.Remove(k);
+                    if (q.Count == 0) windows.Remove(k);
                 }
             }
 
-            if (!_uploadRateWindows.TryGetValue(key, out var timestamps))
+            if (!windows.TryGetValue(key, out var timestamps))
             {
                 timestamps = new Queue<DateTimeOffset>();
-                _uploadRateWindows[key] = timestamps;
+                windows[key] = timestamps;
             }
 
             while (timestamps.Count > 0 && timestamps.Peek() < cutoff)
@@ -458,7 +660,7 @@ public sealed class EbiFetchHttpListener : IHttpListener
                 timestamps.Dequeue();
             }
 
-            if (timestamps.Count >= MaxLogUploadsPerWindow)
+            if (timestamps.Count >= maxPerWindow)
             {
                 return false;
             }

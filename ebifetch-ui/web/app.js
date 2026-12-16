@@ -42,6 +42,11 @@ function clearAlert() {
   els.alertBox.textContent = '';
 }
 
+function safeHttpUrl(raw) {
+  const s = String(raw || '').trim();
+  return /^https?:\/\//i.test(s) ? s : '';
+}
+
 function escapeHtml(s) {
   return String(s || '')
     .replaceAll('&', '&amp;')
@@ -116,8 +121,9 @@ function renderLists() {
       else if (checked && !m.managedOnDisk) pill = '<span class="pill pill-warn">Will Download</span>';
       else if (!checked && m.managedOnDisk) pill = '<span class="pill pill-warn">Will Remove</span>';
 
-      const title = m.forgeUrl
-        ? `<a href="${escapeHtml(m.forgeUrl)}" target="_blank" rel="noreferrer">${escapeHtml(m.name)}</a>`
+      const href = safeHttpUrl(m.forgeUrl);
+      const title = href
+        ? `<a href="${escapeHtml(href)}" target="_blank" rel="noreferrer">${escapeHtml(m.name)}</a>`
         : escapeHtml(m.name);
 
       return `
@@ -150,8 +156,9 @@ function renderLists() {
     els.enforcedList.innerHTML = '<p class="muted small">No enforced mods loaded yet.</p>';
   } else {
     els.enforcedList.innerHTML = state.enforcedMods.map(m => {
-      const title = m.forgeUrl
-        ? `<a href="${escapeHtml(m.forgeUrl)}" target="_blank" rel="noreferrer">${escapeHtml(m.name)}</a>`
+      const href = safeHttpUrl(m.forgeUrl);
+      const title = href
+        ? `<a href="${escapeHtml(href)}" target="_blank" rel="noreferrer">${escapeHtml(m.name)}</a>`
         : escapeHtml(m.name);
       const pill = m.managedOnDisk
         ? '<span class="pill pill-ok">Synced</span>'

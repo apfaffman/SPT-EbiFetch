@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
@@ -36,8 +37,49 @@ public sealed class SyncResult
     public int Updated { get; set; }
     public int Removed { get; set; }
     public int SkippedConfig { get; set; }
+    public int UnmanagedCount { get; set; }
+    public string SyncFingerprint { get; set; } = string.Empty;
     public bool RestartRequired { get; set; }
     public List<string> RestartTriggerFiles { get; set; } = new List<string>();
+}
+
+public sealed class ClientStatusPayload
+{
+    [JsonProperty("clientType")]
+    public string ClientType { get; set; } = "player";
+
+    [JsonProperty("clientVersion")]
+    public string ClientVersion { get; set; } = string.Empty;
+
+    [JsonProperty("outcome")]
+    public string Outcome { get; set; } = "compliant";
+
+    [JsonProperty("syncFingerprint")]
+    public string SyncFingerprint { get; set; } = string.Empty;
+
+    [JsonProperty("manifestUpdatedAt", NullValueHandling = NullValueHandling.Ignore)]
+    public string? ManifestUpdatedAt { get; set; }
+
+    [JsonProperty("added")]
+    public int Added { get; set; }
+
+    [JsonProperty("updated")]
+    public int Updated { get; set; }
+
+    [JsonProperty("removed")]
+    public int Removed { get; set; }
+
+    [JsonProperty("skippedConfig")]
+    public int SkippedConfig { get; set; }
+
+    [JsonProperty("unmanagedCount")]
+    public int UnmanagedCount { get; set; }
+
+    [JsonProperty("enabledOptionalMods")]
+    public List<string> EnabledOptionalMods { get; set; } = new List<string>();
+
+    [JsonProperty("errorMessage", NullValueHandling = NullValueHandling.Ignore)]
+    public string? ErrorMessage { get; set; }
 }
 
 /// <summary>
@@ -100,6 +142,15 @@ public sealed class SyncEngine : IDisposable
 
     public void SweepOldFiles()
     {
+        try
+        {
+            foreach (string old in Directory.EnumerateFiles(_sptRoot, "*" + OldFileSuffix, SearchOption.TopDirectoryOnly))
+            {
+                try { File.Delete(old); } catch { /* ignore still-locked files */ }
+            }
+        }
+        catch { /* best-effort startup sweep */ }
+
         foreach (string sub in new[] { "BepInEx/plugins", "BepInEx/config", "BepInEx/patchers", "EscapeFromTarkov_Data/Managed", "EscapeFromTarkov_Data/Plugins", "SPT_Runtime/user/mods" })
         {
             string dir = Path.Combine(_sptRoot, sub.Replace('/', Path.DirectorySeparatorChar));
@@ -124,13 +175,24 @@ public sealed class SyncEngine : IDisposable
         }
     }
 
+    private static readonly TimeSpan ManifestFetchTimeout = TimeSpan.FromSeconds(15);
+
     public async Task<ManifestDto> FetchManifestAsync(string serverUrl, CancellationToken cancellationToken = default)
     {
         string baseUrl = NormalizeServerUrl(serverUrl);
-        using var resp = await _http.GetAsync($"{baseUrl}/ebifetch/api/manifest", cancellationToken).ConfigureAwait(false);
-        resp.EnsureSuccessStatusCode();
-        string json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
-        return JsonConvert.DeserializeObject<ManifestDto>(json) ?? new ManifestDto();
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(ManifestFetchTimeout);
+        try
+        {
+            using var resp = await _http.GetAsync($"{baseUrl}/ebifetch/api/manifest", timeoutCts.Token).ConfigureAwait(false);
+            resp.EnsureSuccessStatusCode();
+            string json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+            return JsonConvert.DeserializeObject<ManifestDto>(json) ?? new ManifestDto();
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Timed out after {(int)ManifestFetchTimeout.TotalSeconds}s contacting {baseUrl}/ebifetch/api/manifest.");
+        }
     }
 
     public static bool DetectHeadless(string sptRoot) =>
@@ -340,9 +402,23 @@ public sealed class SyncEngine : IDisposable
         if (manifest.StrictPruning)
         {
             PruneEmptyUnmanagedDirs();
+            result.UnmanagedCount = 0;
+        }
+        else
+        {
+            result.UnmanagedCount = FindUnmanagedRemovals(manifest, desired, headlessMode).Count();
         }
 
+        result.SyncFingerprint = ComputeSyncFingerprint(desired.Values);
+
         _prefsStore.SaveLedger(nextManaged);
+
+        if (!headlessMode && manifest.ClientHelpers != null && manifest.ClientHelpers.Count > 0)
+        {
+            result.Updated += await SyncExistingHelpersAsync(baseUrl, manifest.ClientHelpers, progress, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         progress?.Report(new SyncProgress
         {
             Phase = "Sync complete",
@@ -351,6 +427,159 @@ public sealed class SyncEngine : IDisposable
         });
 
         return result;
+    }
+
+    private static bool IsAllowedHelperFileName(string name) =>
+        string.Equals(name, "ebifetch-ui.exe", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(name, "ebifetch-ui", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Updates ebifetch-ui.exe / ebifetch-ui in SPT root ONLY if that exact file already exists locally
+    /// and its SHA-256 differs from the server's bundled copy. Never triggers an EFT restart.
+    /// </summary>
+    private async Task<int> SyncExistingHelpersAsync(
+        string baseUrl,
+        IReadOnlyList<ClientHelperDto> helpers,
+        IProgress<SyncProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        int updated = 0;
+        foreach (var helper in helpers)
+        {
+            if (helper == null) continue;
+            string name = NormalizeRelativePath(helper.RelativePath);
+            if (!IsAllowedHelperFileName(name)) continue;
+
+            string destPath = Path.GetFullPath(Path.Combine(_sptRoot, name));
+            if (!File.Exists(destPath)) continue;
+
+            string expectedSha = (helper.Sha256 ?? string.Empty).Trim().ToLowerInvariant();
+            if (expectedSha.Length == 0) continue;
+
+            try
+            {
+                string currentSha = ComputeFileSha256(destPath);
+                if (string.Equals(currentSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+            }
+            catch
+            {
+                // Proceed to attempt update if hashing failed.
+            }
+
+            string partPath = destPath + PartFileSuffix;
+            try
+            {
+                progress?.Report(new SyncProgress { Phase = $"Updating {name}...", CurrentFile = name });
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/ebifetch/api/files/{Uri.EscapeDataString(name)}");
+                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode) continue;
+
+                string actualHash;
+                using (var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+                using (var src = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                using (var dst = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+                {
+                    var buffer = new byte[81920];
+                    int read;
+                    while ((read = await src.ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false)) > 0)
+                    {
+                        hasher.AppendData(buffer, 0, read);
+                        await dst.WriteAsync(buffer, 0, read, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    actualHash = ToLowerHex(hasher.GetHashAndReset());
+                }
+
+                if (!string.Equals(actualHash, expectedSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (name.Equals("ebifetch-ui", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Under Wine/Proton on Linux, renaming a newly created temp file drops the Unix +x bit.
+                    // Overwriting the existing binary in-place after SHA-256 verification preserves +x.
+                    try
+                    {
+                        using (var srcFs = new FileStream(partPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                        using (var dstFs = new FileStream(destPath, FileMode.Open, FileAccess.Write, FileShare.None))
+                        {
+                            dstFs.SetLength(0);
+                            await srcFs.CopyToAsync(dstFs, 81920, cancellationToken).ConfigureAwait(false);
+                            await dstFs.FlushAsync(cancellationToken).ConfigureAwait(false);
+                        }
+                        try { File.Delete(partPath); } catch { /* ignore */ }
+                    }
+                    catch
+                    {
+                        MoveIntoPlace(partPath, destPath);
+                    }
+                }
+                else
+                {
+                    MoveIntoPlace(partPath, destPath);
+                }
+
+                updated++;
+            }
+            catch
+            {
+                // Helper self-update is best-effort; never abort EFT startup sync.
+            }
+            finally
+            {
+                try { if (File.Exists(partPath)) File.Delete(partPath); } catch { /* ignore */ }
+            }
+        }
+
+        return updated;
+    }
+
+    /// <summary>
+    /// Computes the exact deterministic SHA-256 fingerprint over desired client files matching
+    /// EbiFetch.Server and ebifetch-ui (sorted lowercase "relativePath:sha256" lines joined by '\n').
+    /// </summary>
+    public static string ComputeSyncFingerprint(IEnumerable<DesiredClientFile> desiredFiles)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var f in desiredFiles)
+        {
+            string key = NormalizeRelativePath(f.RelativePath).ToLowerInvariant();
+            if (key.Length == 0) continue;
+            map[key] = (f.Sha256 ?? string.Empty).Trim().ToLowerInvariant();
+        }
+
+        var lines = map
+            .Select(kv => $"{kv.Key}:{kv.Value}")
+            .OrderBy(s => s, StringComparer.Ordinal);
+        byte[] bytes = Encoding.UTF8.GetBytes(string.Join("\n", lines));
+        using var sha = SHA256.Create();
+        return ToLowerHex(sha.ComputeHash(bytes));
+    }
+
+    public async Task ReportStatusAsync(
+        string serverUrl,
+        string profileId,
+        ClientStatusPayload payload,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(serverUrl) || string.IsNullOrWhiteSpace(profileId))
+        {
+            return;
+        }
+
+        string baseUrl = NormalizeServerUrl(serverUrl);
+        string url = $"{baseUrl}/ebifetch/api/status/{Uri.EscapeDataString(profileId.Trim())}";
+        string json = JsonConvert.SerializeObject(payload);
+        using var req = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        };
+        using var resp = await _http.SendAsync(req, cancellationToken).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
     }
 
     public static bool TriggersRestart(string relativePath)

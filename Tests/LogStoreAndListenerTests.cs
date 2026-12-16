@@ -194,6 +194,8 @@ public sealed class LogStoreAndListenerTests : IDisposable
 
         Directory.CreateDirectory(Path.GetDirectoryName(_paths.ClientPluginBundlePath)!);
         await File.WriteAllTextAsync(_paths.ClientPluginBundlePath, "bundled-client-dll-bytes");
+        await File.WriteAllTextAsync(Path.Combine(_paths.ClientBundleDir, "ebifetch-ui.exe"), "bundled-win-helper");
+        await File.WriteAllTextAsync(Path.Combine(_paths.ClientBundleDir, "ebifetch-ui"), "bundled-linux-helper");
 
         var config = new ServerConfigService(new ServerConfig());
         var logStore = new LogStoreService(_paths, config, NullLogger<LogStoreService>.Instance);
@@ -206,7 +208,7 @@ public sealed class LogStoreAndListenerTests : IDisposable
             () => "4.1.6",
             NullLogger<EbiFetchHttpListener>.Instance);
 
-        // Enabled by default: manifest advertises virtual ebifetch-client & file endpoint serves it
+        // Enabled by default: manifest advertises virtual ebifetch-client & clientHelpers, and file endpoint serves them
         var manifestCtx = CreateContext("GET", "/ebifetch/api/manifest");
         await listener.HandleAsync(MongoId.Empty(), manifestCtx);
         var parsed = JsonSerializer.Deserialize<ManifestDocument>(ReadResponseBody(manifestCtx), ManifestDocument.JsonOptions)!;
@@ -216,6 +218,10 @@ public sealed class LogStoreAndListenerTests : IDisposable
         Assert.True(clientMod.SyncToHeadless);
         Assert.Single(clientMod.Files);
         Assert.Equal(EbiFetchHttpListener.ClientPluginRelativePath, clientMod.Files[0].RelativePath);
+        Assert.NotNull(parsed.ClientHelpers);
+        Assert.Equal(2, parsed.ClientHelpers!.Count);
+        Assert.Contains(parsed.ClientHelpers, h => h.RelativePath == "ebifetch-ui.exe");
+        Assert.Contains(parsed.ClientHelpers, h => h.RelativePath == "ebifetch-ui");
 
         // Manifest on disk does NOT persist the virtual entry
         Assert.False(_manifestStore.GetSnapshot().Mods.ContainsKey(EbiFetchHttpListener.VirtualClientPluginModId));
@@ -225,17 +231,138 @@ public sealed class LogStoreAndListenerTests : IDisposable
         Assert.Equal(StatusCodes.Status200OK, fileCtx.Response.StatusCode);
         Assert.Equal("bundled-client-dll-bytes", ReadResponseBody(fileCtx));
 
-        // Disable AutoSyncClientPlugin -> removed from manifest and file download returns 404
+        var helperCtx = CreateContext("GET", "/ebifetch/api/files/ebifetch-ui.exe");
+        await listener.HandleAsync(MongoId.Empty(), helperCtx);
+        Assert.Equal(StatusCodes.Status200OK, helperCtx.Response.StatusCode);
+        Assert.Equal("bundled-win-helper", ReadResponseBody(helperCtx));
+
+        // Disable AutoSyncClientPlugin -> removed from manifest and file downloads return 404
         await _manifestStore.SetAutoSyncClientPluginAsync(false);
 
         var disabledManifestCtx = CreateContext("GET", "/ebifetch/api/manifest");
         await listener.HandleAsync(MongoId.Empty(), disabledManifestCtx);
         var disabledParsed = JsonSerializer.Deserialize<ManifestDocument>(ReadResponseBody(disabledManifestCtx), ManifestDocument.JsonOptions)!;
         Assert.False(disabledParsed.Mods.ContainsKey(EbiFetchHttpListener.VirtualClientPluginModId));
+        Assert.Null(disabledParsed.ClientHelpers);
 
         var disabledFileCtx = CreateContext("GET", "/ebifetch/api/files/BepInEx/plugins/EbiFetch.dll");
         await listener.HandleAsync(MongoId.Empty(), disabledFileCtx);
         Assert.Equal(StatusCodes.Status404NotFound, disabledFileCtx.Response.StatusCode);
+
+        var disabledHelperCtx = CreateContext("GET", "/ebifetch/api/files/ebifetch-ui.exe");
+        await listener.HandleAsync(MongoId.Empty(), disabledHelperCtx);
+        Assert.Equal(StatusCodes.Status404NotFound, disabledHelperCtx.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task ClientStatusEndpoint_TracksComplianceDetectsManifestDriftAndRejectsUnknownProfiles()
+    {
+        await _manifestStore.LoadAsync();
+
+        string zipV1 = Path.Combine(_tempRoot, "mod-v1.zip");
+        using (var zip = ZipFile.Open(zipV1, ZipArchiveMode.Create))
+        {
+            using var w = new StreamWriter(zip.CreateEntry("BepInEx/plugins/Grove/Grove.dll").Open(), new UTF8Encoding(false));
+            w.Write("grove-v1");
+        }
+        await _installer.InstallOrUpdateFromArchiveAsync(zipV1, new ModInstallRequest
+        {
+            ModId = "grove",
+            Name = "Grove Coop Fixes",
+            Tier = ModTiers.Enforced,
+            SyncToHeadless = true,
+            Version = "1.0.0"
+        });
+
+        var config = new ServerConfigService(new ServerConfig());
+        var logStore = new LogStoreService(_paths, config, NullLogger<LogStoreService>.Instance);
+        var statusService = new ClientStatusService(_paths, NullLogger<ClientStatusService>.Instance);
+        var listener = new EbiFetchHttpListener(
+            _paths,
+            _manifestStore,
+            logStore,
+            config,
+            id => id == "670000000000000000000001",
+            () => "4.1.6",
+            NullLogger<EbiFetchHttpListener>.Instance,
+            statusService);
+
+        var manifest = _manifestStore.GetSnapshot();
+        string fpV1 = ClientStatusService.ComputeExpectedFingerprint(manifest, isHeadless: true, enabledOptionalMods: null);
+
+        // Unknown profile -> 403
+        var badCtx = CreateJsonContext("POST", "/ebifetch/api/status/670000000000000000000999",
+            new ClientStatusReport { ClientType = ClientTypes.Headless, SyncFingerprint = fpV1 });
+        await listener.HandleAsync(MongoId.Empty(), badCtx);
+        Assert.Equal(StatusCodes.Status403Forbidden, badCtx.Response.StatusCode);
+
+        // Oversized payload (> 16 KiB) -> 413
+        var bigCtx = CreateContext("POST", "/ebifetch/api/status/670000000000000000000001");
+        bigCtx.Request.ContentType = "application/json";
+        bigCtx.Request.ContentLength = EbiFetchHttpListener.MaxStatusReportBytes + 1;
+        await listener.HandleAsync(MongoId.Empty(), bigCtx);
+        Assert.Equal(StatusCodes.Status413PayloadTooLarge, bigCtx.Response.StatusCode);
+
+        // Valid check-in with matching fingerprint -> 200 & Compliant
+        var okCtx = CreateJsonContext("POST", "/ebifetch/api/status/670000000000000000000001",
+            new ClientStatusReport
+            {
+                ClientType = ClientTypes.Headless,
+                ClientVersion = "1.2.0",
+                Outcome = SyncOutcomes.Compliant,
+                SyncFingerprint = fpV1,
+                SkippedConfig = 12
+            });
+        await listener.HandleAsync(MongoId.Empty(), okCtx);
+        Assert.Equal(StatusCodes.Status200OK, okCtx.Response.StatusCode);
+
+        var known = new Dictionary<string, string>
+        {
+            ["670000000000000000000001"] = "HeadlessBot",
+            ["670000000000000000000002"] = "UncheckedPlayer"
+        };
+        var views1 = statusService.BuildComplianceViews(_manifestStore.GetSnapshot(), null, known);
+        Assert.Equal(2, views1.Count);
+        var headless1 = Assert.Single(views1, v => v.ProfileId == "670000000000000000000001");
+        Assert.Equal(ComplianceStates.Compliant, headless1.ComplianceState);
+        Assert.Equal("HeadlessBot", headless1.Nickname);
+        var uncheckedPlayer = Assert.Single(views1, v => v.ProfileId == "670000000000000000000002");
+        Assert.Equal(ComplianceStates.NeverCheckedIn, uncheckedPlayer.ComplianceState);
+
+        // Update Grove.dll on server -> headless immediately flips to OutOfDate without waiting for next check-in!
+        string zipV2 = Path.Combine(_tempRoot, "mod-v2.zip");
+        using (var zip = ZipFile.Open(zipV2, ZipArchiveMode.Create))
+        {
+            using var w = new StreamWriter(zip.CreateEntry("BepInEx/plugins/Grove/Grove.dll").Open(), new UTF8Encoding(false));
+            w.Write("grove-v2-updated");
+        }
+        await _installer.InstallOrUpdateFromArchiveAsync(zipV2, new ModInstallRequest
+        {
+            ModId = "grove",
+            Name = "Grove Coop Fixes",
+            Tier = ModTiers.Enforced,
+            SyncToHeadless = true,
+            Version = "1.3.4"
+        });
+
+        var views2 = statusService.BuildComplianceViews(_manifestStore.GetSnapshot(), null, known);
+        var headless2 = Assert.Single(views2, v => v.ProfileId == "670000000000000000000001");
+        Assert.Equal(ComplianceStates.OutOfDate, headless2.ComplianceState);
+
+        // Reloading from disk preserves persisted check-in
+        var reloaded = new ClientStatusService(_paths, NullLogger<ClientStatusService>.Instance);
+        await reloaded.LoadAsync();
+        Assert.Single(reloaded.GetSnapshots());
+    }
+
+    private static DefaultHttpContext CreateJsonContext<T>(string method, string path, T payload)
+    {
+        var ctx = CreateContext(method, path);
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(payload, ManifestDocument.JsonOptions);
+        ctx.Request.ContentType = "application/json";
+        ctx.Request.Body = new MemoryStream(bytes);
+        ctx.Request.ContentLength = bytes.Length;
+        return ctx;
     }
 
     private static DefaultHttpContext CreateContext(string method, string path)

@@ -160,13 +160,16 @@ public sealed partial class ModInstallerService(
                 bool serverTouched = stagedFiles.Any(f => f.Entry.Side == FileSides.Server) ||
                                      orphans.Any(f => f.Side == FileSides.Server);
 
+                // Final check before touching any live SPT directory: once we start moving staged files
+                // into place, commit atomically to manifest.json without mid-move cancellation.
+                cancellationToken.ThrowIfCancellationRequested();
+
                 // 1. Place new / updated files from staging into live SPT directories.
                 int placed = 0;
                 int preservedConfigs = 0;
                 var finalFiles = new List<ModFileEntry>(stagedFiles.Count);
                 foreach (var (entry, stagedFullPath) in stagedFiles)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
                     string destPath = paths.ResolveSafeFullPath(entry.RelativePath);
                     if (request.PreserveExistingConfigs &&
                         IsConfigLikePath(entry.RelativePath) &&
@@ -211,12 +214,12 @@ public sealed partial class ModInstallerService(
                     Files = [.. finalFiles.OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)]
                 };
 
-                // 3. Commit unified mod entry atomically to manifest.json.
+                // 3. Commit unified mod entry atomically to manifest.json (uninterruptible after disk moves).
                 await manifestStore.UpdateAsync(doc =>
                 {
                     doc.Mods[request.ModId] = newModEntry;
                     return doc;
-                }, cancellationToken);
+                }, CancellationToken.None);
 
                 if (serverTouched)
                 {

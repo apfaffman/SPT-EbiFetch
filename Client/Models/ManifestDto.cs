@@ -8,14 +8,32 @@ public sealed class ManifestDto
     [JsonProperty("schemaVersion")]
     public int SchemaVersion { get; set; } = 1;
 
+    [JsonProperty("updatedAt")]
+    public string? UpdatedAt { get; set; }
+
     [JsonProperty("strictPruning")]
     public bool StrictPruning { get; set; }
 
     [JsonProperty("syncServerModsToClients")]
     public bool SyncServerModsToClients { get; set; }
 
+    [JsonProperty("clientHelpers")]
+    public List<ClientHelperDto>? ClientHelpers { get; set; }
+
     [JsonProperty("mods")]
     public Dictionary<string, ManifestModDto> Mods { get; set; } = new Dictionary<string, ManifestModDto>();
+}
+
+public sealed class ClientHelperDto
+{
+    [JsonProperty("relativePath")]
+    public string RelativePath { get; set; } = string.Empty;
+
+    [JsonProperty("sha256")]
+    public string Sha256 { get; set; } = string.Empty;
+
+    [JsonProperty("size")]
+    public long Size { get; set; }
 }
 
 public sealed class ManifestModDto

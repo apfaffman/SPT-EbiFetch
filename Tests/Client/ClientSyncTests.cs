@@ -534,6 +534,106 @@ public sealed class ClientSyncTests : IDisposable
         Assert.False(SyncEngine.IsAllowedClientRelativePath(badPath, allowServerMods: true));
     }
 
+    [Fact]
+    public async Task SyncEngine_ComputesDeterministicFingerprintAndPostsStatusReport()
+    {
+        byte[] dllBytes = Encoding.UTF8.GetBytes("core-dll-v1");
+        var serverFiles = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["BepInEx/plugins/CoreMod.dll"] = dllBytes
+        };
+        var manifest = new ManifestDto
+        {
+            SchemaVersion = 1,
+            Mods = new Dictionary<string, ManifestModDto>
+            {
+                ["core"] = new()
+                {
+                    Name = "Core",
+                    Tier = "enforced",
+                    Files = [MakeFile("BepInEx/plugins/CoreMod.dll", dllBytes, "client")]
+                }
+            }
+        };
+
+        // Drop an unmanaged DLL while StrictPruning is false so UnmanagedCount is reported
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "BepInEx", "plugins", "UserOwn.dll"), "user-mod");
+
+        using var syncHttp = new HttpClient(new StubHandler(manifest, serverFiles));
+        using var engine = new SyncEngine(_tempRoot, _prefsStore, syncHttp);
+        var res = await engine.SyncAsync(new ClientPrefs { ServerUrl = "https://127.0.0.1:6969" });
+
+        Assert.Equal(64, res.SyncFingerprint.Length);
+        Assert.Equal(1, res.UnmanagedCount);
+
+        string? capturedPath = null;
+        string? capturedBody = null;
+        using var reportHttp = new HttpClient(new CaptureHandler((req, body) =>
+        {
+            capturedPath = req.RequestUri!.AbsolutePath;
+            capturedBody = Encoding.UTF8.GetString(body);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }));
+        using var reportEngine = new SyncEngine(_tempRoot, _prefsStore, reportHttp);
+        await reportEngine.ReportStatusAsync("https://127.0.0.1:6969", "670000000000000000000001", new ClientStatusPayload
+        {
+            ClientType = "player",
+            ClientVersion = "1.2.0",
+            Outcome = "compliant",
+            SyncFingerprint = res.SyncFingerprint,
+            UnmanagedCount = res.UnmanagedCount
+        });
+
+        Assert.Equal("/ebifetch/api/status/670000000000000000000001", capturedPath);
+        Assert.Contains(res.SyncFingerprint, capturedBody!);
+    }
+
+    [Fact]
+    public async Task SyncEngine_AutoUpdatesExistingClientHelperOnly_NeverDropsMissingOsBinaryOrTriggersRestart()
+    {
+        // Only Linux ebifetch-ui exists locally (not ebifetch-ui.exe)
+        string localLinuxHelper = Path.Combine(_tempRoot, "ebifetch-ui");
+        string localWinHelper = Path.Combine(_tempRoot, "ebifetch-ui.exe");
+        await File.WriteAllTextAsync(localLinuxHelper, "old-linux-helper");
+
+        byte[] newLinuxBytes = Encoding.UTF8.GetBytes("new-linux-helper-v1.2.0");
+        byte[] newWinBytes = Encoding.UTF8.GetBytes("new-win-helper-v1.2.0");
+        var serverFiles = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ebifetch-ui"] = newLinuxBytes,
+            ["ebifetch-ui.exe"] = newWinBytes
+        };
+
+        var manifest = new ManifestDto
+        {
+            SchemaVersion = 1,
+            ClientHelpers =
+            [
+                new ClientHelperDto
+                {
+                    RelativePath = "ebifetch-ui",
+                    Sha256 = Convert.ToHexStringLower(SHA256.HashData(newLinuxBytes)),
+                    Size = newLinuxBytes.Length
+                },
+                new ClientHelperDto
+                {
+                    RelativePath = "ebifetch-ui.exe",
+                    Sha256 = Convert.ToHexStringLower(SHA256.HashData(newWinBytes)),
+                    Size = newWinBytes.Length
+                }
+            ]
+        };
+
+        using var http = new HttpClient(new StubHandler(manifest, serverFiles));
+        using var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+        var res = await engine.SyncAsync(new ClientPrefs { ServerUrl = "https://127.0.0.1:6969" });
+
+        Assert.Equal(1, res.Updated);
+        Assert.False(res.RestartRequired);
+        Assert.Equal("new-linux-helper-v1.2.0", await File.ReadAllTextAsync(localLinuxHelper));
+        Assert.False(File.Exists(localWinHelper));
+    }
+
     private static ManifestFileDto MakeFile(string relPath, byte[] bytes, string side) => new()
     {
         RelativePath = relPath,

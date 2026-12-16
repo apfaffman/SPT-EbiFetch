@@ -9,6 +9,8 @@
 @inject ForgeClient ForgeClient
 @inject LogStoreService LogStore
 @inject ActivityLogService ActivityLog
+@inject ClientStatusService ClientStatus
+@inject SaveServer SaveServer
 @inject ServerPathService Paths
 @inject IJSRuntime JS
 
@@ -132,10 +134,10 @@
                 <div>
                     <MudText Typo="Typo.h4" Class="spt-title">EbiFetch Mod Sync</MudText>
                     <MudText Typo="Typo.body2" Color="Color.Secondary">
-                        v@_ebiFetchVersion
+                        v@(_ebiFetchVersion)
                         @if (_lastForgeCheckUtc.HasValue)
                         {
-                            <span> · Forge checked @FormatTimestamp(_lastForgeCheckUtc.Value, "HH:mm", includeZone: true)</span>
+                            <span> · Forge checked @FormatTimestamp(_lastForgeCheckUtc.Value, "HH:mm")</span>
                         }
                     </MudText>
                 </div>
@@ -1078,7 +1080,7 @@
                                                                             </MudLink>
                                                                             @if (latestAddon is not null)
                                                                             {
-                                                                                <MudText Typo="Typo.caption" Color="Color.Secondary">v@latestAddon.Version</MudText>
+                                                                                <MudText Typo="Typo.caption" Color="Color.Secondary">v@(latestAddon.Version)</MudText>
                                                                             }
                                                                             @if (addonInstalled)
                                                                             {
@@ -1393,19 +1395,207 @@
                     </MudGrid>
                 </MudTabPanel>
 
+                <MudTabPanel Text="@($"Clients ({_clientStatuses.Count(c => c.HasCheckedIn)})")" Icon="@Icons.Material.Filled.Devices">
+                    <MudStack Spacing="3" Class="pt-4">
+                        @{
+                            int cliCompliant = _clientStatuses.Count(c => c.ComplianceState == ComplianceStates.Compliant);
+                            int cliOutOfDate = _clientStatuses.Count(c => c.ComplianceState == ComplianceStates.OutOfDate);
+                            int cliRestart = _clientStatuses.Count(c => c.ComplianceState == ComplianceStates.RestartPending);
+                            int cliError = _clientStatuses.Count(c => c.ComplianceState == ComplianceStates.Error);
+                            int cliNever = _clientStatuses.Count(c => c.ComplianceState == ComplianceStates.NeverCheckedIn);
+                        }
+                        <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
+                            <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="1" Wrap="Wrap.Wrap">
+                                <MudChip T="string" Size="Size.Small" Color="Color.Success" Variant="Variant.Outlined">@cliCompliant Compliant</MudChip>
+                                @if (cliOutOfDate > 0)
+                                {
+                                    <MudChip T="string" Size="Size.Small" Color="Color.Warning" Variant="Variant.Filled">@cliOutOfDate Out of Date</MudChip>
+                                }
+                                @if (cliRestart > 0)
+                                {
+                                    <MudChip T="string" Size="Size.Small" Color="Color.Info" Variant="Variant.Outlined">@cliRestart Restart Pending</MudChip>
+                                }
+                                @if (cliError > 0)
+                                {
+                                    <MudChip T="string" Size="Size.Small" Color="Color.Error" Variant="Variant.Filled">@cliError Error</MudChip>
+                                }
+                                @if (cliNever > 0 && _showNeverCheckedInClients)
+                                {
+                                    <MudChip T="string" Size="Size.Small" Color="Color.Default" Variant="Variant.Outlined">@cliNever Never Checked In</MudChip>
+                                }
+                            </MudStack>
+                            <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2" Wrap="Wrap.Wrap">
+                                <MudSwitch T="bool"
+                                           Value="@_showNeverCheckedInClients"
+                                           ValueChanged="OnToggleShowNeverCheckedIn"
+                                           Color="Color.Primary"
+                                           Label="Show unchecked profiles" />
+                                <MudButton Variant="Variant.Outlined" StartIcon="@Icons.Material.Filled.Refresh" OnClick="RefreshClientStatuses">
+                                    Refresh
+                                </MudButton>
+                            </MudStack>
+                        </MudStack>
+
+                        @if (_clientStatuses.Count == 0)
+                        {
+                            <MudPaper Elevation="0" Class="spt-card pa-6">
+                                <MudText Align="Align.Center" Color="Color.Secondary">
+                                    No client check-ins recorded yet. Clients running EbiFetch v1.2.0+ automatically report sync status on startup and via ebifetch-ui.
+                                </MudText>
+                            </MudPaper>
+                        }
+                        else
+                        {
+                            <MudTable Items="@_clientStatuses" Dense="true" Hover="true" Striped="true" Elevation="0" Class="spt-card">
+                                <HeaderContent>
+                                    <MudTh>Client</MudTh>
+                                    <MudTh>Status</MudTh>
+                                    <MudTh>Client Version</MudTh>
+                                    <MudTh Style="white-space:nowrap;">Last Sync</MudTh>
+                                    <MudTh>Optional Mods</MudTh>
+                                    <MudTh>Last Sync Activity</MudTh>
+                                    <MudTh Style="text-align:right">Actions</MudTh>
+                                </HeaderContent>
+                                <RowTemplate>
+                                    <MudTd DataLabel="Client">
+                                        <MudStack Spacing="0">
+                                            <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="1">
+                                                <MudText Typo="Typo.subtitle2">
+                                                    @(string.IsNullOrWhiteSpace(context.Nickname) ? context.ProfileId : context.Nickname)
+                                                </MudText>
+                                                <MudChip T="string"
+                                                         Size="Size.Small"
+                                                         Color="@GetClientTypeColor(context.ClientType)"
+                                                         Variant="Variant.Outlined"
+                                                         Style="margin:0; height:20px;">
+                                                    @GetClientTypeLabel(context.ClientType)
+                                                </MudChip>
+                                            </MudStack>
+                                            @if (!string.IsNullOrWhiteSpace(context.Nickname))
+                                            {
+                                                <MudText Typo="Typo.caption" Color="Color.Secondary"><code>@context.ProfileId</code></MudText>
+                                            }
+                                        </MudStack>
+                                    </MudTd>
+                                    <MudTd DataLabel="Status" Style="white-space:nowrap;">
+                                        <MudTooltip Text="@context.Reason">
+                                            <MudChip T="string"
+                                                     Size="Size.Small"
+                                                     Color="@GetComplianceColor(context.ComplianceState)"
+                                                     Variant="@(context.ComplianceState == ComplianceStates.OutOfDate || context.ComplianceState == ComplianceStates.Error ? Variant.Filled : Variant.Outlined)"
+                                                     Style="margin:0; height:22px;">
+                                                @GetComplianceLabel(context.ComplianceState)
+                                            </MudChip>
+                                        </MudTooltip>
+                                    </MudTd>
+                                    <MudTd DataLabel="EbiFetch" Style="white-space:nowrap;">
+                                        @if (!string.IsNullOrWhiteSpace(context.ClientVersion))
+                                        {
+                                            bool versionMatches = string.Equals(context.ClientVersion, _ebiFetchVersion, StringComparison.OrdinalIgnoreCase);
+                                            <MudChip T="string"
+                                                     Size="Size.Small"
+                                                     Color="@(versionMatches ? Color.Default : Color.Warning)"
+                                                     Variant="Variant.Outlined"
+                                                     Style="margin:0; height:20px;">
+                                                v@(context.ClientVersion)
+                                            </MudChip>
+                                        }
+                                        else
+                                        {
+                                            <MudText Typo="Typo.caption" Color="Color.Secondary">—</MudText>
+                                        }
+                                    </MudTd>
+                                    <MudTd DataLabel="Last Sync" Style="white-space:nowrap;">
+                                        @if (context.LastSeenUtc.HasValue)
+                                        {
+                                            <MudTooltip Text="@FormatTimestamp(context.LastSeenUtc.Value, "yyyy-MM-dd HH:mm:ss", includeZone: true)">
+                                                <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                                    @FormatTimestamp(context.LastSeenUtc.Value, "MMM d, HH:mm")
+                                                </MudText>
+                                            </MudTooltip>
+                                        }
+                                        else
+                                        {
+                                            <MudText Typo="Typo.caption" Color="Color.Secondary">Never</MudText>
+                                        }
+                                    </MudTd>
+                                    <MudTd DataLabel="Optional Mods">
+                                        @if (context.ClientType == ClientTypes.Headless || !context.HasCheckedIn)
+                                        {
+                                            <MudText Typo="Typo.caption" Color="Color.Secondary">—</MudText>
+                                        }
+                                        else if (context.EnabledOptionalMods.Count == 0)
+                                        {
+                                            <MudText Typo="Typo.caption" Color="Color.Secondary">None</MudText>
+                                        }
+                                        else
+                                        {
+                                            <MudTooltip Text="@string.Join(", ", context.EnabledOptionalMods)">
+                                                <MudChip T="string" Size="Size.Small" Color="Color.Success" Variant="Variant.Outlined" Style="margin:0; height:20px;">
+                                                    @context.EnabledOptionalMods.Count enabled
+                                                </MudChip>
+                                            </MudTooltip>
+                                        }
+                                    </MudTd>
+                                    <MudTd DataLabel="Details">
+                                        @if (!context.HasCheckedIn)
+                                        {
+                                            <MudText Typo="Typo.caption" Color="Color.Secondary">@context.Reason</MudText>
+                                        }
+                                        else if (context.ComplianceState == ComplianceStates.Error)
+                                        {
+                                            <MudText Typo="Typo.caption" Color="Color.Error">@context.Reason</MudText>
+                                        }
+                                        else
+                                        {
+                                            <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="1" Wrap="Wrap.Wrap">
+                                                <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                                    @FormatClientSyncDetails(context)
+                                                </MudText>
+                                                @if (context.UnmanagedCount > 0)
+                                                {
+                                                    <MudTooltip Text="Unmanaged .dll/.exe files or folders detected on this client (Strict Pruning is off)">
+                                                        <MudChip T="string" Size="Size.Small" Color="Color.Warning" Variant="Variant.Outlined" Style="margin:0; height:20px;">
+                                                            +@context.UnmanagedCount unmanaged
+                                                        </MudChip>
+                                                    </MudTooltip>
+                                                }
+                                            </MudStack>
+                                        }
+                                    </MudTd>
+                                    <MudTd DataLabel="Actions" Style="text-align:right; white-space:nowrap;">
+                                        @if (context.HasCheckedIn)
+                                        {
+                                            <MudTooltip Text="Forget check-in record">
+                                                <MudIconButton Icon="@Icons.Material.Filled.DeleteOutline"
+                                                               Size="Size.Small"
+                                                               Color="Color.Default"
+                                                               Disabled="@_isBusy"
+                                                               OnClick="@(() => ForgetClientStatusAsync(context.ProfileId))"
+                                                               aria-label="Forget client check-in" />
+                                            </MudTooltip>
+                                        }
+                                    </MudTd>
+                                </RowTemplate>
+                            </MudTable>
+                        }
+                    </MudStack>
+                </MudTabPanel>
+
                 <MudTabPanel Text="Client Logs" Icon="@Icons.Material.Filled.Article">
                     <MudStack Spacing="3" Class="pt-4">
                         <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
                             <MudSelect T="string"
-                                       Label="Profile ID"
+                                       Label="Profile"
                                        Value="@_selectedLogProfile"
                                        ValueChanged="OnLogProfileSelected"
+                                       ToStringFunc="@FormatLogProfileLabel"
                                        Variant="Variant.Outlined"
                                        Margin="Margin.Dense"
-                                       Style="max-width:360px">
+                                       Style="max-width:460px">
                                 @foreach (var pid in _logProfiles)
                                 {
-                                    <MudSelectItem Value="@pid">@pid</MudSelectItem>
+                                    <MudSelectItem Value="@pid">@FormatLogProfileLabel(pid)</MudSelectItem>
                                 }
                             </MudSelect>
                             <MudButton Variant="Variant.Outlined" StartIcon="@Icons.Material.Filled.Refresh" OnClick="RefreshLogs">
@@ -1425,7 +1615,7 @@
                         {
                             <MudTable Items="@_logBatches" Dense="true" Hover="true" Elevation="0" Class="spt-card">
                                 <HeaderContent>
-                                    <MudTh>Upload Timestamp (@CurrentTimeZoneHeader)</MudTh>
+                                    <MudTh>Upload Timestamp</MudTh>
                                     <MudTh>Files (Latest 5 Retained)</MudTh>
                                 </HeaderContent>
                                 <RowTemplate>
@@ -1555,7 +1745,7 @@
                         {
                             <MudTable Items="@FilteredActivity" Dense="true" Hover="true" Striped="true" Elevation="0" Class="spt-card">
                                 <HeaderContent>
-                                    <MudTh Style="white-space:nowrap;">Time (@CurrentTimeZoneHeader)</MudTh>
+                                    <MudTh Style="white-space:nowrap;">Time</MudTh>
                                     <MudTh Style="width:110px;">Action</MudTh>
                                     <MudTh Style="width:240px;">Mod</MudTh>
                                     <MudTh>Change</MudTh>
@@ -1968,6 +2158,10 @@
     private bool _uploadSyncToHeadless;
     private string _uploadConfigPolicy = ConfigPolicies.SeedIfMissing;
 
+    // Client compliance state
+    private IReadOnlyList<ClientComplianceView> _clientStatuses = [];
+    private bool _showNeverCheckedInClients = true;
+
     // Client log viewer state
     private IReadOnlyList<string> _logProfiles = [];
     private string? _selectedLogProfile;
@@ -2170,12 +2364,116 @@
         _manifest = ManifestStore.GetSnapshot();
         _logUploadTokenInput = _manifest.LogUploadToken ?? string.Empty;
         SyncDisplayTimeZone();
+        RefreshClientStatuses();
         RefreshLogs();
         RefreshActivityLog();
     }
 
-    private string CurrentTimeZoneHeader =>
-        TimeZoneHelper.FormatShortZone(_displayTimeZone, DateTimeOffset.UtcNow);
+    private void OnToggleShowNeverCheckedIn(bool show)
+    {
+        _showNeverCheckedInClients = show;
+        RefreshClientStatuses();
+    }
+
+    private Dictionary<string, string> _profileNames = new(StringComparer.OrdinalIgnoreCase);
+
+    private Dictionary<string, string> LoadKnownProfileNames()
+    {
+        var knownNicknames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var (mongoId, profile) in SaveServer.GetProfiles())
+            {
+                string pid = mongoId.ToString();
+                string? nick = profile.CharacterData?.PmcData?.Info?.Nickname;
+                if (string.IsNullOrWhiteSpace(nick))
+                {
+                    nick = profile.ProfileInfo?.Username;
+                }
+                knownNicknames[pid] = (nick ?? string.Empty).Trim();
+            }
+        }
+        catch
+        {
+            // SaveServer may not have profiles loaded yet; fall back to reported IDs only.
+        }
+
+        _profileNames = knownNicknames;
+        return knownNicknames;
+    }
+
+    private string FormatLogProfileLabel(string? profileId)
+    {
+        if (string.IsNullOrWhiteSpace(profileId))
+        {
+            return string.Empty;
+        }
+
+        return _profileNames.TryGetValue(profileId, out var name) && !string.IsNullOrWhiteSpace(name)
+            ? $"{name} ({profileId})"
+            : profileId;
+    }
+
+    private void RefreshClientStatuses()
+    {
+        var knownNicknames = LoadKnownProfileNames();
+
+        _clientStatuses = ClientStatus.BuildComplianceViews(
+            _manifest,
+            ClientStatus.GetBundledClientPluginEntry(),
+            knownNicknames,
+            _showNeverCheckedInClients);
+    }
+
+    private async Task ForgetClientStatusAsync(string profileId)
+    {
+        await ClientStatus.RemoveAsync(profileId);
+        RefreshClientStatuses();
+        Notify($"Cleared check-in record for {profileId}.", Severity.Info);
+    }
+
+    private static string GetComplianceLabel(string state) => state switch
+    {
+        ComplianceStates.Compliant => "Compliant",
+        ComplianceStates.OutOfDate => "Out of Date",
+        ComplianceStates.RestartPending => "Restart Pending",
+        ComplianceStates.Error => "Sync Error",
+        _ => "Never Checked In"
+    };
+
+    private static Color GetComplianceColor(string state) => state switch
+    {
+        ComplianceStates.Compliant => Color.Success,
+        ComplianceStates.OutOfDate => Color.Warning,
+        ComplianceStates.RestartPending => Color.Info,
+        ComplianceStates.Error => Color.Error,
+        _ => Color.Default
+    };
+
+    private static string GetClientTypeLabel(string clientType) => clientType switch
+    {
+        ClientTypes.Headless => "Headless",
+        ClientTypes.PreFlight => "Pre-Flight",
+        _ => "Player"
+    };
+
+    private static Color GetClientTypeColor(string clientType) => clientType switch
+    {
+        ClientTypes.Headless => Color.Secondary,
+        ClientTypes.PreFlight => Color.Info,
+        _ => Color.Default
+    };
+
+    private static string FormatClientSyncDetails(ClientComplianceView c)
+    {
+        var parts = new List<string>();
+        if (c.Added > 0) parts.Add($"{c.Added} added");
+        if (c.Updated > 0) parts.Add($"{c.Updated} updated");
+        if (c.Removed > 0) parts.Add($"{c.Removed} removed");
+        if (parts.Count == 0) parts.Add("No file changes");
+        if (c.SkippedConfig > 0) parts.Add($"{c.SkippedConfig} config{(c.SkippedConfig == 1 ? "" : "s")} kept");
+        return string.Join(" · ", parts);
+    }
 
     private string FormatTimestamp(DateTimeOffset utc, string format, bool includeZone = false) =>
         TimeZoneHelper.FormatTimestamp(utc, _displayTimeZone, format, includeZone);
@@ -2734,6 +3032,7 @@
 
     private void RefreshLogs()
     {
+        LoadKnownProfileNames();
         _logProfiles = LogStore.ListProfiles();
         if (_selectedLogProfile is null || !_logProfiles.Contains(_selectedLogProfile))
         {
@@ -2840,6 +3139,7 @@
             _busyDetail = string.Empty;
             _busyPercent = null;
             _activityEntries = ActivityLog.GetRecent();
+            RefreshClientStatuses();
             StateHasChanged();
         }
     }

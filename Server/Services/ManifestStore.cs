@@ -18,7 +18,7 @@ public sealed class ManifestStore(
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Dictionary<string, (long Length, DateTime LastWriteUtc)> _lastStat = new(StringComparer.OrdinalIgnoreCase);
-    private ManifestDocument _current = new();
+    private volatile ManifestDocument _current = new();
     private volatile bool _restartRequired;
 
     public bool RestartRequired => _restartRequired;
@@ -73,18 +73,7 @@ public sealed class ManifestStore(
         }
     }
 
-    public ManifestDocument GetSnapshot()
-    {
-        _gate.Wait();
-        try
-        {
-            return Clone(_current);
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
+    public ManifestDocument GetSnapshot() => Clone(_current);
 
     /// <summary>
     /// Recomputes SHA-256 and size for any tracked file modified on disk since last recorded
@@ -418,30 +407,23 @@ public sealed class ManifestStore(
             return null;
         }
 
-        _gate.Wait();
-        try
+        var current = _current;
+        bool allowServer = current.SyncServerModsToClients;
+        foreach (var mod in current.Mods.Values)
         {
-            bool allowServer = _current.SyncServerModsToClients;
-            foreach (var mod in _current.Mods.Values)
+            foreach (var file in mod.Files)
             {
-                foreach (var file in mod.Files)
+                bool sideAllowed = file.Side == FileSides.Client ||
+                                   (allowServer && file.Side == FileSides.Server);
+                if (sideAllowed &&
+                    file.RelativePath.Equals(normalized, StringComparison.OrdinalIgnoreCase))
                 {
-                    bool sideAllowed = file.Side == FileSides.Client ||
-                                       (allowServer && file.Side == FileSides.Server);
-                    if (sideAllowed &&
-                        file.RelativePath.Equals(normalized, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return file;
-                    }
+                    return file;
                 }
             }
+        }
 
-            return null;
-        }
-        finally
-        {
-            _gate.Release();
-        }
+        return null;
     }
 
     private async Task WriteAtomicallyLockedAsync(ManifestDocument document, CancellationToken cancellationToken)

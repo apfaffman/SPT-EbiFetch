@@ -254,6 +254,10 @@ func (a *AppServer) handleState(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 
+				if clientFiles == 0 {
+					continue // server-only mod with no client-syncable files
+				}
+
 				_, isEnabled := enabledSet[strings.ToLower(modID)]
 				if tier == "enforced" {
 					isEnabled = true
@@ -346,9 +350,11 @@ func (a *AppServer) handleSync(w http.ResponseWriter, r *http.Request) {
 
 	res, err := a.engine.Sync(r.Context(), prefs, send)
 	if err != nil {
+		_ = a.engine.ReportStatus(r.Context(), prefs, nil, err.Error())
 		send(SyncEvent{Type: "error", Message: err.Error()})
 		return
 	}
+	_ = a.engine.ReportStatus(r.Context(), prefs, &res, "")
 	if prefs.UploadLogs && strings.TrimSpace(prefs.ProfileId) != "" {
 		send(SyncEvent{Type: "progress", Phase: "Uploading client logs..."})
 		uploaded, logErr := a.engine.UploadLogs(r.Context(), prefs, prefs.UploadToken)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -21,6 +22,7 @@ import (
 )
 
 const (
+	ebifetchUIVersion = "1.2.0"
 	selfPluginRelPath = "BepInEx/plugins/EbiFetch.dll"
 	oldFileSuffix     = ".ebifetch-old"
 	maxSyncWorkers    = 4
@@ -31,7 +33,14 @@ type ManifestDocument struct {
 	UpdatedAt               string                 `json:"updatedAt,omitempty"`
 	StrictPruning           bool                   `json:"strictPruning"`
 	SyncServerModsToClients bool                   `json:"syncServerModsToClients"`
+	ClientHelpers           []ClientHelperFile     `json:"clientHelpers,omitempty"`
 	Mods                    map[string]ManifestMod `json:"mods"`
+}
+
+type ClientHelperFile struct {
+	RelativePath string `json:"relativePath"`
+	Sha256       string `json:"sha256"`
+	Size         int64  `json:"size"`
 }
 
 type ManifestMod struct {
@@ -72,12 +81,30 @@ type SyncEvent struct {
 }
 
 type SyncResult struct {
-	Added         int      `json:"added"`
-	Updated       int      `json:"updated"`
-	Removed       int      `json:"removed"`
-	SkippedConfig int      `json:"skippedConfig"`
-	UploadedLogs  []string `json:"uploadedLogs,omitempty"`
-	LogUploadErr  string   `json:"logUploadError,omitempty"`
+	Added             int      `json:"added"`
+	Updated           int      `json:"updated"`
+	Removed           int      `json:"removed"`
+	SkippedConfig     int      `json:"skippedConfig"`
+	UnmanagedCount    int      `json:"unmanagedCount,omitempty"`
+	SyncFingerprint   string   `json:"syncFingerprint,omitempty"`
+	ManifestUpdatedAt string   `json:"-"`
+	UploadedLogs      []string `json:"uploadedLogs,omitempty"`
+	LogUploadErr      string   `json:"logUploadError,omitempty"`
+}
+
+type ClientStatusReportPayload struct {
+	ClientType          string   `json:"clientType"`
+	ClientVersion       string   `json:"clientVersion"`
+	Outcome             string   `json:"outcome"`
+	SyncFingerprint     string   `json:"syncFingerprint"`
+	ManifestUpdatedAt   string   `json:"manifestUpdatedAt,omitempty"`
+	Added               int      `json:"added"`
+	Updated             int      `json:"updated"`
+	Removed             int      `json:"removed"`
+	SkippedConfig       int      `json:"skippedConfig"`
+	UnmanagedCount      int      `json:"unmanagedCount"`
+	EnabledOptionalMods []string `json:"enabledOptionalMods"`
+	ErrorMessage        string   `json:"errorMessage,omitempty"`
 }
 
 type SyncEngine struct {
@@ -122,7 +149,10 @@ func (e *SyncEngine) FetchManifest(ctx context.Context, serverURL string) (Manif
 		return ManifestDocument{}, errors.New("serverUrl is empty")
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/ebifetch/api/manifest", nil)
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/ebifetch/api/manifest", nil)
 	if err != nil {
 		return ManifestDocument{}, err
 	}
@@ -377,7 +407,13 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 
 	if manifest.StrictPruning {
 		e.pruneEmptyUnmanagedDirs()
+		result.UnmanagedCount = 0
+	} else {
+		result.UnmanagedCount = len(e.findUnmanagedRemovals(manifest, desired))
 	}
+
+	result.SyncFingerprint = ComputeSyncFingerprint(desired)
+	result.ManifestUpdatedAt = manifest.UpdatedAt
 
 	finalManaged := make([]string, 0, len(nextManaged))
 	for _, rel := range nextManaged {
@@ -387,7 +423,196 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 		return SyncResult{}, err
 	}
 
+	if !e.isHeadless && len(manifest.ClientHelpers) > 0 {
+		result.Updated += e.syncExistingHelpers(ctx, base, manifest.ClientHelpers, emit)
+	}
+
 	return result, nil
+}
+
+func isAllowedHelperFileName(name string) bool {
+	return strings.EqualFold(name, "ebifetch-ui.exe") || strings.EqualFold(name, "ebifetch-ui")
+}
+
+// syncExistingHelpers updates ebifetch-ui / ebifetch-ui.exe in sptRoot ONLY if that exact binary
+// already exists locally and its SHA-256 differs from the server's bundled copy.
+func (e *SyncEngine) syncExistingHelpers(ctx context.Context, baseURL string, helpers []ClientHelperFile, emit func(SyncEvent)) int {
+	updated := 0
+	for _, helper := range helpers {
+		name := normalizeRelPath(helper.RelativePath)
+		if !isAllowedHelperFileName(name) {
+			continue
+		}
+		destPath := filepath.Join(e.sptRoot, name)
+		if _, err := os.Stat(destPath); err != nil {
+			continue
+		}
+		expectedSha := strings.ToLower(strings.TrimSpace(helper.Sha256))
+		if expectedSha == "" {
+			continue
+		}
+		if curSha, err := hashFileSHA256(destPath); err == nil && strings.EqualFold(curSha, expectedSha) {
+			continue
+		}
+
+		emit(SyncEvent{Type: "progress", Phase: "Updating " + name + "...", File: name})
+		if err := e.downloadAndSwapHelper(ctx, baseURL, name, destPath, expectedSha); err == nil {
+			updated++
+		}
+	}
+	return updated
+}
+
+func (e *SyncEngine) downloadAndSwapHelper(ctx context.Context, baseURL, name, destPath, expectedSha string) error {
+	fileURL := baseURL + "/ebifetch/api/files/" + url.PathEscape(name)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept-Encoding", "gzip")
+
+	resp, err := e.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	var reader io.Reader = resp.Body
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		gz, gzErr := gzip.NewReader(resp.Body)
+		if gzErr != nil {
+			return gzErr
+		}
+		defer func() { _ = gz.Close() }()
+		reader = gz
+	}
+
+	partPath := destPath + ".ebifetch.part"
+	mode := os.FileMode(0o644)
+	if strings.EqualFold(name, "ebifetch-ui") {
+		mode = 0o755
+	}
+	out, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+
+	h := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(out, h), reader)
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(partPath)
+		return errors.New("failed writing helper update")
+	}
+
+	actual := hex.EncodeToString(h.Sum(nil))
+	if !strings.EqualFold(actual, expectedSha) {
+		_ = os.Remove(partPath)
+		return errors.New("helper SHA-256 mismatch")
+	}
+
+	if strings.EqualFold(name, "ebifetch-ui") {
+		_ = os.Chmod(partPath, 0o755)
+	}
+
+	// Move currently running executable aside to *.ebifetch-old (works on both Windows NTFS and Linux)
+	// before swapping the verified replacement into place.
+	aside := fmt.Sprintf("%s.%d%s", destPath, time.Now().UnixNano(), oldFileSuffix)
+	if err := os.Rename(destPath, aside); err != nil {
+		if err2 := os.Rename(partPath, destPath); err2 != nil {
+			_ = os.Remove(partPath)
+			return err2
+		}
+		return nil
+	}
+
+	if err := os.Rename(partPath, destPath); err != nil {
+		_ = os.Rename(aside, destPath) // roll back if swap failed
+		_ = os.Remove(partPath)
+		return err
+	}
+	_ = os.Remove(aside) // succeeds immediately on Linux; swept on next startup on Windows
+	return nil
+}
+
+// ComputeSyncFingerprint hashes the sorted lowercase "relativePath:sha256" lines joined by '\n'
+// matching EbiFetch.Server and EbiFetch.Client identically.
+func ComputeSyncFingerprint(desired map[string]DesiredFile) string {
+	lines := make([]string, 0, len(desired))
+	for lowerPath, entry := range desired {
+		sha := strings.ToLower(strings.TrimSpace(entry.Sha256))
+		lines = append(lines, lowerPath+":"+sha)
+	}
+	sort.Strings(lines)
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
+func (e *SyncEngine) ReportStatus(ctx context.Context, prefs ClientPrefs, res *SyncResult, errMsg string) error {
+	base := strings.TrimRight(strings.TrimSpace(prefs.ServerUrl), "/")
+	pid := strings.TrimSpace(prefs.ProfileId)
+	if base == "" || pid == "" {
+		return nil
+	}
+
+	clientType := "preflight"
+	if e.isHeadless {
+		clientType = "headless"
+	}
+	outcome := "compliant"
+	if errMsg != "" {
+		outcome = "error"
+	}
+
+	optMods := prefs.EnabledOptionalMods
+	if e.isHeadless || optMods == nil {
+		optMods = []string{}
+	}
+
+	payload := ClientStatusReportPayload{
+		ClientType:          clientType,
+		ClientVersion:       ebifetchUIVersion,
+		Outcome:             outcome,
+		EnabledOptionalMods: optMods,
+		ErrorMessage:        errMsg,
+	}
+	if res != nil {
+		payload.SyncFingerprint = res.SyncFingerprint
+		payload.ManifestUpdatedAt = res.ManifestUpdatedAt
+		payload.Added = res.Added
+		payload.Updated = res.Updated
+		payload.Removed = res.Removed
+		payload.SkippedConfig = res.SkippedConfig
+		payload.UnmanagedCount = res.UnmanagedCount
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	reqURL := base + "/ebifetch/api/status/" + url.PathEscape(pid)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, reqURL, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := e.http.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("status check-in HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL string, file DesiredFile, allowServerMods bool) error {
@@ -484,6 +709,14 @@ func (e *SyncEngine) resolveSafePath(rel string, allowServerMods bool) (string, 
 }
 
 func (e *SyncEngine) sweepOldFiles() {
+	if entries, err := os.ReadDir(e.sptRoot); err == nil {
+		for _, d := range entries {
+			if !d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), oldFileSuffix) {
+				_ = os.Remove(filepath.Join(e.sptRoot, d.Name()))
+			}
+		}
+	}
+
 	for _, sub := range []string{"BepInEx/plugins", "BepInEx/config", "BepInEx/patchers", "EscapeFromTarkov_Data/Managed", "EscapeFromTarkov_Data/Plugins", "SPT_Runtime/user/mods"} {
 		rootDir := filepath.Join(e.sptRoot, filepath.FromSlash(sub))
 		_ = filepath.WalkDir(rootDir, func(path string, d os.DirEntry, walkErr error) error {

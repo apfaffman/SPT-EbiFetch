@@ -146,6 +146,14 @@ func TestSyncEngine_SelfSignedTLS_Gzip_SeedIfMissing_LedgerCleanup(t *testing.T)
 					{RelativePath: "BepInEx/plugins/HeadlessOnly.dll", Sha256: sha256Hex(headlessBytes), Size: int64(len(headlessBytes)), Side: "client"},
 				},
 			},
+			"server-only-opt": {
+				Name:    "Server Only Optional",
+				Tier:    "optional",
+				Version: "0.3.0",
+				Files: []ManifestFile{
+					{RelativePath: "SPT_Runtime/user/mods/ServerOnly/Server.dll", Sha256: sha256Hex([]byte("srv-only")), Size: 8, Side: "server"},
+				},
+			},
 		},
 	}
 
@@ -755,5 +763,114 @@ func TestAppServer_BlocksDNSRebindingAndCrossOriginCSRF(t *testing.T) {
 	// 6. NTFS Alternate Data Stream paths rejected by allowlist
 	if isAllowedClientRelPath("BepInEx/plugins/Mod.dll:evil", true) {
 		t.Fatalf("expected NTFS ADS path to be rejected")
+	}
+}
+
+func TestSyncEngine_ReportsStatusWithMatchingFingerprint(t *testing.T) {
+	sptRoot := t.TempDir()
+	dllBytes := []byte("core-dll-v1")
+	manifest := ManifestDocument{
+		SchemaVersion: 1,
+		Mods: map[string]ManifestMod{
+			"core": {
+				Name: "Core",
+				Tier: "enforced",
+				Files: []ManifestFile{
+					{RelativePath: "BepInEx/plugins/CoreMod.dll", Sha256: sha256Hex(dllBytes), Size: int64(len(dllBytes)), Side: "client"},
+				},
+			},
+		},
+	}
+
+	var gotStatusPath string
+	var gotStatus ClientStatusReportPayload
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/ebifetch/api/manifest":
+			_ = json.NewEncoder(w).Encode(manifest)
+		case strings.HasPrefix(r.URL.Path, "/ebifetch/api/files/"):
+			_, _ = w.Write(dllBytes)
+		case strings.HasPrefix(r.URL.Path, "/ebifetch/api/status/"):
+			gotStatusPath = r.URL.Path
+			_ = json.NewDecoder(r.Body).Decode(&gotStatus)
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	store := NewStateStore(sptRoot)
+	engine := NewSyncEngine(sptRoot, store, ts.Client())
+	app := &AppServer{sptRoot: sptRoot, store: store, engine: engine}
+	handler := app.Routes()
+
+	body, _ := json.Marshal(ClientPrefs{
+		ServerUrl: ts.URL,
+		ProfileId: "670000000000000000000001",
+	})
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/sync", bytes.NewReader(body))
+	req.Header.Set(csrfHeaderName, app.ensureCSRFToken())
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/sync status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotStatusPath != "/ebifetch/api/status/670000000000000000000001" {
+		t.Fatalf("expected status POST, got %q", gotStatusPath)
+	}
+	if gotStatus.ClientType != "preflight" || gotStatus.Outcome != "compliant" || len(gotStatus.SyncFingerprint) != 64 {
+		t.Fatalf("unexpected status payload: %+v", gotStatus)
+	}
+}
+
+func TestSyncEngine_SelfUpdatesExistingHelperOnly(t *testing.T) {
+	sptRoot := t.TempDir()
+	localLinux := filepath.Join(sptRoot, "ebifetch-ui")
+	localWin := filepath.Join(sptRoot, "ebifetch-ui.exe")
+	if err := os.WriteFile(localLinux, []byte("old-linux"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	newLinux := []byte("new-linux-v1.2.0")
+	newWin := []byte("new-win-v1.2.0")
+	manifest := ManifestDocument{
+		SchemaVersion: 1,
+		ClientHelpers: []ClientHelperFile{
+			{RelativePath: "ebifetch-ui", Sha256: sha256Hex(newLinux), Size: int64(len(newLinux))},
+			{RelativePath: "ebifetch-ui.exe", Sha256: sha256Hex(newWin), Size: int64(len(newWin))},
+		},
+		Mods: map[string]ManifestMod{},
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ebifetch/api/manifest":
+			_ = json.NewEncoder(w).Encode(manifest)
+		case "/ebifetch/api/files/ebifetch-ui":
+			_, _ = w.Write(newLinux)
+		case "/ebifetch/api/files/ebifetch-ui.exe":
+			_, _ = w.Write(newWin)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	store := NewStateStore(sptRoot)
+	engine := NewSyncEngine(sptRoot, store, ts.Client())
+	res, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL}, nil)
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if res.Updated != 1 {
+		t.Fatalf("expected Updated=1, got %+v", res)
+	}
+	got, err := os.ReadFile(localLinux)
+	if err != nil || string(got) != string(newLinux) {
+		t.Fatalf("expected updated ebifetch-ui, got %q err=%v", string(got), err)
+	}
+	if _, err := os.Stat(localWin); !os.IsNotExist(err) {
+		t.Fatalf("must not drop ebifetch-ui.exe when not already present")
 	}
 }

@@ -17,7 +17,7 @@ using UnityEngine;
 
 namespace PFAFFO.EbiFetch;
 
-[BepInPlugin("PFAFFO.EbiFetch", "EbiFetch", "1.1.3")]
+[BepInPlugin("PFAFFO.EbiFetch", "EbiFetch", "1.2.0")]
 public sealed class Plugin : BaseUnityPlugin
 {
     private const string OptionalModsCategory = "EbiFetch - Optional Mods";
@@ -191,8 +191,12 @@ public sealed class Plugin : BaseUnityPlugin
         if (syncTask.IsFaulted)
         {
             Exception? err = syncTask.Exception?.GetBaseException();
-            Logger.LogError($"EbiFetch startup sync failed: {err?.Message}");
-            _overlay.ShowToast($"EbiFetch sync failed: {err?.Message}", 8f);
+            string errMsg = err?.InnerException is not null && !string.IsNullOrWhiteSpace(err.InnerException.Message)
+                ? $"{err.Message} ({err.InnerException.Message})"
+                : (err?.Message ?? "Unknown sync error");
+            Logger.LogError($"EbiFetch startup sync failed ({prefs.ServerUrl}): {errMsg}");
+            _overlay.ShowToast($"EbiFetch sync failed: {errMsg}", 8f);
+            ReportStatusInBackground(prefs, isHeadless, result: null, errorMessage: errMsg);
             yield break;
         }
 
@@ -219,11 +223,41 @@ public sealed class Plugin : BaseUnityPlugin
             {
                 if (result.Added + result.Updated + result.Removed > 0)
                 {
-                    Logger.LogWarning(
-                        "EbiFetch: Headless host updated DLL/patcher files — exiting cleanly so Docker/systemd can restart with the updated mods.");
-                    LogUploader.SnapshotLogOutput(BepInEx.Paths.BepInExRootPath);
-                    Application.Quit();
-                    yield break;
+                    if (!ShouldAllowHeadlessAutoExit(result.SyncFingerprint))
+                    {
+                        Logger.LogError(
+                            "EbiFetch: Headless auto-exit loop guard triggered (2+ restarts within 3 minutes for the same manifest). Staying running to avoid a Docker restart loop.");
+                    }
+                    else
+                    {
+                        // Best-effort status check-in (short timeout) before exiting for restart.
+                        Task reportTask = SendStatusSafeAsync(prefs, isHeadless: true, result, errorMessage: null, timeoutSeconds: 3);
+                        float waitStart = Time.realtimeSinceStartup;
+                        while (!reportTask.IsCompleted && (Time.realtimeSinceStartup - waitStart) < 3f)
+                        {
+                            yield return null;
+                        }
+
+                        // Fika Headless Docker parks containers that exit in < 30s as startup crashes.
+                        // Hold briefly on fast single-DLL updates so container uptime exceeds that threshold.
+                        const float minHeadlessUptimeSeconds = 35f;
+                        if (Time.realtimeSinceStartup < minHeadlessUptimeSeconds)
+                        {
+                            int holdSeconds = Mathf.CeilToInt(minHeadlessUptimeSeconds - Time.realtimeSinceStartup);
+                            Logger.LogInfo(
+                                $"EbiFetch: Holding ~{holdSeconds}s before headless exit so container crash-park threshold (~30s) is not triggered.");
+                            while (Time.realtimeSinceStartup < minHeadlessUptimeSeconds)
+                            {
+                                yield return null;
+                            }
+                        }
+
+                        Logger.LogWarning(
+                            "EbiFetch: Headless client updated DLL/patcher files — exiting cleanly so Docker/systemd can restart with the updated mods.");
+                        LogUploader.SnapshotLogOutput(BepInEx.Paths.BepInExRootPath);
+                        Application.Quit();
+                        yield break;
+                    }
                 }
             }
             else
@@ -234,10 +268,118 @@ public sealed class Plugin : BaseUnityPlugin
                 _overlay.ShowRestartModal = true;
             }
         }
+        else if (isHeadless)
+        {
+            ClearHeadlessAutoExitGuard();
+        }
+
+        ReportStatusInBackground(prefs, isHeadless, result, errorMessage: null);
 
         if (prefs.UploadLogs && !string.IsNullOrWhiteSpace(prefs.ProfileId))
         {
             StartBackgroundLogUpload(prefs);
+        }
+    }
+
+    private string HeadlessGuardPath => Path.Combine(BepInEx.Paths.ConfigPath, ".ebifetch-headless-restarts");
+
+    private bool ShouldAllowHeadlessAutoExit(string fingerprint)
+    {
+        try
+        {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            int count = 0;
+            if (File.Exists(HeadlessGuardPath))
+            {
+                string[] parts = File.ReadAllText(HeadlessGuardPath).Trim().Split('|');
+                if (parts.Length == 3 &&
+                    long.TryParse(parts[0], out long prevTs) &&
+                    int.TryParse(parts[2], out int prevCount) &&
+                    (now - prevTs) <= 180 &&
+                    string.Equals(parts[1], fingerprint, StringComparison.OrdinalIgnoreCase))
+                {
+                    count = prevCount;
+                }
+            }
+
+            if (count >= 2)
+            {
+                return false;
+            }
+
+            Directory.CreateDirectory(BepInEx.Paths.ConfigPath);
+            File.WriteAllText(HeadlessGuardPath, $"{now}|{fingerprint}|{count + 1}");
+            return true;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private void ClearHeadlessAutoExitGuard()
+    {
+        try
+        {
+            if (File.Exists(HeadlessGuardPath))
+            {
+                File.Delete(HeadlessGuardPath);
+            }
+        }
+        catch { /* ignore */ }
+    }
+
+    private void ReportStatusInBackground(ClientPrefs prefs, bool isHeadless, SyncResult? result, string? errorMessage)
+    {
+        if (string.IsNullOrWhiteSpace(prefs.ServerUrl) || string.IsNullOrWhiteSpace(prefs.ProfileId))
+        {
+            return;
+        }
+
+        _ = SendStatusSafeAsync(prefs, isHeadless, result, errorMessage, timeoutSeconds: 10);
+    }
+
+    private async Task SendStatusSafeAsync(
+        ClientPrefs prefs,
+        bool isHeadless,
+        SyncResult? result,
+        string? errorMessage,
+        int timeoutSeconds)
+    {
+        if (string.IsNullOrWhiteSpace(prefs.ServerUrl) || string.IsNullOrWhiteSpace(prefs.ProfileId))
+        {
+            return;
+        }
+
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+            string outcome = !string.IsNullOrEmpty(errorMessage)
+                ? "error"
+                : (result is { RestartRequired: true } ? "restart_pending" : "compliant");
+
+            var payload = new ClientStatusPayload
+            {
+                ClientType = isHeadless ? "headless" : "player",
+                ClientVersion = Info.Metadata.Version.ToString(),
+                Outcome = outcome,
+                SyncFingerprint = result?.SyncFingerprint ?? string.Empty,
+                ManifestUpdatedAt = result?.Manifest?.UpdatedAt,
+                Added = result?.Added ?? 0,
+                Updated = result?.Updated ?? 0,
+                Removed = result?.Removed ?? 0,
+                SkippedConfig = result?.SkippedConfig ?? 0,
+                UnmanagedCount = result?.UnmanagedCount ?? 0,
+                EnabledOptionalMods = isHeadless ? new List<string>() : new List<string>(prefs.EnabledOptionalMods),
+                ErrorMessage = errorMessage
+            };
+
+            await _syncEngine.ReportStatusAsync(prefs.ServerUrl, prefs.ProfileId, payload, timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Status reporting is best-effort; never interrupt gameplay or startup if server is older/unreachable.
         }
     }
 
@@ -246,8 +388,11 @@ public sealed class Plugin : BaseUnityPlugin
         ClientPrefs prefs = _prefsStore.LoadPrefs();
         bool changed = false;
 
+        // Always prefer the live SPT server URL (RequestHandler.Host) when available so a stale
+        // or copied ebifetch-prefs.json (e.g. moved between prod/test/headless) cannot break sync.
         string sptHost = (RequestHandler.Host ?? string.Empty).Trim().TrimEnd('/');
-        if (string.IsNullOrWhiteSpace(prefs.ServerUrl) && !string.IsNullOrWhiteSpace(sptHost))
+        if (!string.IsNullOrWhiteSpace(sptHost) &&
+            !string.Equals(prefs.ServerUrl, sptHost, StringComparison.OrdinalIgnoreCase))
         {
             prefs.ServerUrl = sptHost;
             changed = true;
@@ -276,7 +421,12 @@ public sealed class Plugin : BaseUnityPlugin
         var enabledSet = new HashSet<string>(prefs.EnabledOptionalMods, StringComparer.OrdinalIgnoreCase);
 
         var optionalMods = manifest.Mods
-            .Where(kv => kv.Value != null && string.Equals(kv.Value.Tier, "optional", StringComparison.OrdinalIgnoreCase))
+            .Where(kv => kv.Value != null &&
+                         string.Equals(kv.Value.Tier, "optional", StringComparison.OrdinalIgnoreCase) &&
+                         kv.Value.Files != null &&
+                         kv.Value.Files.Any(f =>
+                             string.Equals(f.Side, "client", StringComparison.OrdinalIgnoreCase) ||
+                             (manifest.SyncServerModsToClients && string.Equals(f.Side, "server", StringComparison.OrdinalIgnoreCase))))
             .OrderBy(kv => kv.Value.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
 

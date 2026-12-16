@@ -25,9 +25,11 @@ public sealed class AdminController(
     LogStoreService logStore,
     ILogger<AdminController> logger) : ControllerBase
 {
+    private const long MaxUploadBytes = 8L * 1024 * 1024 * 1024; // 8 GiB safety ceiling matching ForgeClient
+
     [HttpPost("upload")]
-    [DisableRequestSizeLimit]
-    [RequestFormLimits(MultipartBodyLengthLimit = long.MaxValue)]
+    [RequestSizeLimit(MaxUploadBytes)]
+    [RequestFormLimits(MultipartBodyLengthLimit = MaxUploadBytes)]
     public async Task<IActionResult> UploadModArchiveAsync(
         [FromForm] IFormFile? file,
         [FromForm] string? modId,
@@ -40,6 +42,11 @@ public sealed class AdminController(
         [FromForm] string? description,
         CancellationToken cancellationToken)
     {
+        if (!IsSameOriginRequest())
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { error = "Cross-origin upload request blocked." });
+        }
+
         if (file is null || file.Length == 0)
         {
             return BadRequest(new { error = "An archive file (.zip or .7z) is required." });
@@ -122,6 +129,36 @@ public sealed class AdminController(
 
         string downloadName = $"{profileId}_{timestamp}_{Path.GetFileName(fullPath)}";
         return PhysicalFile(fullPath, "text/plain; charset=utf-8", downloadName);
+    }
+
+    private bool IsSameOriginRequest()
+    {
+        if (Request is null) return true;
+
+        string secFetchSite = Request.Headers["Sec-Fetch-Site"].ToString();
+        if (!string.IsNullOrEmpty(secFetchSite) &&
+            !secFetchSite.Equals("same-origin", StringComparison.OrdinalIgnoreCase) &&
+            !secFetchSite.Equals("none", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string origin = Request.Headers.Origin.ToString();
+        if (!string.IsNullOrEmpty(origin))
+        {
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out var originUri))
+            {
+                return false;
+            }
+
+            if (Request.Host.HasValue &&
+                !string.Equals(originUri.Authority, Request.Host.Value, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static string SanitizeSlug(string raw)

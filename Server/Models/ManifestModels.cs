@@ -51,6 +51,7 @@ public sealed record ManifestDocument
     public bool ClientLogUploadsEnabled { get; init; }
     public string? LogUploadToken { get; init; }
     public string? DisplayTimeZone { get; init; }
+    public List<ClientHelperEntry>? ClientHelpers { get; init; }
     public Dictionary<string, ModEntry> Mods { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 
     public static readonly JsonSerializerOptions JsonOptions = new()
@@ -82,6 +83,13 @@ public sealed record ModFileEntry
     public required string Sha256 { get; init; }
     public long Size { get; init; }
     public required string Side { get; init; }
+}
+
+public sealed record ClientHelperEntry
+{
+    public required string RelativePath { get; init; }
+    public required string Sha256 { get; init; }
+    public long Size { get; init; }
 }
 
 public sealed record ServerConfigExport
