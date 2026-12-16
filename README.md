@@ -5,20 +5,22 @@ EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins
 ## Features
 
 ### Server (`SPT_Runtime/user/mods/EbiFetch`)
-- **Web Mod Manager (`/ebifetch`):** Manage mods directly inside SPT's `:6969` Server Information Center (SIC) using your existing admin login.
-- **Forge, Archive & Existing-Disk Installs:** Install mods and addons straight from `sp-mod.com` by URL or ID, upload `.zip` / `.7z` archives (with fast bundled native 7-Zip `7zzs` / `7za.exe`), or use **Scan Disk** to adopt mods already installed on your server without re-downloading.
-- **One-Click & Batch Updates:** Check Forge for updates, upgrade individual mods or click **Update All** for safe non-blocked updates (with automatic orphan cleanup), and delete mods cleanly with a **Server Restart Required** banner when server files change.
-- **Fast Organization & Inline Editing:** Filter and sort large mod lists by **Type** (`Server`, `Client`, `Hybrid`), quick filter chips (`Enforced`, `Optional`, `Headless`, `Updates`), set **Config Policy** (`seed_if_missing` or `overwrite`), or click the **Edit** pencil to tweak metadata, Forge links, and tracked disk paths (with server-disk autocomplete).
-- **Client Compliance Dashboard (`Clients`):** Track whether players and Fika headless clients are **Compliant**, **Out of Date**, **Restart Pending**, or **Never Checked In** against the live server manifest, including client version, enabled optional mods, and last sync activity.
-- **Activity Log & Opt-In Client Logs:** Review recent server changes in **Activity Log** (with configurable local display timezone) and optionally enable **Client Log Uploads** (off by default, with a one-click randomized Upload Token, 2 MiB compressed cap, and rate limiting).
-- **Backup, Restore & Disk Reconciliation:** Export your mod list, file hashes, and server options to JSON; importing onto an existing server automatically adopts matching mods from disk and preserves existing server configs.
+- **Native `:6969` SIC integration** — manage everything in-browser with your existing SPT admin login
+- **Manifest-based allowlisting** — one atomic `manifest.json`, no fragile exclusion lists
+- **Forge, archive & disk installs** — pull mods/addons from `sp-mod.com`, upload `.zip`/`.7z` (bundled native 7-Zip), or **Scan Disk** to adopt existing mods
+- **One-click & batch updates** — Forge update checker, **Update All**, automatic orphan cleanup, and inline metadata/path editing
+- **Built for big modpacks** — filter/sort by `Server` / `Client` / `Hybrid`, quick filter chips, and per-mod config policies (`seed_if_missing` or `overwrite`)
+- **Live Clients compliance dashboard** — see every player and headless client's compliance status, version, and last sync at a glance
+- **Activity Log & opt-in Client Logs** — audit server changes and browse player logs by `Username (Profile ID)` (rate-limited, optional Upload Token)
+- **Backup & Restore** — export your mod list and options to JSON, with automatic mod installation/reconciliation on import
 
-### Client (`BepInEx/plugins/EbiFetch.dll`)
-- **Automatic Startup Sync & Self-Updates:** Downloads required mods and your selected optional mods on launch, verifies file integrity, reports sync compliance to the server, keeps `EbiFetch.dll` and any existing `ebifetch-ui` binary up to date, and prompts for a restart only when `.dll` / patcher files change.
-- **Safe Cleanup:** Removes mods you opt out of without touching your own unmanaged mods (optional **Strict Client Pruning** can be toggled on the server).
-- **In-Game `F12` Menu:** Toggle optional mods, enable automatic log uploads, or click **Upload Logs Now** directly from BepInEx's `F12` menu.
-- **Fika Headless Aware:** Automatically detects `Fika.Headless.dll`, syncs only headless-flagged mods, and exits after DLL updates so the headless client can restart with the new plugins.
-- **Single-File Pre-Flight Helper (`ebifetch-ui`):** Standalone portable app (Windows & Linux, zero prerequisites) you drop in your SPT folder to browse optional mods with live download size summaries, pre-stage large packs, self-update, and bootstrap `BepInEx/plugins/EbiFetch.dll` directly from the server—sharing the exact same settings as `F12`.
+### Client (`EbiFetch.dll` + `ebifetch-ui`)
+- **Automatic startup sync** — verifies SHA-256 hashes and prompts for restart only when `.dll`/patcher files change
+- **Self-updating client & helper binaries** — keeps `EbiFetch.dll` and any existing `ebifetch-ui` binary up to date automatically
+- **~7.7 MB zero-dependency Go pre-flight helper (`ebifetch-ui`)** — single portable app for Linux & Windows with live download sizes and one-click client bootstrap
+- **Ledger-safe cleanup** — removes opted-out mods without touching unmanaged plugins (optional **Strict Client Pruning**)
+- **In-game `F12` menu** — toggle optional mods or upload logs in-game (shares settings with `ebifetch-ui`)
+- **Fika Headless & Docker aware** — syncs only headless-flagged mods, holds past Docker's 30s crash-park threshold on DLL updates, and guards against restart loops
 
 ---
 
