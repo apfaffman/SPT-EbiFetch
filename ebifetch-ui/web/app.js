@@ -181,8 +181,8 @@ function renderLists() {
   }
 }
 
-async function loadState(useInputUrl = false) {
-  clearAlert();
+async function loadState(useInputUrl = false, preserveAlert = false) {
+  if (!preserveAlert) clearAlert();
   const qs = useInputUrl && els.serverUrl.value.trim()
     ? `?serverUrl=${encodeURIComponent(els.serverUrl.value.trim())}`
     : '';
@@ -197,9 +197,23 @@ async function loadState(useInputUrl = false) {
       els.uploadToken.value = data.prefs.uploadToken || '';
       els.uploadLogs.checked = !!data.prefs.uploadLogs;
     }
+    const hadModsBefore = state.optionalMods.length > 0;
     state.enforcedMods = data.enforcedMods || [];
     state.optionalMods = data.optionalMods || [];
-    state.enabled = new Set(data.prefs.enabledOptionalMods || []);
+
+    const sourceIds = useInputUrl && hadModsBefore
+      ? Array.from(state.enabled)
+      : [
+          ...state.optionalMods.filter(m => m.enabled).map(m => m.id),
+          ...(data.prefs.enabledOptionalMods || []),
+        ];
+    const reconciled = new Set();
+    for (const id of sourceIds) {
+      const lower = String(id).toLowerCase();
+      const match = state.optionalMods.find(m => m.id.toLowerCase() === lower);
+      reconciled.add(match ? match.id : id);
+    }
+    state.enabled = reconciled;
     if (data.manifestError) {
       showAlert('err', `Could not load server manifest: ${data.manifestError}`);
     }
@@ -279,7 +293,7 @@ async function runSync() {
       }
     }
 
-    await loadState(false);
+    await loadState(false, true);
   } catch (err) {
     showAlert('err', `Sync failed: ${err.message}`);
   } finally {

@@ -7,7 +7,7 @@ EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins
 ### Server (`SPT_Runtime/user/mods/EbiFetch`)
 - **Native `:6969` SIC integration** — manage everything in-browser with your existing SPT admin login
 - **Manifest-based allowlisting** — one atomic `manifest.json`, no fragile exclusion lists
-- **Forge, archive & disk installs** — pull mods/addons from `sp-mod.com`, upload `.zip`/`.7z` (bundled native 7-Zip), or **Scan Disk** to adopt existing mods
+- **Forge, GitHub/GitLab, archive & disk installs** — pull mods/addons from `sp-mod.com`, pull release archives from GitHub or GitLab, upload `.zip`/`.7z` (bundled native 7-Zip), or **Scan Disk** to adopt existing mods
 - **One-click & batch updates** — Forge update checker, **Update All**, automatic orphan cleanup, and inline metadata/path editing
 - **Built for big modpacks** — filter/sort by `Server` / `Client` / `Hybrid`, quick filter chips, and per-mod config policies (`seed_if_missing` or `overwrite`)
 - **Live Clients compliance dashboard** — see every player and headless client's compliance status, version, and last sync at a glance
@@ -37,7 +37,7 @@ EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins
 
 ### Headless Clients (Fika Headless)
 1. Copy `BepInEx/plugins/EbiFetch.dll` from the release zip into your headless client's `BepInEx/plugins/` folder.
-2. In the server SIC UI (**Installed Mods**), check **Headless** on every enforced mod the headless client should receive.
+2. In the server SIC UI (**Mods**), check **Headless** on every enforced mod the headless client should receive.
 3. Start or restart the headless client. EbiFetch auto-detects `Fika.Headless.dll`, reads the server URL from SPT/Fika automatically, syncs only headless-flagged mods, and exits after a detected DLL update so your restart loop, headless manager, or container can relaunch it with the updated plugins.
    - *Optional:* If your headless setup does not populate `RequestHandler.Host`, create `BepInEx/config/ebifetch-prefs.json` with `{"serverUrl": "https://<server-ip>:6969"}`.
 
@@ -48,8 +48,8 @@ EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins
 > **Security recommendation:** Unlike some SIC mod tiles, EbiFetch enforces SIC Administrator login (`https://<server-ip>:6969/credentials`). Before opening your server to others, **strongly consider creating a non-default Administrator account** (and removing or changing any default credentials) on SIC's **User Credentials** page.
 
 1. Open `https://<server-ip>:6969`, click the **EbiFetch** tile, and sign in with an **Administrator** account from SIC's **User Credentials** page (`https://<server-ip>:6969/credentials`).
-2. **Install or Adopt Mods:** Go to **Install Mod** to install from `sp-mod.com`, upload a `.zip` / `.7z` archive, or click **Scan Disk** to adopt existing unmanaged mods already on your server.
-3. **Manage Mods:** On **Installed Mods**, use the **Type** column and quick filter chips to navigate large lists, set each mod's **Sync Type** (`enforced` / `optional`), **Headless** checkbox, and **Config Policy**, click **Files** to inspect paths or the **Edit** pencil to tweak attributes/paths, and click **Check Forge Updates** (plus **Update All** when multiple safe updates are available).
+2. **Install or Adopt Mods:** Go to **Install Mod** to install from `sp-mod.com`, pull `.zip` / `.7z` archives from GitHub or GitLab, upload an archive, or click **Scan Disk** to adopt existing unmanaged mods already on your server.
+3. **Manage Mods:** On **Mods**, use the **Type** column and quick filter chips to navigate large lists, set each mod's **Sync Type** (`enforced` / `optional`), **Headless** checkbox, and **Config Policy**, click **Files** to inspect paths or the **Edit** pencil to tweak attributes/paths, and click **Check Forge Updates** (plus **Update All** when multiple safe updates are available).
 4. **Monitor Clients:** Open **Clients** to see which players and headless clients are **Compliant**, **Out of Date**, **Restart Pending**, or **Never Checked In**, along with their EbiFetch version and enabled optional mods.
 5. **Logs & Activity:** Check **Activity Log** for recent server changes and **Client Logs** to inspect or download player logs by profile (once enabled in **Options**).
 6. **Options & Backups:** Open **Options** to configure **Strict Client Pruning**, **Sync Server Mods to Clients**, **Auto-Sync EbiFetch Client Plugin**, **Client Log Uploads** (off by default, with one-click randomized **Use Token**), **Display Timezone**, and **Backup & Restore**.

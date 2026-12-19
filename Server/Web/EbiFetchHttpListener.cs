@@ -164,7 +164,7 @@ public sealed class EbiFetchHttpListener : IHttpListener
         var manifest = _manifestStore.GetSnapshot();
         var payload = new
         {
-            serverVersion = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.2.0",
+            serverVersion = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.2.1",
             sptVersion = _sptVersionProvider(),
             modCount = manifest.Mods.Count
         };
@@ -182,7 +182,7 @@ public sealed class EbiFetchHttpListener : IHttpListener
             !ContainsClientPath(publicMods, ClientPluginRelativePath) &&
             TryGetBundledClientPlugin(out _, out var clientEntry))
         {
-            string version = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.2.0";
+            string version = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.2.1";
             publicMods[VirtualClientPluginModId] = new ModEntry
             {
                 Name = "EbiFetch Client Plugin",

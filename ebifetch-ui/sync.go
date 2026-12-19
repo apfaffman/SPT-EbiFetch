@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	ebifetchUIVersion = "1.2.0"
+	ebifetchUIVersion = "1.2.1"
 	selfPluginRelPath = "BepInEx/plugins/EbiFetch.dll"
 	oldFileSuffix     = ".ebifetch-old"
 	maxSyncWorkers    = 4
@@ -399,10 +399,20 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 		if err != nil {
 			continue
 		}
-		if err := os.Remove(fullPath); err == nil {
-			result.Removed++
-			e.pruneEmptyParents(filepath.Dir(fullPath))
+		if err := os.Remove(fullPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			// Windows cannot delete a DLL loaded by a running process: stage aside to *.ebifetch-old.
+			aside := fmt.Sprintf("%s.%d%s", fullPath, time.Now().UnixNano(), oldFileSuffix)
+			if errAside := os.Rename(fullPath, aside); errAside != nil {
+				// Keep the file in the ledger so a future sync retries cleanup instead of orphaning it.
+				nextManaged[strings.ToLower(rel)] = rel
+				continue
+			}
 		}
+		result.Removed++
+		e.pruneEmptyParents(filepath.Dir(fullPath))
 	}
 
 	if manifest.StrictPruning {

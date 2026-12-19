@@ -114,7 +114,10 @@ public sealed partial class ModInstallerService(
         var plan = await Task.Run(() =>
         {
             var entries = ArchiveNormalizer.ListEntries(archivePath);
-            string? refusal = ArchiveNormalizer.BuildPlan(entries, paths.IsProtectedSelfPath, out var built);
+            string? refusal = ArchiveNormalizer.BuildPlan(
+                entries,
+                p => paths.IsProtectedSelfPath(p) || ProtectedEditablePaths.Contains(p),
+                out var built);
             if (refusal is not null || built is null)
             {
                 throw new InvalidDataException(refusal ?? "Archive validation failed.");
@@ -306,7 +309,7 @@ public sealed partial class ModInstallerService(
             {
                 doc.Mods.Remove(modId);
                 return doc;
-            }, cancellationToken);
+            }, CancellationToken.None);
 
             if (serverTouched)
             {

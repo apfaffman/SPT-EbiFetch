@@ -331,6 +331,27 @@ public sealed class ManifestAndInstallerTests : IDisposable
         Assert.Equal("fast-server-bytes", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "SPT_Runtime", "user", "mods", "FastServer", "FastServer.dll")));
     }
 
+    [Theory]
+    [InlineData("BepInEx/plugins/EbiFetch.dll")]
+    [InlineData("BepInEx/config/BepInEx.cfg")]
+    public async Task InstallFromArchive_RejectsProtectedClientPluginAndCoreConfig(string protectedPath)
+    {
+        await _store.LoadAsync();
+
+        string zip = CreateZip("bad-protected.zip", new Dictionary<string, string>
+        {
+            [protectedPath] = "overwrite-attempt"
+        });
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => _installer.InstallOrUpdateFromArchiveAsync(zip, new ModInstallRequest
+        {
+            ModId = "bad-mod",
+            Name = "Bad Mod",
+            Tier = ModTiers.Enforced,
+            Version = "1.0.0"
+        }));
+    }
+
     private string CreateZip(string fileName, Dictionary<string, string> entries)
     {
         string path = Path.Combine(_tempRoot, fileName);

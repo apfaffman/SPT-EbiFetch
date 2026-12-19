@@ -7,6 +7,7 @@
 @inject ModInstallerService Installer
 @inject DiskAdoptionService DiskAdoption
 @inject ForgeClient ForgeClient
+@inject GitReleaseClient GitReleases
 @inject LogStoreService LogStore
 @inject ActivityLogService ActivityLog
 @inject ClientStatusService ClientStatus
@@ -238,10 +239,10 @@
 
             <MudTabs Elevation="0" Rounded="true" ApplyEffectsToContainer="true" Class="ebi-tabs">
                 <ChildContent>
-                <MudTabPanel Text="@($"Installed Mods ({_manifest.Mods.Count})")" Icon="@Icons.Material.Filled.Extension">
+                <MudTabPanel Text="@($"Mods ({_manifest.Mods.Count})")" Icon="@Icons.Material.Filled.Extension">
                     <MudStack Spacing="3" Class="pt-4">
                         <MudTextField @bind-Value="_modFilter"
-                                      Placeholder="Filter installed mods by name, ID, type (server/client/hybrid), or description..."
+                                      Placeholder="Filter mods by name, ID, type (server/client/hybrid), or description..."
                                       Adornment="Adornment.Start"
                                       AdornmentIcon="@Icons.Material.Filled.Search"
                                       Immediate="true"
@@ -1130,6 +1131,99 @@
                             <MudCard Elevation="0" Class="spt-card">
                                 <MudCardHeader>
                                     <CardHeaderContent>
+                                        <MudText Typo="Typo.h6">Install from GitHub / GitLab</MudText>
+                                    </CardHeaderContent>
+                                </MudCardHeader>
+                                <MudCardContent>
+                                    <MudStack Spacing="3">
+                                        <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
+                                            <MudTextField @bind-Value="_gitInput"
+                                                          Label="GitHub or GitLab URL (Repo, Release, or Direct .zip/.7z)"
+                                                          Placeholder="https://github.com/owner/repo or https://gitlab.com/group/project"
+                                                          Variant="Variant.Outlined"
+                                                          Margin="Margin.Dense"
+                                                          FullWidth="true" />
+                                            <MudButton Variant="Variant.Filled"
+                                                       Color="Color.Primary"
+                                                       Disabled="@(_isBusy || string.IsNullOrWhiteSpace(_gitInput))"
+                                                       OnClick="LookupGitReleaseAsync">
+                                                Lookup
+                                            </MudButton>
+                                        </MudStack>
+                                        <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                            Pulls <code>.zip</code> / <code>.7z</code> release assets or direct archive links from GitHub or GitLab (version updates are manual for non-Forge mods).
+                                        </MudText>
+
+                                        @if (_gitLookup is not null)
+                                        {
+                                            <MudDivider />
+                                            <MudStack Spacing="2">
+                                                <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="1">
+                                                    <MudLink Href="@_gitLookup.RepoUrl" Target="_blank" Typo="Typo.subtitle1" Color="Color.Primary">
+                                                        @_gitLookup.RepoName
+                                                    </MudLink>
+                                                    <MudChip T="string" Size="Size.Small" Color="Color.Info" Variant="Variant.Outlined" Style="margin:0; height:20px;">
+                                                        @_gitLookup.Provider
+                                                    </MudChip>
+                                                </MudStack>
+
+                                                <MudSelect T="string"
+                                                           Label="Release Archive (.zip / .7z)"
+                                                           Value="@_gitSelectedDownloadUrl"
+                                                           ValueChanged="OnGitAssetSelected"
+                                                           Variant="Variant.Outlined"
+                                                           Margin="Margin.Dense">
+                                                    @foreach (var asset in _gitLookup.Assets)
+                                                    {
+                                                        string sizePart = asset.Size > 0 ? $" · {FormatBytes(asset.Size)}" : string.Empty;
+                                                        string tagPart = !string.IsNullOrWhiteSpace(asset.Tag) ? $"[{asset.Tag}] " : string.Empty;
+                                                        <MudSelectItem Value="@asset.DownloadUrl">
+                                                            @tagPart@asset.FileName@sizePart
+                                                        </MudSelectItem>
+                                                    }
+                                                </MudSelect>
+
+                                                <MudStack Row="true" Spacing="2">
+                                                    <MudTextField @bind-Value="_gitModId" Label="Canonical Mod ID" Variant="Variant.Outlined" Margin="Margin.Dense" />
+                                                    <MudTextField @bind-Value="_gitName" Label="Display Name" Variant="Variant.Outlined" Margin="Margin.Dense" />
+                                                    <MudTextField @bind-Value="_gitVersion" Label="Version" Placeholder="1.0.0" Variant="Variant.Outlined" Margin="Margin.Dense" />
+                                                </MudStack>
+
+                                                <MudTextField @bind-Value="_gitDescription" Label="Description (optional)" Variant="Variant.Outlined" Margin="Margin.Dense" />
+
+                                                <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
+                                                    <MudSelect T="string" Label="Sync Type" @bind-Value="_gitTier" Variant="Variant.Outlined" Margin="Margin.Dense" Class="@GetTierClass(_gitTier)">
+                                                        <MudSelectItem Value="@ModTiers.Enforced"><span class="ebi-tier-enforced">enforced</span></MudSelectItem>
+                                                        <MudSelectItem Value="@ModTiers.Optional"><span class="ebi-tier-optional">optional</span></MudSelectItem>
+                                                    </MudSelect>
+                                                    <MudSelect T="string" Label="Config Policy" @bind-Value="_gitConfigPolicy" Variant="Variant.Outlined" Margin="Margin.Dense">
+                                                        <MudSelectItem Value="@ConfigPolicies.SeedIfMissing">seed_if_missing</MudSelectItem>
+                                                        <MudSelectItem Value="@ConfigPolicies.Overwrite">overwrite</MudSelectItem>
+                                                    </MudSelect>
+                                                </MudStack>
+                                                @if (_gitTier == ModTiers.Enforced)
+                                                {
+                                                    <MudCheckBox T="bool" @bind-Value="_gitSyncToHeadless" Color="Color.Info" Dense="true" Label="Sync to Headless" />
+                                                }
+
+                                                <MudButton Variant="Variant.Filled"
+                                                           Color="Color.Success"
+                                                           StartIcon="@Icons.Material.Filled.Download"
+                                                           Disabled="@(_isBusy || string.IsNullOrWhiteSpace(_gitSelectedDownloadUrl))"
+                                                           OnClick="InstallGitReleaseAsync">
+                                                    Download &amp; Install
+                                                </MudButton>
+                                            </MudStack>
+                                        }
+                                    </MudStack>
+                                </MudCardContent>
+                            </MudCard>
+                        </MudItem>
+
+                        <MudItem xs="12">
+                            <MudCard Elevation="0" Class="spt-card">
+                                <MudCardHeader>
+                                    <CardHeaderContent>
                                         <MudText Typo="Typo.h6">Upload Archive (.zip / .7z)</MudText>
                                     </CardHeaderContent>
                                 </MudCardHeader>
@@ -1530,7 +1624,7 @@
                                         }
                                         else
                                         {
-                                            <MudTooltip Text="@string.Join(", ", context.EnabledOptionalMods)">
+                                            <MudTooltip Text="@FormatOptionalModNames(context.EnabledOptionalMods)">
                                                 <MudChip T="string" Size="Size.Small" Color="Color.Success" Variant="Variant.Outlined" Style="margin:0; height:20px;">
                                                     @context.EnabledOptionalMods.Count enabled
                                                 </MudChip>
@@ -2148,6 +2242,18 @@
     private bool _forgeSyncToHeadless;
     private string _forgeConfigPolicy = ConfigPolicies.SeedIfMissing;
 
+    // GitHub / GitLab install state
+    private string _gitInput = string.Empty;
+    private GitReleaseLookup? _gitLookup;
+    private string _gitSelectedDownloadUrl = string.Empty;
+    private string _gitModId = string.Empty;
+    private string _gitName = string.Empty;
+    private string _gitVersion = "1.0.0";
+    private string _gitDescription = string.Empty;
+    private string _gitTier = ModTiers.Enforced;
+    private bool _gitSyncToHeadless;
+    private string _gitConfigPolicy = ConfigPolicies.SeedIfMissing;
+
     // Direct upload state
     private string _uploadModId = string.Empty;
     private string _uploadName = string.Empty;
@@ -2293,6 +2399,9 @@
         _batchUpdateCts?.Cancel();
         _batchUpdateCts?.Dispose();
         _batchUpdateCts = null;
+        _importCts?.Cancel();
+        _importCts?.Dispose();
+        _importCts = null;
     }
 
     private void Notify(string message, Severity severity = Severity.Info)
@@ -2463,6 +2572,15 @@
         ClientTypes.PreFlight => Color.Info,
         _ => Color.Default
     };
+
+    private string FormatOptionalModNames(IReadOnlyList<string> modIds) =>
+        string.Join(
+            ", ",
+            modIds
+                .Select(id => _manifest.Mods.TryGetValue(id, out var mod) && !string.IsNullOrWhiteSpace(mod.Name)
+                    ? mod.Name
+                    : id)
+                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase));
 
     private static string FormatClientSyncDetails(ClientComplianceView c)
     {
@@ -2880,6 +2998,10 @@
         {
             _expandedModId = null;
         }
+        if (string.Equals(_editingModId, modId, StringComparison.OrdinalIgnoreCase))
+        {
+            CloseEditMod();
+        }
         await RunBusyAsync($"Deleting {modId}...", async () =>
         {
             var result = await Installer.DeleteModAsync(modId);
@@ -2986,12 +3108,96 @@
         });
     }
 
+    private async Task LookupGitReleaseAsync()
+    {
+        _gitLookup = null;
+        _gitSelectedDownloadUrl = string.Empty;
+        await RunBusyAsync("Looking up GitHub / GitLab release...", async () =>
+        {
+            _gitLookup = await GitReleases.LookupAsync(_gitInput);
+            var first = _gitLookup.Assets.FirstOrDefault();
+            _gitSelectedDownloadUrl = first?.DownloadUrl ?? string.Empty;
+            _gitModId = _gitLookup.SuggestedModId;
+            _gitName = _gitLookup.RepoName;
+            _gitVersion = first?.NormalizedVersion ?? "1.0.0";
+            _gitDescription = string.Empty;
+            Notify(
+                $"Found {_gitLookup.Assets.Count} archive(s) on {_gitLookup.Provider} for {_gitLookup.RepoName}.",
+                Severity.Info);
+        });
+    }
+
+    private void OnGitAssetSelected(string downloadUrl)
+    {
+        _gitSelectedDownloadUrl = downloadUrl;
+        var matched = _gitLookup?.Assets.FirstOrDefault(a =>
+            string.Equals(a.DownloadUrl, downloadUrl, StringComparison.Ordinal));
+        if (matched is not null)
+        {
+            _gitVersion = matched.NormalizedVersion;
+        }
+    }
+
+    private async Task InstallGitReleaseAsync()
+    {
+        if (_gitLookup is null || string.IsNullOrWhiteSpace(_gitSelectedDownloadUrl))
+        {
+            return;
+        }
+
+        var selected = _gitLookup.Assets.FirstOrDefault(a =>
+            string.Equals(a.DownloadUrl, _gitSelectedDownloadUrl, StringComparison.Ordinal));
+        string downloadUrl = selected?.DownloadUrl ?? _gitSelectedDownloadUrl.Trim();
+        string modId = string.IsNullOrWhiteSpace(_gitModId) ? _gitLookup.SuggestedModId : _gitModId.Trim();
+        string name = string.IsNullOrWhiteSpace(_gitName) ? _gitLookup.RepoName : _gitName.Trim();
+        string version = string.IsNullOrWhiteSpace(_gitVersion) ? (selected?.NormalizedVersion ?? "1.0.0") : _gitVersion.Trim();
+        string sourceUrl = !string.IsNullOrWhiteSpace(selected?.ReleaseUrl) ? selected.ReleaseUrl : _gitLookup.RepoUrl;
+
+        await RunBusyAsync($"Downloading {name} {version}...", async () =>
+        {
+            string archivePath = await ForgeClient.DownloadArchiveAsync(
+                downloadUrl,
+                Paths.StagingRoot,
+                progress: CreateDownloadProgress($"Downloading {name} {version}..."));
+            string? dlDir = Path.GetDirectoryName(archivePath);
+            try
+            {
+                var result = await Installer.InstallOrUpdateFromArchiveAsync(archivePath, new ModInstallRequest
+                {
+                    ModId = modId,
+                    Name = name,
+                    Tier = _gitTier,
+                    SyncToHeadless = _gitTier == ModTiers.Enforced && _gitSyncToHeadless,
+                    Version = version,
+                    ForgeId = null,
+                    ForgeUrl = sourceUrl,
+                    Description = _gitDescription.Trim(),
+                    ConfigPolicy = _gitConfigPolicy
+                }, progress: CreateInstallProgress());
+
+                ForgeClient.InvalidateUpdateCache();
+                _manifest = ManifestStore.GetSnapshot();
+                Notify(
+                    $"Installed {name} {version} from {_gitLookup.Provider} ({result.AddedOrUpdatedCount} files, {result.DiscardedClutterCount} clutter discarded).",
+                    Severity.Success);
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(dlDir))
+                {
+                    try { Directory.Delete(dlDir, recursive: true); } catch { /* ignore */ }
+                }
+            }
+        });
+    }
+
     private async Task UploadArchiveAsync()
     {
         await RunBusyAsync("Uploading and installing archive...", async () =>
         {
             // Stream directly via browser fetch -> AdminController so multi-GB archives bypass Blazor SignalR limits.
-            var response = await JS.InvokeAsync<UploadJsResult>("eval",
+            // Use an extended JS interop timeout (30 min) so large multi-GB uploads + extractions don't hit Blazor's 60s default.
+            var response = await JS.InvokeAsync<UploadJsResult>("eval", TimeSpan.FromMinutes(30),
                 $$"""
                 (async () => {
                     const input = document.getElementById('ebifetch-archive-input');

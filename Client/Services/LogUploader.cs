@@ -18,7 +18,9 @@ namespace PFAFFO.EbiFetch.Services;
 public sealed class LogUploader
 {
     private const string RelativePlayerLogSubpath = "AppData/LocalLow/Battlestate Games/EscapeFromTarkov/Player.log";
-    private const int MaxLogReadBytes = 50 * 1024 * 1024; // 50 MiB safety ceiling
+    private const int MaxLogReadBytes = 8 * 1024 * 1024; // 8 MiB tail ceiling (under server's 10 MiB decompressed cap)
+    private const int MaxTotalCompressedBytes = 1900 * 1024; // ~1.86 MiB budget under server's 2 MiB multipart cap
+    private const int MinTailSliceBytes = 256 * 1024; // 256 KiB floor when shrinking oversized logs
 
     private readonly HttpClient _http;
 
@@ -78,32 +80,41 @@ public sealed class LogUploader
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             Environment.GetEnvironmentVariable);
 
-        var attachments = new List<(string PartName, byte[] GzipBytes)>();
-        if (TryGzipFile(logOutputPath, out byte[] logOutGz))
+        // Prioritize active session logs first, then previous-session logs, staying under the server's 2 MiB compressed cap.
+        var candidates = new List<(string FilePath, string PartName)>
         {
-            attachments.Add(("LogOutput.log.gz", logOutGz));
-        }
-
-        if (TryGzipFile(logOutputPrevPath, out byte[] logOutPrevGz))
-        {
-            attachments.Add(("LogOutput-prev.log.gz", logOutPrevGz));
-        }
+            (logOutputPath, "LogOutput.log.gz")
+        };
 
         if (!string.IsNullOrEmpty(playerLogPath))
         {
-            if (TryGzipFile(playerLogPath!, out byte[] playerGz))
-            {
-                attachments.Add(("Player.log.gz", playerGz));
-            }
+            candidates.Add((playerLogPath!, "Player.log.gz"));
+        }
 
+        candidates.Add((logOutputPrevPath, "LogOutput-prev.log.gz"));
+
+        if (!string.IsNullOrEmpty(playerLogPath))
+        {
             string? playerDir = Path.GetDirectoryName(playerLogPath);
             if (!string.IsNullOrEmpty(playerDir))
             {
-                string playerPrevPath = Path.Combine(playerDir, "Player-prev.log");
-                if (TryGzipFile(playerPrevPath, out byte[] playerPrevGz))
-                {
-                    attachments.Add(("Player-prev.log.gz", playerPrevGz));
-                }
+                candidates.Add((Path.Combine(playerDir, "Player-prev.log"), "Player-prev.log.gz"));
+            }
+        }
+
+        var attachments = new List<(string PartName, byte[] GzipBytes)>();
+        int remainingBudget = MaxTotalCompressedBytes;
+        foreach (var (filePath, partName) in candidates)
+        {
+            if (remainingBudget <= 0)
+            {
+                break;
+            }
+
+            if (TryGzipFileWithinBudget(filePath, remainingBudget, out byte[] gz))
+            {
+                attachments.Add((partName, gz));
+                remainingBudget -= gz.Length;
             }
         }
 
@@ -279,25 +290,71 @@ public sealed class LogUploader
         }
     }
 
-    private static bool TryGzipFile(string filePath, out byte[] gzipped)
+    private static bool TryGzipFileWithinBudget(string filePath, int maxCompressedBytes, out byte[] gzipped)
     {
         gzipped = Array.Empty<byte>();
-        if (!File.Exists(filePath))
+        if (!File.Exists(filePath) || maxCompressedBytes <= 0)
         {
             return false;
         }
 
+        long fileLen;
+        try
+        {
+            fileLen = new FileInfo(filePath).Length;
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (fileLen <= 0)
+        {
+            return false;
+        }
+
+        int tailLimit = (int)Math.Min(MaxLogReadBytes, fileLen);
+        while (true)
+        {
+            if (!TryGzipFileTail(filePath, tailLimit, out byte[] candidate))
+            {
+                return false;
+            }
+
+            if (candidate.Length <= maxCompressedBytes)
+            {
+                gzipped = candidate;
+                return true;
+            }
+
+            if (tailLimit <= MinTailSliceBytes)
+            {
+                return false;
+            }
+
+            tailLimit = Math.Max(MinTailSliceBytes, tailLimit / 2);
+        }
+    }
+
+    private static bool TryGzipFileTail(string filePath, int maxUncompressedBytes, out byte[] gzipped)
+    {
+        gzipped = Array.Empty<byte>();
         try
         {
             // FileShare.ReadWrite | Delete is required because BepInEx/Unity hold log files open while running.
             using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            if (fs.Length > MaxLogReadBytes)
+            if (fs.Length == 0)
             {
-                fs.Seek(-MaxLogReadBytes, SeekOrigin.End);
+                return false;
+            }
+
+            if (fs.Length > maxUncompressedBytes)
+            {
+                fs.Seek(-maxUncompressedBytes, SeekOrigin.End);
             }
 
             using var ms = new MemoryStream();
-            using (var gz = new GZipStream(ms, CompressionLevel.Fastest, leaveOpen: true))
+            using (var gz = new GZipStream(ms, CompressionLevel.Optimal, leaveOpen: true))
             {
                 fs.CopyTo(gz);
             }

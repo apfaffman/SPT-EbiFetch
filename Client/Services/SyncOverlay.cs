@@ -21,13 +21,17 @@ internal sealed class SyncOverlay
     public string RestartSummary { get; set; } = string.Empty;
     public List<string> RestartFiles { get; set; } = new List<string>();
 
+    private readonly object _toastLock = new object();
     private string _toastText = string.Empty;
-    private float _toastExpiresAt;
+    private DateTime _toastExpiresAtUtc = DateTime.MinValue;
 
     public void ShowToast(string message, float durationSeconds = 6f)
     {
-        _toastText = message;
-        _toastExpiresAt = Time.realtimeSinceStartup + durationSeconds;
+        lock (_toastLock)
+        {
+            _toastText = message ?? string.Empty;
+            _toastExpiresAtUtc = DateTime.UtcNow.AddSeconds(Math.Max(0.5f, durationSeconds));
+        }
     }
 
     public void Draw()
@@ -54,12 +58,21 @@ internal sealed class SyncOverlay
             _restartRect = GUI.Window(RestartWindowId, _restartRect, DrawRestartWindow, "EbiFetch — Restart Required");
         }
 
-        if (!string.IsNullOrEmpty(_toastText) && Time.realtimeSinceStartup < _toastExpiresAt)
+        string? activeToast = null;
+        lock (_toastLock)
+        {
+            if (!string.IsNullOrEmpty(_toastText) && DateTime.UtcNow < _toastExpiresAtUtc)
+            {
+                activeToast = _toastText;
+            }
+        }
+
+        if (!string.IsNullOrEmpty(activeToast))
         {
             float width = Mathf.Min(480f, Screen.width - 40f);
             var toast = new Rect(Screen.width - width - 20f, Screen.height - 64f, width, 44f);
             GUI.Box(toast, string.Empty);
-            GUI.Label(new Rect(toast.x + 12f, toast.y + 10f, toast.width - 24f, 26f), _toastText);
+            GUI.Label(new Rect(toast.x + 12f, toast.y + 10f, toast.width - 24f, 26f), activeToast);
         }
     }
 

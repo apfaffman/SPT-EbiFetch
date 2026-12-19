@@ -17,7 +17,8 @@ ebifetch-ui/ebifetch-ui
 Thumbs.db
 GEMINI.md
 
-# Local test SPT instances & runtime data
+# Local test SPT instances, references & runtime data
+ref/
 test-spt/
 SPT_Runtime/
 BepInEx/

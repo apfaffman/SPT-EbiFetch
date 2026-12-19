@@ -18,7 +18,11 @@ import (
 	"time"
 )
 
-const maxLogReadBytes = 50 * 1024 * 1024 // 50 MiB safety ceiling
+const (
+	maxLogReadBytes         = 8 * 1024 * 1024 // 8 MiB tail ceiling (under server's 10 MiB decompressed cap)
+	maxTotalCompressedBytes = 1900 * 1024     // ~1.86 MiB budget under server's 2 MiB multipart cap
+	minTailSliceBytes       = 256 * 1024      // 256 KiB floor when shrinking oversized logs
+)
 
 // UploadLogs compresses and uploads untouched BepInEx and Unity player logs to
 // POST /ebifetch/api/logs/{profileId}. Because ebifetch-ui runs before SPT launches,
@@ -41,21 +45,26 @@ func (e *SyncEngine) UploadLogs(ctx context.Context, prefs ClientPrefs, uploadTo
 		data     []byte
 	}
 	var attachments []attachment
+	remainingBudget := maxTotalCompressedBytes
 
 	addFile := func(path, partName string) {
-		if path == "" {
+		if path == "" || remainingBudget <= 0 {
 			return
 		}
-		gz, ok := tryGzipLogFile(path)
+		gz, ok := tryGzipLogFileWithinBudget(path, remainingBudget)
 		if ok {
 			attachments = append(attachments, attachment{partName: partName, data: gz})
+			remainingBudget -= len(gz)
 		}
 	}
 
+	// Prioritize active session logs first, then previous-session logs, staying under the server's 2 MiB cap.
 	addFile(filepath.Join(bepRoot, "LogOutput.log"), "LogOutput.log.gz")
-	addFile(filepath.Join(bepRoot, "LogOutput-prev.log"), "LogOutput-prev.log.gz")
 	if playerLogPath != "" {
 		addFile(playerLogPath, "Player.log.gz")
+	}
+	addFile(filepath.Join(bepRoot, "LogOutput-prev.log"), "LogOutput-prev.log.gz")
+	if playerLogPath != "" {
 		addFile(filepath.Join(filepath.Dir(playerLogPath), "Player-prev.log"), "Player-prev.log.gz")
 	}
 
@@ -207,7 +216,34 @@ func fileExists(p string) bool {
 	return err == nil && !info.IsDir()
 }
 
-func tryGzipLogFile(path string) ([]byte, bool) {
+func tryGzipLogFileWithinBudget(path string, maxCompressedBytes int) ([]byte, bool) {
+	if maxCompressedBytes <= 0 {
+		return nil, false
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() == 0 {
+		return nil, false
+	}
+	tailLimit := min(int64(maxLogReadBytes), info.Size())
+	for {
+		gz, ok := tryGzipLogFileTail(path, tailLimit)
+		if !ok {
+			return nil, false
+		}
+		if len(gz) <= maxCompressedBytes {
+			return gz, true
+		}
+		if tailLimit <= minTailSliceBytes {
+			return nil, false
+		}
+		tailLimit /= 2
+		if tailLimit < minTailSliceBytes {
+			tailLimit = minTailSliceBytes
+		}
+	}
+}
+
+func tryGzipLogFileTail(path string, maxUncompressedBytes int64) ([]byte, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, false
@@ -218,14 +254,14 @@ func tryGzipLogFile(path string) ([]byte, bool) {
 	if err != nil || info.IsDir() || info.Size() == 0 {
 		return nil, false
 	}
-	if info.Size() > maxLogReadBytes {
-		if _, err := f.Seek(-maxLogReadBytes, io.SeekEnd); err != nil {
+	if info.Size() > maxUncompressedBytes {
+		if _, err := f.Seek(-maxUncompressedBytes, io.SeekEnd); err != nil {
 			return nil, false
 		}
 	}
 
 	var buf bytes.Buffer
-	gz, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	gz, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
 	if err != nil {
 		return nil, false
 	}

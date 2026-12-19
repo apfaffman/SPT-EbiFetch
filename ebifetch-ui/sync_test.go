@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -872,5 +873,98 @@ func TestSyncEngine_SelfUpdatesExistingHelperOnly(t *testing.T) {
 	}
 	if _, err := os.Stat(localWin); !os.IsNotExist(err) {
 		t.Fatalf("must not drop ebifetch-ui.exe when not already present")
+	}
+}
+
+func TestUploadLogs_CapsOversizedLogsUnderTwoMiBBudget(t *testing.T) {
+	sptRoot := t.TempDir()
+	bepDir := filepath.Join(sptRoot, "BepInEx")
+	if err := os.MkdirAll(bepDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deterministic pseudo-random 3 MiB payload (incompressible) so shrinking logic must engage.
+	noisy := make([]byte, 3*1024*1024)
+	var state uint32 = 0x12345678
+	for i := range noisy {
+		state ^= state << 13
+		state ^= state >> 17
+		state ^= state << 5
+		noisy[i] = byte(state)
+	}
+	if err := os.WriteFile(filepath.Join(bepDir, "LogOutput.log"), noisy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var receivedBytes int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		receivedBytes = len(body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	store := NewStateStore(sptRoot)
+	engine := NewSyncEngine(sptRoot, store, ts.Client())
+	uploaded, err := engine.UploadLogs(context.Background(), ClientPrefs{
+		ServerUrl: ts.URL,
+		ProfileId: "670000000000000000000001",
+	}, "")
+	if err != nil {
+		t.Fatalf("UploadLogs: %v", err)
+	}
+	if len(uploaded) != 1 || uploaded[0] != "LogOutput.log.gz" {
+		t.Fatalf("expected [LogOutput.log.gz], got %v", uploaded)
+	}
+	if receivedBytes == 0 || receivedBytes >= 2*1024*1024 {
+		t.Fatalf("expected compressed multipart upload < 2 MiB, got %d bytes", receivedBytes)
+	}
+}
+
+func TestSyncEngine_FailedRemovalRetainsEntryInLedger(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0555 does not block root deletes")
+	}
+
+	sptRoot := t.TempDir()
+	lockedDir := filepath.Join(sptRoot, "BepInEx", "plugins", "LockedMod")
+	if err := os.MkdirAll(lockedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lockedFile := filepath.Join(lockedDir, "LockedMod.dll")
+	if err := os.WriteFile(lockedFile, []byte("dll-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewStateStore(sptRoot)
+	if err := store.SaveLedger([]string{"BepInEx/plugins/LockedMod/LockedMod.dll"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Make parent directory read-only so both os.Remove and os.Rename fail.
+	if err := os.Chmod(lockedDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o755) })
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(ManifestDocument{SchemaVersion: 1, Mods: map[string]ManifestMod{}})
+	}))
+	defer ts.Close()
+
+	engine := NewSyncEngine(sptRoot, store, ts.Client())
+	res, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL}, nil)
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if res.Removed != 0 {
+		t.Fatalf("expected Removed=0 when deletion is blocked, got %+v", res)
+	}
+	ledger, err := store.LoadLedger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ledger.ManagedFiles) != 1 || ledger.ManagedFiles[0] != "BepInEx/plugins/LockedMod/LockedMod.dll" {
+		t.Fatalf("expected undeletable file to remain in ledger, got %v", ledger.ManagedFiles)
 	}
 }

@@ -634,6 +634,40 @@ public sealed class ClientSyncTests : IDisposable
         Assert.False(File.Exists(localWinHelper));
     }
 
+    [Fact]
+    public async Task LogUploader_CapsOversizedLogsUnderTwoMiBCompressedBudget()
+    {
+        string bepRoot = Path.Combine(_tempRoot, "BepInEx");
+        Directory.CreateDirectory(bepRoot);
+
+        // Write 3 MiB of incompressible random bytes + a recognizable tail marker.
+        byte[] noisy = new byte[3 * 1024 * 1024];
+        new Random(42).NextBytes(noisy);
+        byte[] tailMarker = Encoding.UTF8.GetBytes("\n[END-OF-SESSION-MARKER]\n");
+        Buffer.BlockCopy(tailMarker, 0, noisy, noisy.Length - tailMarker.Length, tailMarker.Length);
+        await File.WriteAllBytesAsync(Path.Combine(bepRoot, "LogOutput.log"), noisy);
+
+        byte[]? capturedBody = null;
+        using var http = new HttpClient(new CaptureHandler((_, body) =>
+        {
+            capturedBody = body;
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }));
+
+        var uploader = new LogUploader(http);
+        var uploaded = await uploader.UploadAsync(
+            "https://127.0.0.1:6969",
+            "670000000000000000000001",
+            uploadToken: null,
+            sptRoot: _tempRoot,
+            bepInExRoot: bepRoot,
+            unityConsoleLogPath: null);
+
+        Assert.Contains("LogOutput.log.gz", uploaded);
+        Assert.NotNull(capturedBody);
+        Assert.True(capturedBody!.Length < 2 * 1024 * 1024, $"Expected compressed payload < 2 MiB, got {capturedBody.Length}");
+    }
+
     private static ManifestFileDto MakeFile(string relPath, byte[] bytes, string side) => new()
     {
         RelativePath = relPath,
