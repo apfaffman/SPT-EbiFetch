@@ -52,12 +52,13 @@ type ModView struct {
 }
 
 type StateResponse struct {
-	SptRoot       string      `json:"sptRoot"`
-	CSRFToken     string      `json:"csrfToken"`
-	Prefs         ClientPrefs `json:"prefs"`
-	EnforcedMods  []ModView   `json:"enforcedMods"`
-	OptionalMods  []ModView   `json:"optionalMods"`
-	ManifestError string      `json:"manifestError,omitempty"`
+	SptRoot       string          `json:"sptRoot"`
+	CSRFToken     string          `json:"csrfToken"`
+	Prefs         ClientPrefs     `json:"prefs"`
+	SptUpdate     SptUpdateStatus `json:"sptUpdate"`
+	EnforcedMods  []ModView       `json:"enforcedMods"`
+	OptionalMods  []ModView       `json:"optionalMods"`
+	ManifestError string          `json:"manifestError,omitempty"`
 }
 
 func main() {
@@ -160,6 +161,7 @@ func (a *AppServer) Routes() http.Handler {
 	mux.HandleFunc("/api/state", a.handleState)
 	mux.HandleFunc("/api/prefs", a.handleSavePrefs)
 	mux.HandleFunc("/api/sync", a.handleSync)
+	mux.HandleFunc("/api/update-spt", a.handleUpdateSPT)
 	mux.HandleFunc("/api/upload-logs", a.handleUploadLogs)
 
 	sub, err := fs.Sub(webFS, "web")
@@ -204,15 +206,20 @@ func (a *AppServer) handleState(w http.ResponseWriter, r *http.Request) {
 	csrf := a.ensureCSRFToken()
 	w.Header().Set(csrfHeaderName, csrf)
 
+	localSpt := DetectLocalSPT(a.sptRoot)
 	resp := StateResponse{
 		SptRoot:      a.sptRoot,
 		CSRFToken:    csrf,
 		Prefs:        prefs,
+		SptUpdate:    EvaluateSptUpdate(localSpt, nil, a.engine.sptDownloadPrefix),
 		EnforcedMods: []ModView{},
 		OptionalMods: []ModView{},
 	}
 
 	if prefs.ServerUrl != "" {
+		if health, hErr := a.engine.FetchServerHealth(r.Context(), prefs.ServerUrl); hErr == nil {
+			resp.SptUpdate = EvaluateSptUpdate(localSpt, &health, a.engine.sptDownloadPrefix)
+		}
 		manifest, err := a.engine.FetchManifest(r.Context(), prefs.ServerUrl)
 		if err != nil {
 			resp.ManifestError = err.Error()
@@ -365,6 +372,60 @@ func (a *AppServer) handleSync(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	send(SyncEvent{Type: "done", Result: &res})
+}
+
+func (a *AppServer) handleUpdateSPT(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if !a.syncMu.TryLock() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Another sync or update is already running."})
+		return
+	}
+	defer a.syncMu.Unlock()
+
+	var body struct {
+		ServerUrl string `json:"serverUrl"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	serverURL := normalizeServerURL(body.ServerUrl)
+	if serverURL == "" {
+		if prefs, err := a.store.LoadPrefs(); err == nil {
+			serverURL = normalizeServerURL(prefs.ServerUrl)
+		}
+	}
+	if serverURL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "serverUrl is required"})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	flusher, _ := w.(http.Flusher)
+
+	var writeMu sync.Mutex
+	send := func(ev SyncEvent) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if line, err := json.Marshal(ev); err == nil {
+			_, _ = w.Write(append(line, '\n'))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}
+
+	res, err := a.engine.UpdateSPT(r.Context(), serverURL, send)
+	if err != nil {
+		send(SyncEvent{Type: "error", Message: err.Error()})
+		return
+	}
+	send(SyncEvent{Type: "done", SptUpdate: &res})
 }
 
 func (a *AppServer) handleUploadLogs(w http.ResponseWriter, r *http.Request) {

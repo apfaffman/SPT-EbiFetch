@@ -21,6 +21,37 @@ public sealed record ModInstallRequest
     public string Description { get; init; } = string.Empty;
     public string ConfigPolicy { get; init; } = ConfigPolicies.SeedIfMissing;
     public bool PreserveExistingConfigs { get; init; }
+    public IReadOnlyList<string> ReplaceConflictingModIds { get; init; } = [];
+}
+
+public sealed record ModOwnershipConflict(
+    string ModId,
+    string ModName,
+    int OverlappingFileCount,
+    int TotalOwnedFileCount,
+    string SampleFile);
+
+public sealed class ModOwnershipConflictException : InvalidOperationException
+{
+    public IReadOnlyList<ModOwnershipConflict> Conflicts { get; }
+
+    public ModOwnershipConflictException(IReadOnlyList<ModOwnershipConflict> conflicts)
+        : base(FormatMessage(conflicts))
+    {
+        Conflicts = conflicts;
+    }
+
+    private static string FormatMessage(IReadOnlyList<ModOwnershipConflict> conflicts)
+    {
+        if (conflicts.Count == 1)
+        {
+            var c = conflicts[0];
+            return $"File '{c.SampleFile}' ({c.OverlappingFileCount} of {c.TotalOwnedFileCount} tracked file(s)) is already managed by mod '{c.ModId}' ({c.ModName}).";
+        }
+
+        string list = string.Join(", ", conflicts.Select(c => $"'{c.ModId}' ({c.ModName}: {c.OverlappingFileCount}/{c.TotalOwnedFileCount} files)"));
+        return $"Incoming archive conflicts with {conflicts.Count} existing mod(s): {list}.";
+    }
 }
 
 public sealed record ModInstallProgress(
@@ -38,7 +69,8 @@ public sealed record ModInstallResult(
     int RemovedOrphanCount,
     int DiscardedClutterCount,
     bool RestartRequired,
-    int PreservedConfigCount = 0);
+    int PreservedConfigCount = 0,
+    IReadOnlyList<string>? ReplacedModIds = null);
 
 public sealed record ModDeleteResult(
     string ModId,
@@ -148,17 +180,43 @@ public sealed partial class ModInstallerService(
             try
             {
                 var snapshot = manifestStore.GetSnapshot();
-                EnsureNoOwnershipConflict(snapshot, request.ModId, stagedFiles.Select(f => f.Entry.RelativePath));
+                var replaceSet = new HashSet<string>(
+                    request.ReplaceConflictingModIds.Where(id => !string.IsNullOrWhiteSpace(id)).Select(id => id.Trim()),
+                    StringComparer.OrdinalIgnoreCase);
+
+                EnsureNoOwnershipConflict(snapshot, request.ModId, stagedFiles.Select(f => f.Entry.RelativePath), replaceSet);
 
                 snapshot.Mods.TryGetValue(request.ModId, out var existing);
+                var replacedMods = snapshot.Mods
+                    .Where(kv => !kv.Key.Equals(request.ModId, StringComparison.OrdinalIgnoreCase) && replaceSet.Contains(kv.Key))
+                    .ToList();
 
                 var newPaths = new HashSet<string>(
                     stagedFiles.Select(f => f.Entry.RelativePath),
                     StringComparer.OrdinalIgnoreCase);
 
-                var orphans = existing?.Files
-                    .Where(f => !newPaths.Contains(f.RelativePath))
-                    .ToList() ?? [];
+                var orphanCandidates = new Dictionary<string, ModFileEntry>(StringComparer.OrdinalIgnoreCase);
+                if (existing is not null)
+                {
+                    foreach (var f in existing.Files)
+                    {
+                        if (!newPaths.Contains(f.RelativePath))
+                        {
+                            orphanCandidates.TryAdd(f.RelativePath, f);
+                        }
+                    }
+                }
+                foreach (var (_, replacedMod) in replacedMods)
+                {
+                    foreach (var f in replacedMod.Files)
+                    {
+                        if (!newPaths.Contains(f.RelativePath))
+                        {
+                            orphanCandidates.TryAdd(f.RelativePath, f);
+                        }
+                    }
+                }
+                var orphans = orphanCandidates.Values.ToList();
 
                 bool serverTouched = stagedFiles.Any(f => f.Entry.Side == FileSides.Server) ||
                                      orphans.Any(f => f.Side == FileSides.Server);
@@ -218,8 +276,13 @@ public sealed partial class ModInstallerService(
                 };
 
                 // 3. Commit unified mod entry atomically to manifest.json (uninterruptible after disk moves).
+                var replacedIds = replacedMods.Select(kv => kv.Key).ToList();
                 await manifestStore.UpdateAsync(doc =>
                 {
+                    foreach (string oldId in replacedIds)
+                    {
+                        doc.Mods.Remove(oldId);
+                    }
                     doc.Mods[request.ModId] = newModEntry;
                     return doc;
                 }, CancellationToken.None);
@@ -230,18 +293,21 @@ public sealed partial class ModInstallerService(
                 }
 
                 logger.LogInformation(
-                    "EbiFetch: installed/updated mod '{ModId}' ({Version}): {Files} file(s), {Orphans} orphan(s) removed, {Preserved} config(s) preserved, serverRestart={Restart}",
-                    request.ModId, newModEntry.Version, newModEntry.Files.Count, orphans.Count, preservedConfigs, serverTouched);
+                    "EbiFetch: installed/updated mod '{ModId}' ({Version}): {Files} file(s), {Orphans} orphan(s) removed, {Preserved} config(s) preserved, replaced=[{Replaced}], serverRestart={Restart}",
+                    request.ModId, newModEntry.Version, newModEntry.Files.Count, orphans.Count, preservedConfigs, string.Join(",", replacedIds), serverTouched);
 
                 bool isUpdate = existing is not null;
                 string summary = isUpdate
                     ? $"Updated {newModEntry.Name}: {existing!.Version} → {newModEntry.Version}"
-                    : $"Installed {newModEntry.Name} ({newModEntry.Version})";
+                    : replacedIds.Count > 0
+                        ? $"Installed {newModEntry.Name} ({newModEntry.Version}), replacing {string.Join(", ", replacedIds)}"
+                        : $"Installed {newModEntry.Name} ({newModEntry.Version})";
                 var detailParts = new List<string>
                 {
                     $"{newModEntry.Files.Count} file(s)",
                     $"tier: {newModEntry.Tier}"
                 };
+                if (replacedIds.Count > 0) detailParts.Add($"replaced: {string.Join(", ", replacedIds)}");
                 if (orphans.Count > 0) detailParts.Add($"{orphans.Count} orphan(s) removed");
                 if (preservedConfigs > 0) detailParts.Add($"{preservedConfigs} config(s) preserved");
                 if (plan.DiscardedClutter.Count > 0) detailParts.Add($"{plan.DiscardedClutter.Count} clutter discarded");
@@ -260,7 +326,8 @@ public sealed partial class ModInstallerService(
                     orphans.Count,
                     plan.DiscardedClutter.Count,
                     serverTouched,
-                    preservedConfigs);
+                    preservedConfigs,
+                    replacedIds.Count > 0 ? replacedIds : null);
             }
             finally
             {
@@ -1469,24 +1536,48 @@ public sealed partial class ModInstallerService(
     private static void EnsureNoOwnershipConflict(
         ManifestDocument snapshot,
         string incomingModId,
-        IEnumerable<string> incomingPaths)
+        IEnumerable<string> incomingPaths,
+        HashSet<string>? replaceModIds = null)
     {
         var incomingSet = new HashSet<string>(incomingPaths, StringComparer.OrdinalIgnoreCase);
+        var conflicts = new List<ModOwnershipConflict>();
+
         foreach (var (otherModId, otherMod) in snapshot.Mods)
         {
             if (otherModId.Equals(incomingModId, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
+            if (replaceModIds is not null && replaceModIds.Contains(otherModId))
+            {
+                continue;
+            }
 
+            int overlapCount = 0;
+            string? sampleFile = null;
             foreach (var file in otherMod.Files)
             {
                 if (incomingSet.Contains(file.RelativePath))
                 {
-                    throw new InvalidOperationException(
-                        $"File '{file.RelativePath}' is already managed by mod '{otherModId}' ({otherMod.Name}).");
+                    overlapCount++;
+                    sampleFile ??= file.RelativePath;
                 }
             }
+
+            if (overlapCount > 0 && sampleFile is not null)
+            {
+                conflicts.Add(new ModOwnershipConflict(
+                    otherModId,
+                    otherMod.Name,
+                    overlapCount,
+                    otherMod.Files.Count,
+                    sampleFile));
+            }
+        }
+
+        if (conflicts.Count > 0)
+        {
+            throw new ModOwnershipConflictException(conflicts);
         }
     }
 

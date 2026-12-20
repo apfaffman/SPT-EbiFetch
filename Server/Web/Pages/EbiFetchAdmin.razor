@@ -984,6 +984,48 @@
 
                 <MudTabPanel Text="Install Mod" Icon="@Icons.Material.Filled.AddCircle">
                     <MudGrid Spacing="4" Class="pt-4">
+                        @if (_pendingConflict is not null)
+                        {
+                            <MudItem xs="12">
+                                <MudAlert Severity="Severity.Warning" Variant="Variant.Outlined" Dense="false">
+                                    <MudStack Spacing="2">
+                                        <MudText Typo="Typo.subtitle2">
+                                            File Ownership Conflict — @_pendingConflict.IncomingName @_pendingConflict.IncomingVersion
+                                        </MudText>
+                                        <MudText Typo="Typo.body2">
+                                            Installing this archive overlaps with @_pendingConflict.Conflicts.Count existing managed mod(s):
+                                        </MudText>
+                                        <ul style="margin: 0; padding-left: 20px;">
+                                            @foreach (var c in _pendingConflict.Conflicts)
+                                            {
+                                                <li>
+                                                    <strong>@c.ModName</strong> (<code>@c.ModId</code>) —
+                                                    @c.OverlappingFileCount of @c.TotalOwnedFileCount tracked file(s) overlap
+                                                    (e.g. <code>@c.SampleFile</code>)
+                                                </li>
+                                            }
+                                        </ul>
+                                        <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                            Replacing removes the conflicting mod entry and cleans up its orphaned files atomically while preserving existing config files (when Config Policy is <code>seed_if_missing</code>). Only replace if this is the same mod under a different ID (e.g. replacing a disk-adopted mod or fork).
+                                        </MudText>
+                                        <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
+                                            <MudButton Variant="Variant.Filled"
+                                                       Color="Color.Warning"
+                                                       StartIcon="@Icons.Material.Filled.SwapHoriz"
+                                                       Disabled="@_isBusy"
+                                                       OnClick="ConfirmReplaceConflictAsync">
+                                                Replace Conflicting Mod(s) &amp; Install
+                                            </MudButton>
+                                            <MudButton Variant="Variant.Text"
+                                                       Disabled="@_isBusy"
+                                                       OnClick="ClearPendingConflict">
+                                                Cancel
+                                            </MudButton>
+                                        </MudStack>
+                                    </MudStack>
+                                </MudAlert>
+                            </MudItem>
+                        }
                         <MudItem xs="12" md="6">
                             <MudCard Elevation="0" Class="spt-card">
                                 <MudCardHeader>
@@ -2393,6 +2435,7 @@
 
     public void Dispose()
     {
+        ClearPendingConflict();
         _noticeCts?.Cancel();
         _noticeCts?.Dispose();
         _noticeCts = null;
@@ -2402,6 +2445,18 @@
         _importCts?.Cancel();
         _importCts?.Dispose();
         _importCts = null;
+    }
+
+    private PendingConflictInstall? _pendingConflict;
+
+    private void ClearPendingConflict()
+    {
+        var pending = _pendingConflict;
+        _pendingConflict = null;
+        if (!string.IsNullOrEmpty(pending?.StagedDir))
+        {
+            try { Directory.Delete(pending.StagedDir, recursive: true); } catch { /* ignore */ }
+        }
     }
 
     private void Notify(string message, Severity severity = Severity.Info)
@@ -3072,25 +3127,28 @@
 
     private async Task InstallForgeItemAsync(ForgeModInfo item, ForgeModVersion selected)
     {
+        ClearPendingConflict();
         await RunBusyAsync($"Downloading {item.Name} {selected.Version}...", async () =>
         {
             string archivePath = await ForgeClient.DownloadArchiveAsync(
                 selected.DownloadUrl, Paths.StagingRoot, progress: CreateDownloadProgress($"Downloading {item.Name} {selected.Version}..."));
             string? dlDir = Path.GetDirectoryName(archivePath);
+            bool keepDownloadDir = false;
+            var request = new ModInstallRequest
+            {
+                ModId = item.CanonicalModId,
+                Name = item.Name,
+                Tier = _forgeTier,
+                SyncToHeadless = _forgeTier == ModTiers.Enforced && _forgeSyncToHeadless,
+                Version = selected.Version,
+                ForgeId = item.IsAddon ? null : item.Id,
+                ForgeUrl = item.DetailUrl,
+                Description = item.Description,
+                ConfigPolicy = _forgeConfigPolicy
+            };
             try
             {
-                var result = await Installer.InstallOrUpdateFromArchiveAsync(archivePath, new ModInstallRequest
-                {
-                    ModId = item.CanonicalModId,
-                    Name = item.Name,
-                    Tier = _forgeTier,
-                    SyncToHeadless = _forgeTier == ModTiers.Enforced && _forgeSyncToHeadless,
-                    Version = selected.Version,
-                    ForgeId = item.IsAddon ? null : item.Id,
-                    ForgeUrl = item.DetailUrl,
-                    Description = item.Description,
-                    ConfigPolicy = _forgeConfigPolicy
-                }, progress: CreateInstallProgress());
+                var result = await Installer.InstallOrUpdateFromArchiveAsync(archivePath, request, progress: CreateInstallProgress());
 
                 ForgeClient.InvalidateUpdateCache();
                 _manifest = ManifestStore.GetSnapshot();
@@ -3098,9 +3156,23 @@
                     $"Installed {item.Name} {selected.Version} ({result.AddedOrUpdatedCount} files, {result.DiscardedClutterCount} clutter discarded).",
                     Severity.Success);
             }
+            catch (ModOwnershipConflictException ex)
+            {
+                keepDownloadDir = true;
+                _pendingConflict = new PendingConflictInstall(
+                    "Forge",
+                    item.Name,
+                    selected.Version,
+                    ex.Conflicts,
+                    archivePath,
+                    dlDir,
+                    request,
+                    IsManualUpload: false);
+                Notify(ex.Message, Severity.Warning);
+            }
             finally
             {
-                if (!string.IsNullOrEmpty(dlDir))
+                if (!keepDownloadDir && !string.IsNullOrEmpty(dlDir))
                 {
                     try { Directory.Delete(dlDir, recursive: true); } catch { /* ignore */ }
                 }
@@ -3153,6 +3225,7 @@
         string version = string.IsNullOrWhiteSpace(_gitVersion) ? (selected?.NormalizedVersion ?? "1.0.0") : _gitVersion.Trim();
         string sourceUrl = !string.IsNullOrWhiteSpace(selected?.ReleaseUrl) ? selected.ReleaseUrl : _gitLookup.RepoUrl;
 
+        ClearPendingConflict();
         await RunBusyAsync($"Downloading {name} {version}...", async () =>
         {
             string archivePath = await ForgeClient.DownloadArchiveAsync(
@@ -3160,20 +3233,22 @@
                 Paths.StagingRoot,
                 progress: CreateDownloadProgress($"Downloading {name} {version}..."));
             string? dlDir = Path.GetDirectoryName(archivePath);
+            bool keepDownloadDir = false;
+            var request = new ModInstallRequest
+            {
+                ModId = modId,
+                Name = name,
+                Tier = _gitTier,
+                SyncToHeadless = _gitTier == ModTiers.Enforced && _gitSyncToHeadless,
+                Version = version,
+                ForgeId = null,
+                ForgeUrl = sourceUrl,
+                Description = _gitDescription.Trim(),
+                ConfigPolicy = _gitConfigPolicy
+            };
             try
             {
-                var result = await Installer.InstallOrUpdateFromArchiveAsync(archivePath, new ModInstallRequest
-                {
-                    ModId = modId,
-                    Name = name,
-                    Tier = _gitTier,
-                    SyncToHeadless = _gitTier == ModTiers.Enforced && _gitSyncToHeadless,
-                    Version = version,
-                    ForgeId = null,
-                    ForgeUrl = sourceUrl,
-                    Description = _gitDescription.Trim(),
-                    ConfigPolicy = _gitConfigPolicy
-                }, progress: CreateInstallProgress());
+                var result = await Installer.InstallOrUpdateFromArchiveAsync(archivePath, request, progress: CreateInstallProgress());
 
                 ForgeClient.InvalidateUpdateCache();
                 _manifest = ManifestStore.GetSnapshot();
@@ -3181,9 +3256,23 @@
                     $"Installed {name} {version} from {_gitLookup.Provider} ({result.AddedOrUpdatedCount} files, {result.DiscardedClutterCount} clutter discarded).",
                     Severity.Success);
             }
+            catch (ModOwnershipConflictException ex)
+            {
+                keepDownloadDir = true;
+                _pendingConflict = new PendingConflictInstall(
+                    _gitLookup.Provider,
+                    name,
+                    version,
+                    ex.Conflicts,
+                    archivePath,
+                    dlDir,
+                    request,
+                    IsManualUpload: false);
+                Notify(ex.Message, Severity.Warning);
+            }
             finally
             {
-                if (!string.IsNullOrEmpty(dlDir))
+                if (!keepDownloadDir && !string.IsNullOrEmpty(dlDir))
                 {
                     try { Directory.Delete(dlDir, recursive: true); } catch { /* ignore */ }
                 }
@@ -3191,9 +3280,17 @@
         });
     }
 
-    private async Task UploadArchiveAsync()
+    private Task UploadArchiveAsync() => UploadArchiveCoreAsync(null);
+
+    private async Task UploadArchiveCoreAsync(IReadOnlyList<string>? replaceModIds)
     {
-        await RunBusyAsync("Uploading and installing archive...", async () =>
+        if (replaceModIds is null or { Count: 0 })
+        {
+            ClearPendingConflict();
+        }
+        string replaceCsv = replaceModIds is { Count: > 0 } ? string.Join(",", replaceModIds) : string.Empty;
+
+        await RunBusyAsync(replaceModIds is { Count: > 0 } ? "Replacing conflicting mod(s) and installing archive..." : "Uploading and installing archive...", async () =>
         {
             // Stream directly via browser fetch -> AdminController so multi-GB archives bypass Blazor SignalR limits.
             // Use an extended JS interop timeout (30 min) so large multi-GB uploads + extractions don't hit Blazor's 60s default.
@@ -3214,24 +3311,108 @@
                     fd.append('configPolicy', {{System.Text.Json.JsonSerializer.Serialize(_uploadConfigPolicy)}});
                     fd.append('forgeUrl', {{System.Text.Json.JsonSerializer.Serialize(_uploadForgeUrl)}});
                     fd.append('description', {{System.Text.Json.JsonSerializer.Serialize(_uploadDescription)}});
+                    fd.append('replaceConflictingModIds', {{System.Text.Json.JsonSerializer.Serialize(replaceCsv)}});
                     const res = await fetch('/ebifetch/admin/upload', { method: 'POST', body: fd, credentials: 'same-origin' });
                     const data = await res.json().catch(() => ({}));
                     if (!res.ok) {
+                        if (res.status === 409 && Array.isArray(data.conflicts)) {
+                            return { ok: false, isConflict: true, message: data.error || 'File ownership conflict.', conflicts: data.conflicts };
+                        }
                         return { ok: false, message: data.error || ('Upload failed with HTTP ' + res.status) };
                     }
                     input.value = '';
-                    return { ok: true, message: 'Installed ' + data.modId + ' (' + data.addedOrUpdatedCount + ' files, ' + data.discardedClutterCount + ' clutter discarded).' };
+                    const replacedNote = Array.isArray(data.replacedModIds) && data.replacedModIds.length > 0
+                        ? ', replaced ' + data.replacedModIds.join(', ')
+                        : '';
+                    return { ok: true, message: 'Installed ' + data.modId + ' (' + data.addedOrUpdatedCount + ' files, ' + data.discardedClutterCount + ' clutter discarded' + replacedNote + ').' };
                 })()
                 """);
 
             if (response.Ok)
             {
+                ClearPendingConflict();
                 _manifest = ManifestStore.GetSnapshot();
                 Notify(response.Message, Severity.Success);
+            }
+            else if (response.IsConflict && response.Conflicts is { Count: > 0 })
+            {
+                string displayName = string.IsNullOrWhiteSpace(_uploadName)
+                    ? (string.IsNullOrWhiteSpace(_uploadModId) ? "Uploaded Archive" : _uploadModId.Trim())
+                    : _uploadName.Trim();
+                string displayVer = string.IsNullOrWhiteSpace(_uploadVersion) ? "0.0.0" : _uploadVersion.Trim();
+                _pendingConflict = new PendingConflictInstall(
+                    "Upload",
+                    displayName,
+                    displayVer,
+                    response.Conflicts,
+                    StagedArchivePath: null,
+                    StagedDir: null,
+                    DirectRequest: null,
+                    IsManualUpload: true);
+                Notify(response.Message, Severity.Warning);
             }
             else
             {
                 Notify(response.Message, Severity.Error);
+            }
+        });
+    }
+
+    private async Task ConfirmReplaceConflictAsync()
+    {
+        var pending = _pendingConflict;
+        if (pending is null)
+        {
+            return;
+        }
+
+        var replaceIds = pending.Conflicts.Select(c => c.ModId).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (pending.IsManualUpload)
+        {
+            _pendingConflict = null;
+            await UploadArchiveCoreAsync(replaceIds);
+            return;
+        }
+
+        _pendingConflict = null;
+        await RunBusyAsync($"Replacing {string.Join(", ", replaceIds)} with {pending.IncomingName}...", async () =>
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(pending.StagedArchivePath) || pending.DirectRequest is null || !File.Exists(pending.StagedArchivePath))
+                {
+                    Notify("Staged archive is no longer available. Please retry the install.", Severity.Error);
+                    return;
+                }
+
+                var updatedReq = pending.DirectRequest with
+                {
+                    ReplaceConflictingModIds = replaceIds,
+                    PreserveExistingConfigs = pending.DirectRequest.ConfigPolicy == ConfigPolicies.SeedIfMissing
+                };
+                var result = await Installer.InstallOrUpdateFromArchiveAsync(
+                    pending.StagedArchivePath,
+                    updatedReq,
+                    progress: CreateInstallProgress());
+
+                ForgeClient.InvalidateUpdateCache();
+                _manifest = ManifestStore.GetSnapshot();
+                string replacedText = result.ReplacedModIds is { Count: > 0 }
+                    ? $", replaced {string.Join(", ", result.ReplacedModIds)}"
+                    : string.Empty;
+                string cfgText = result.PreservedConfigCount > 0
+                    ? $", {result.PreservedConfigCount} config(s) preserved"
+                    : string.Empty;
+                Notify(
+                    $"Installed {pending.IncomingName} {pending.IncomingVersion} ({result.AddedOrUpdatedCount} files{cfgText}{replacedText}).",
+                    Severity.Success);
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(pending.StagedDir))
+                {
+                    try { Directory.Delete(pending.StagedDir, recursive: true); } catch { /* ignore */ }
+                }
             }
         });
     }
@@ -4219,7 +4400,21 @@
 
     private sealed record ImportRowResult(string ModId, string Name, string Version, string Status, Color Color, string Detail);
 
-    private sealed record UploadJsResult(bool Ok, string Message);
+    private sealed record UploadJsResult(
+        bool Ok,
+        string Message,
+        bool IsConflict = false,
+        List<ModOwnershipConflict>? Conflicts = null);
+
+    private sealed record PendingConflictInstall(
+        string SourceLabel,
+        string IncomingName,
+        string IncomingVersion,
+        IReadOnlyList<ModOwnershipConflict> Conflicts,
+        string? StagedArchivePath,
+        string? StagedDir,
+        ModInstallRequest? DirectRequest,
+        bool IsManualUpload);
 
     private sealed record BrowserTimeZoneResult(string Id, int OffsetMinutes);
 }

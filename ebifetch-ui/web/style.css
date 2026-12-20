@@ -63,7 +63,19 @@ h2 { margin: 0; font-size: 1.1rem; display: flex; align-items: center; gap: 8px;
 }
 .btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn-primary { background: var(--primary); color: #030712; border-color: var(--primary); }
+.btn-warn { background: var(--warn); color: #030712; border-color: var(--warn); white-space: nowrap; }
 .btn-secondary { background: transparent; color: var(--text); }
+
+.spt-banner {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.spt-banner-action { border-color: #854d0e; background: #1c1708; }
+.spt-banner-note { border-color: #3f3f46; }
+.spt-banner-main { flex: 1; min-width: 220px; }
 
 .settings-grid {
   display: grid;

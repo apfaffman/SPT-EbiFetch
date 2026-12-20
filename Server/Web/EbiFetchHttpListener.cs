@@ -54,6 +54,7 @@ public sealed class EbiFetchHttpListener : IHttpListener
     private readonly ManifestStore _manifestStore;
     private readonly LogStoreService _logStore;
     private readonly ClientStatusService? _clientStatus;
+    private readonly SptReleaseService? _sptReleaseService;
     private readonly ServerConfigService _configService;
     private readonly Func<string, bool> _profileExists;
     private readonly Func<string> _sptVersionProvider;
@@ -64,6 +65,7 @@ public sealed class EbiFetchHttpListener : IHttpListener
         ManifestStore manifestStore,
         LogStoreService logStore,
         ClientStatusService clientStatus,
+        SptReleaseService sptReleaseService,
         ServerConfigService configService,
         SaveServer saveServer,
         ILogger<EbiFetchHttpListener> logger)
@@ -75,7 +77,8 @@ public sealed class EbiFetchHttpListener : IHttpListener
             id => MongoId.IsValidMongoId(id) && saveServer.ProfileExists(new MongoId(id)),
             () => ProgramStatics.SPT_VERSION().ToString(),
             logger,
-            clientStatus)
+            clientStatus,
+            sptReleaseService)
     {
     }
 
@@ -87,12 +90,14 @@ public sealed class EbiFetchHttpListener : IHttpListener
         Func<string, bool> profileExists,
         Func<string> sptVersionProvider,
         ILogger<EbiFetchHttpListener> logger,
-        ClientStatusService? clientStatus = null)
+        ClientStatusService? clientStatus = null,
+        SptReleaseService? sptReleaseService = null)
     {
         _paths = paths;
         _manifestStore = manifestStore;
         _logStore = logStore;
         _clientStatus = clientStatus;
+        _sptReleaseService = sptReleaseService;
         _configService = configService;
         _profileExists = profileExists;
         _sptVersionProvider = sptVersionProvider;
@@ -162,11 +167,16 @@ public sealed class EbiFetchHttpListener : IHttpListener
     private async Task HandleHealthAsync(HttpContext context, CancellationToken cancellationToken)
     {
         var manifest = _manifestStore.GetSnapshot();
+        string sptVersion = _sptVersionProvider();
+        SptReleaseInfo? sptRelease = _sptReleaseService is not null
+            ? await _sptReleaseService.GetReleaseAsync(sptVersion, cancellationToken)
+            : null;
         var payload = new
         {
-            serverVersion = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.2.1",
-            sptVersion = _sptVersionProvider(),
-            modCount = manifest.Mods.Count
+            serverVersion = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.3.0",
+            sptVersion,
+            modCount = manifest.Mods.Count,
+            sptRelease
         };
 
         await WriteJsonAsync(context, StatusCodes.Status200OK, payload, cancellationToken);
@@ -182,7 +192,7 @@ public sealed class EbiFetchHttpListener : IHttpListener
             !ContainsClientPath(publicMods, ClientPluginRelativePath) &&
             TryGetBundledClientPlugin(out _, out var clientEntry))
         {
-            string version = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.2.1";
+            string version = typeof(ModMetadata).Assembly.GetName().Version?.ToString(3) ?? "1.3.0";
             publicMods[VirtualClientPluginModId] = new ModEntry
             {
                 Name = "EbiFetch Client Plugin",

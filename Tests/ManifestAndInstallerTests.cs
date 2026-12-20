@@ -115,7 +115,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
         {
             ["BepInEx/plugins/MixedMod/MixedClient.dll"] = "hijack"
         });
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        await Assert.ThrowsAsync<ModOwnershipConflictException>(() =>
             _installer.InstallOrUpdateFromArchiveAsync(conflictingZip, new ModInstallRequest
             {
                 ModId = "other-mod",
@@ -350,6 +350,110 @@ public sealed class ManifestAndInstallerTests : IDisposable
             Tier = ModTiers.Enforced,
             Version = "1.0.0"
         }));
+    }
+
+    [Fact]
+    public async Task InstallFromArchive_ConflictThrowsTypedDetails_AndAtomicReplacePreservesConfigsAndCleansOrphans()
+    {
+        await _store.LoadAsync();
+
+        string oldZip = CreateZip("adopted-sain.zip", new Dictionary<string, string>
+        {
+            ["BepInEx/plugins/SAIN/SAIN.dll"] = "old-sain-bytes",
+            ["BepInEx/plugins/SAIN/legacy.dll"] = "orphan-bytes",
+            ["BepInEx/config/SAIN.cfg"] = "user-tweaked-config"
+        });
+        await _installer.InstallOrUpdateFromArchiveAsync(oldZip, new ModInstallRequest
+        {
+            ModId = "adopted-sain",
+            Name = "SAIN (Adopted)",
+            Tier = ModTiers.Enforced,
+            Version = "3.0.0"
+        });
+
+        string newZip = CreateZip("sain-forge.zip", new Dictionary<string, string>
+        {
+            ["BepInEx/plugins/SAIN/SAIN.dll"] = "new-sain-bytes",
+            ["BepInEx/plugins/SAIN/new-helper.dll"] = "helper-bytes",
+            ["BepInEx/config/SAIN.cfg"] = "default-config"
+        });
+
+        // 1. Default behavior still rejects with typed conflict metadata.
+        var ex = await Assert.ThrowsAsync<ModOwnershipConflictException>(() =>
+            _installer.InstallOrUpdateFromArchiveAsync(newZip, new ModInstallRequest
+            {
+                ModId = "sain-forge",
+                Name = "SAIN",
+                Tier = ModTiers.Enforced,
+                Version = "3.1.0",
+                ConfigPolicy = ConfigPolicies.SeedIfMissing
+            }));
+
+        var conflict = Assert.Single(ex.Conflicts);
+        Assert.Equal("adopted-sain", conflict.ModId);
+        Assert.Equal("SAIN (Adopted)", conflict.ModName);
+        Assert.Equal(2, conflict.OverlappingFileCount);
+        Assert.Equal(3, conflict.TotalOwnedFileCount);
+        Assert.True(_store.GetSnapshot().Mods.ContainsKey("adopted-sain"));
+        Assert.False(_store.GetSnapshot().Mods.ContainsKey("sain-forge"));
+
+        // 2. Opt-in replacement atomically swaps modId, preserves existing config, and deletes old orphan.
+        var result = await _installer.InstallOrUpdateFromArchiveAsync(newZip, new ModInstallRequest
+        {
+            ModId = "sain-forge",
+            Name = "SAIN",
+            Tier = ModTiers.Enforced,
+            Version = "3.1.0",
+            ConfigPolicy = ConfigPolicies.SeedIfMissing,
+            PreserveExistingConfigs = true,
+            ReplaceConflictingModIds = ["adopted-sain"]
+        });
+
+        Assert.Equal(["adopted-sain"], result.ReplacedModIds);
+        Assert.Equal(1, result.RemovedOrphanCount);
+        Assert.Equal(1, result.PreservedConfigCount);
+
+        var snapshot = _store.GetSnapshot();
+        Assert.False(snapshot.Mods.ContainsKey("adopted-sain"));
+        Assert.True(snapshot.Mods.ContainsKey("sain-forge"));
+        Assert.Equal("new-sain-bytes", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "BepInEx", "plugins", "SAIN", "SAIN.dll")));
+        Assert.Equal("helper-bytes", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "BepInEx", "plugins", "SAIN", "new-helper.dll")));
+        Assert.Equal("user-tweaked-config", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "BepInEx", "config", "SAIN.cfg")));
+        Assert.False(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "SAIN", "legacy.dll")));
+    }
+
+    [Fact]
+    public async Task InstallFromArchive_PartialReplaceStillBlocksUnconfirmedConflicts()
+    {
+        await _store.LoadAsync();
+
+        await _installer.InstallOrUpdateFromArchiveAsync(
+            CreateZip("mod-a.zip", new Dictionary<string, string> { ["BepInEx/plugins/ModA/a.dll"] = "a" }),
+            new ModInstallRequest { ModId = "mod-a", Name = "Mod A", Tier = ModTiers.Enforced, Version = "1.0.0" });
+        await _installer.InstallOrUpdateFromArchiveAsync(
+            CreateZip("mod-b.zip", new Dictionary<string, string> { ["BepInEx/plugins/ModB/b.dll"] = "b" }),
+            new ModInstallRequest { ModId = "mod-b", Name = "Mod B", Tier = ModTiers.Enforced, Version = "1.0.0" });
+
+        string comboZip = CreateZip("combo.zip", new Dictionary<string, string>
+        {
+            ["BepInEx/plugins/ModA/a.dll"] = "a2",
+            ["BepInEx/plugins/ModB/b.dll"] = "b2"
+        });
+
+        var ex = await Assert.ThrowsAsync<ModOwnershipConflictException>(() =>
+            _installer.InstallOrUpdateFromArchiveAsync(comboZip, new ModInstallRequest
+            {
+                ModId = "combo-mod",
+                Name = "Combo",
+                Tier = ModTiers.Enforced,
+                Version = "1.0.0",
+                ReplaceConflictingModIds = ["mod-a"]
+            }));
+
+        var conflict = Assert.Single(ex.Conflicts);
+        Assert.Equal("mod-b", conflict.ModId);
+        Assert.True(_store.GetSnapshot().Mods.ContainsKey("mod-a"));
+        Assert.True(_store.GetSnapshot().Mods.ContainsKey("mod-b"));
     }
 
     private string CreateZip(string fileName, Dictionary<string, string> entries)

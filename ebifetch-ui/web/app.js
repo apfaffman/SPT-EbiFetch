@@ -14,6 +14,10 @@ const els = {
   btnUploadLogs: document.getElementById('btn-upload-logs'),
   btnReload: document.getElementById('btn-reload'),
   btnSync: document.getElementById('btn-sync'),
+  btnUpdateSpt: document.getElementById('btn-update-spt'),
+  sptBanner: document.getElementById('spt-update-banner'),
+  sptBannerTitle: document.getElementById('spt-banner-title'),
+  sptBannerDesc: document.getElementById('spt-banner-desc'),
   alertBox: document.getElementById('alert-box'),
   progressPanel: document.getElementById('progress-panel'),
   progressPhase: document.getElementById('progress-phase'),
@@ -22,7 +26,7 @@ const els = {
   progressFile: document.getElementById('progress-file'),
 };
 
-let state = { enforcedMods: [], optionalMods: [], enabled: new Set(), csrfToken: '' };
+let state = { enforcedMods: [], optionalMods: [], enabled: new Set(), csrfToken: '', sptUpdate: null };
 
 function formatBytes(bytes) {
   const units = ['B', 'KB', 'MB', 'GB'];
@@ -190,7 +194,12 @@ async function loadState(useInputUrl = false, preserveAlert = false) {
     const res = await fetch(`/api/state${qs}`);
     const data = await res.json();
     state.csrfToken = data.csrfToken || res.headers.get('X-EbiFetch-CSRF') || state.csrfToken;
-    els.sptRoot.textContent = `SPT Root: ${data.sptRoot}`;
+    state.sptUpdate = data.sptUpdate || null;
+    const localVer = state.sptUpdate && state.sptUpdate.localVersion;
+    els.sptRoot.textContent = localVer
+      ? `SPT ${localVer} · Root: ${data.sptRoot}`
+      : `SPT Root: ${data.sptRoot}`;
+    renderSptBanner(state.sptUpdate);
     if (!useInputUrl) {
       els.serverUrl.value = data.prefs.serverUrl || '';
       els.profileId.value = data.prefs.profileId || '';
@@ -223,6 +232,39 @@ async function loadState(useInputUrl = false, preserveAlert = false) {
   }
 }
 
+function setBusy(busy) {
+  els.btnSync.disabled = busy;
+  els.btnReload.disabled = busy;
+  els.btnUploadLogs.disabled = busy;
+  els.btnUpdateSpt.disabled = busy;
+}
+
+function renderSptBanner(info) {
+  if (!info) {
+    els.sptBanner.classList.add('hidden');
+    return;
+  }
+  if (info.canUpdate && info.release) {
+    els.sptBanner.className = 'card spt-banner spt-banner-action';
+    els.sptBannerTitle.textContent = `SPT Update Available: ${info.localVersion} → ${info.serverVersion}`;
+    els.sptBannerDesc.textContent =
+      `Server is running SPT ${info.serverVersion} (${formatBytes(info.release.size)}, EFT build ${info.release.eftBuild}). Close Escape From Tarkov and SPT Launcher before updating.`;
+    els.btnUpdateSpt.textContent = `Update SPT to ${info.serverVersion}`;
+    els.btnUpdateSpt.classList.remove('hidden');
+    return;
+  }
+  if (info.serverVersion && !info.upToDate && info.reason) {
+    els.sptBanner.className = 'card spt-banner spt-banner-note';
+    els.sptBannerTitle.textContent = info.localVersion
+      ? `SPT Version Mismatch (${info.localVersion} vs server ${info.serverVersion})`
+      : `Server SPT Version: ${info.serverVersion}`;
+    els.sptBannerDesc.textContent = info.reason;
+    els.btnUpdateSpt.classList.add('hidden');
+    return;
+  }
+  els.sptBanner.classList.add('hidden');
+}
+
 async function runSync() {
   clearAlert();
   const payload = buildPrefsPayload();
@@ -231,9 +273,7 @@ async function runSync() {
     return;
   }
 
-  els.btnSync.disabled = true;
-  els.btnReload.disabled = true;
-  els.btnUploadLogs.disabled = true;
+  setBusy(true);
   els.progressPanel.classList.remove('hidden');
   els.progressPhase.textContent = 'Starting sync…';
   els.progressCount.textContent = '';
@@ -297,9 +337,88 @@ async function runSync() {
   } catch (err) {
     showAlert('err', `Sync failed: ${err.message}`);
   } finally {
-    els.btnSync.disabled = false;
-    els.btnReload.disabled = false;
-    els.btnUploadLogs.disabled = false;
+    setBusy(false);
+  }
+}
+
+async function runSptUpdate() {
+  clearAlert();
+  const info = state.sptUpdate;
+  const serverUrl = els.serverUrl.value.trim();
+  if (!serverUrl || !info || !info.canUpdate || !info.release) {
+    showAlert('err', 'No eligible SPT update is available.');
+    return;
+  }
+
+  const ok = window.confirm(
+    `Update SPT from ${info.localVersion} to ${info.serverVersion} (${formatBytes(info.release.size)})?\n\nMake sure Escape From Tarkov and SPT Launcher are closed before continuing.`
+  );
+  if (!ok) return;
+
+  setBusy(true);
+  els.progressPanel.classList.remove('hidden');
+  els.progressPhase.textContent = `Preparing SPT ${info.serverVersion} update…`;
+  els.progressCount.textContent = '';
+  els.progressFill.style.width = '5%';
+  els.progressFile.textContent = '';
+
+  try {
+    const res = await fetch('/api/update-spt', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-EbiFetch-CSRF': state.csrfToken,
+      },
+      body: JSON.stringify({ serverUrl }),
+    });
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const ev = JSON.parse(line);
+        if (ev.type === 'progress') {
+          els.progressPhase.textContent = ev.phase || 'Updating SPT…';
+          if (ev.total > 0) {
+            const pct = Math.min(100, Math.round((ev.completed / ev.total) * 100));
+            els.progressFill.style.width = `${pct}%`;
+            els.progressCount.textContent = `${ev.completed} / ${ev.total}`;
+          } else {
+            els.progressCount.textContent = '';
+          }
+          if (ev.file) els.progressFile.textContent = ev.file;
+        } else if (ev.type === 'error') {
+          throw new Error(ev.message || 'SPT update failed');
+        } else if (ev.type === 'done' && ev.sptUpdate) {
+          els.progressFill.style.width = '100%';
+          els.progressPhase.textContent = 'SPT update complete';
+          const r = ev.sptUpdate;
+          showAlert(
+            'ok',
+            `Updated SPT from ${r.fromVersion} to ${r.toVersion} (${r.updatedFiles} files updated, ${r.skippedConfigs} config(s) preserved). Click "Save & Sync Now" to verify mods.`
+          );
+        }
+      }
+    }
+
+    await loadState(true, true);
+  } catch (err) {
+    showAlert('err', `SPT update failed: ${err.message}`);
+  } finally {
+    setBusy(false);
   }
 }
 
@@ -315,9 +434,7 @@ async function uploadLogsNow() {
     return;
   }
 
-  els.btnUploadLogs.disabled = true;
-  els.btnSync.disabled = true;
-  els.btnReload.disabled = true;
+  setBusy(true);
   try {
     const res = await fetch('/api/upload-logs', {
       method: 'POST',
@@ -340,9 +457,7 @@ async function uploadLogsNow() {
   } catch (err) {
     showAlert('err', `Log upload failed: ${err.message}`);
   } finally {
-    els.btnUploadLogs.disabled = false;
-    els.btnSync.disabled = false;
-    els.btnReload.disabled = false;
+    setBusy(false);
   }
 }
 
@@ -350,5 +465,6 @@ els.search.addEventListener('input', renderLists);
 els.btnUploadLogs.addEventListener('click', uploadLogsNow);
 els.btnReload.addEventListener('click', () => loadState(true));
 els.btnSync.addEventListener('click', runSync);
+els.btnUpdateSpt.addEventListener('click', runSptUpdate);
 
 loadState(false);

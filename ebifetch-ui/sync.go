@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	ebifetchUIVersion = "1.2.1"
+	ebifetchUIVersion = "1.3.0"
 	selfPluginRelPath = "BepInEx/plugins/EbiFetch.dll"
 	oldFileSuffix     = ".ebifetch-old"
 	maxSyncWorkers    = 4
@@ -71,13 +71,14 @@ type DesiredFile struct {
 }
 
 type SyncEvent struct {
-	Type      string      `json:"type"` // "progress" | "done" | "error"
-	Phase     string      `json:"phase,omitempty"`
-	Completed int         `json:"completed,omitempty"`
-	Total     int         `json:"total,omitempty"`
-	File      string      `json:"file,omitempty"`
-	Message   string      `json:"message,omitempty"`
-	Result    *SyncResult `json:"result,omitempty"`
+	Type      string           `json:"type"` // "progress" | "done" | "error"
+	Phase     string           `json:"phase,omitempty"`
+	Completed int              `json:"completed,omitempty"`
+	Total     int              `json:"total,omitempty"`
+	File      string           `json:"file,omitempty"`
+	Message   string           `json:"message,omitempty"`
+	Result    *SyncResult      `json:"result,omitempty"`
+	SptUpdate *SptUpdateResult `json:"sptUpdate,omitempty"`
 }
 
 type SyncResult struct {
@@ -108,10 +109,12 @@ type ClientStatusReportPayload struct {
 }
 
 type SyncEngine struct {
-	sptRoot    string
-	store      *StateStore
-	http       *http.Client
-	isHeadless bool
+	sptRoot           string
+	store             *StateStore
+	http              *http.Client
+	externalHTTP      *http.Client
+	sptDownloadPrefix string
+	isHeadless        bool
 }
 
 func NewSPTHTTPClient(strictTLS bool) *http.Client {
@@ -130,10 +133,12 @@ func NewSyncEngine(sptRoot string, store *StateStore, client *http.Client) *Sync
 	}
 	cleanRoot := filepath.Clean(sptRoot)
 	return &SyncEngine{
-		sptRoot:    cleanRoot,
-		store:      store,
-		http:       client,
-		isHeadless: DetectHeadless(cleanRoot),
+		sptRoot:           cleanRoot,
+		store:             store,
+		http:              client,
+		externalHTTP:      NewExternalHTTPClient(),
+		sptDownloadPrefix: defaultSptDownloadPrefix,
+		isHeadless:        DetectHeadless(cleanRoot),
 	}
 }
 

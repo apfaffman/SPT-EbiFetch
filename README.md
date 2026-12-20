@@ -1,6 +1,6 @@
 # EbiFetch
 
-EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins install, update, and organize mods from the built-in `:6969` SPT web interface, and players automatically stay in sync with zero manual file juggling.
+EbiFetch is a mod manager and client sync suite for **SPT 4.1.6+ / Fika**. Admins install, update, and organize mods from the built-in `:6969` SPT web interface, and players automatically stay in sync with zero manual file juggling.
 
 ## Features
 
@@ -8,6 +8,8 @@ EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins
 - **Native `:6969` SIC integration** — manage everything in-browser with your existing SPT admin login
 - **Manifest-based allowlisting** — one atomic `manifest.json`, no fragile exclusion lists
 - **Forge, GitHub/GitLab, archive & disk installs** — pull mods/addons from `sp-mod.com`, pull release archives from GitHub or GitLab, upload `.zip`/`.7z` (bundled native 7-Zip), or **Scan Disk** to adopt existing mods
+- **File conflict protection & atomic replace** — blocks accidental file overlaps across mods and offers one-click **Replace Conflicting Mod(s) & Install** (preserving configs and removing orphans atomically)
+- **Server-coordinated SPT client updates** — caches official SPT release metadata (SHA-256 + EFT build) via `/ebifetch/api/health` so clients only upgrade to match the server's SPT version
 - **One-click & batch updates** — Forge update checker, **Update All**, automatic orphan cleanup, and inline metadata/path editing
 - **Built for big modpacks** — filter/sort by `Server` / `Client` / `Hybrid`, quick filter chips, and per-mod config policies (`seed_if_missing` or `overwrite`)
 - **Live Clients compliance dashboard** — see every player and headless client's compliance status, version, and last sync at a glance
@@ -17,7 +19,8 @@ EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins
 ### Client (`EbiFetch.dll` + `ebifetch-ui`)
 - **Automatic startup sync** — verifies SHA-256 hashes and prompts for restart only when `.dll`/patcher files change
 - **Self-updating client & helper binaries** — keeps `EbiFetch.dll` and any existing `ebifetch-ui` binary up to date automatically
-- **~7.7 MB zero-dependency Go pre-flight helper (`ebifetch-ui`)** — single portable app for Linux & Windows with live download sizes and one-click client bootstrap
+- **One-click SPT client updater** — `ebifetch-ui` checks local SPT & EFT versions, verifies the official release SHA-256 and EFT build match, and updates SPT files in-place via Pure-Go `.7z` extraction while preserving `BepInEx/config/` and `SPT_Runtime/user/`
+- **~8.5 MB single-binary Go pre-flight helper (`ebifetch-ui`)** — portable Linux & Windows app with live download sizes, SPT updates, and one-click client bootstrap
 - **Ledger-safe cleanup** — removes opted-out mods without touching unmanaged plugins (optional **Strict Client Pruning**)
 - **In-game `F12` menu** — toggle optional mods or upload logs in-game (shares settings with `ebifetch-ui`)
 - **Fika Headless & Docker aware** — syncs only headless-flagged mods, holds past Docker's 30s crash-park threshold on DLL updates, and guards against restart loops
@@ -58,7 +61,7 @@ EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins
 
 ## Using the Pre-Flight Helper & `F12`
 
-- **Pre-Flight (`ebifetch-ui`):** Launch the helper—your server URL and profile auto-fill from `LauncherSettings.json` when present. Check the **Optional Mods** you want, then click **Save & Sync Now** to download everything before booting the game (or click **Upload Logs** to send logs to your server admin).
+- **Pre-Flight (`ebifetch-ui`):** Launch the helper—your server URL and profile auto-fill from `LauncherSettings.json` when present. If your server is running a newer compatible SPT release (same EFT build), an **Update SPT** banner lets you download, SHA-256 verify, and apply it in one click. Check the **Optional Mods** you want, then click **Save & Sync Now** to download everything before booting the game (or click **Upload Logs** to send logs to your server admin).
   - Optional CLI flags: `-root /path/to/SPT`, `-port 8765`, `-no-browser`, `-headless`, `-strict-tls`.
 - **In-Game (`F12`):** Press `F12` → **EbiFetch** to toggle optional mods or upload logs. Restart SPT after changing optional mods so BepInEx loads or unloads them cleanly.
 
@@ -68,18 +71,18 @@ EbiFetch is a mod manager and client sync suite for **SPT 4.1.6 / Fika**. Admins
 <summary><strong>Developer &amp; Build Details</strong></summary>
 
 ### Prerequisites
-- **SPT 4.1.6** (server + client)
+- **SPT 4.1.6+** (server + client)
 - **.NET 10 SDK** (for `Server`, `Client`, and `Tests`)
-- **Go 1.24+** (for `ebifetch-ui`)
+- **Go 1.25+** (for `ebifetch-ui`)
 
 ### Repository Layout
 ```text
 SPT-EbiFetch/
 ├── EbiFetch.sln              # C# solution (Server, Client, Server Tests, Client Tests)
-├── Server/                   # EbiFetch.Server (.NET 10, SPT 4.1.6 + :6969 SIC Blazor UI + tools/)
+├── Server/                   # EbiFetch.Server (.NET 10, SPT 4.1.6+ + :6969 SIC Blazor UI + tools/)
 ├── Client/                   # EbiFetch.Client (netstandard2.1 BepInEx plugin)
 ├── Tests/                    # Server & Client (Tests/Client/) xUnit suites
-├── ebifetch-ui/              # Standalone Go pre-flight web helper (stdlib only)
+├── ebifetch-ui/              # Standalone Pure-Go pre-flight web helper + SPT updater
 └── SPEC.md                   # Functional specification
 ```
 

@@ -515,7 +515,7 @@ public sealed partial class GitReleaseClient : IDisposable
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, url);
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        req.Headers.UserAgent.ParseAdd("EbiFetch/1.2.1");
+        req.Headers.UserAgent.ParseAdd("EbiFetch/1.3.0");
 
         using var resp = await _http.SendAsync(req, cancellationToken);
         if (resp.StatusCode == HttpStatusCode.NotFound)

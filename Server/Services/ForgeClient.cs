@@ -537,7 +537,7 @@ public sealed class ForgeClient : IDisposable
         _logger.LogInformation("EbiFetch: starting Forge download from {Url}", uri);
 
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-        req.Headers.UserAgent.ParseAdd("EbiFetch/1.2.1");
+        req.Headers.UserAgent.ParseAdd("EbiFetch/1.3.0");
 
         using var resp = await _dlHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         resp.EnsureSuccessStatusCode();
@@ -681,7 +681,7 @@ public sealed class ForgeClient : IDisposable
 
             using var req = new HttpRequestMessage(HttpMethod.Get, _apiBaseUrl + relativePath);
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-            req.Headers.UserAgent.ParseAdd("EbiFetch/1.2.1");
+            req.Headers.UserAgent.ParseAdd("EbiFetch/1.3.0");
 
             using var resp = await _apiHttp.SendAsync(req, cancellationToken);
             NoteRateLimitHeaders(resp.Headers);

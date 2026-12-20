@@ -40,6 +40,7 @@ public sealed class AdminController(
         [FromForm] string? configPolicy,
         [FromForm] string? forgeUrl,
         [FromForm] string? description,
+        [FromForm] string? replaceConflictingModIds,
         CancellationToken cancellationToken)
     {
         if (!IsSameOriginRequest())
@@ -75,6 +76,14 @@ public sealed class AdminController(
                 await file.CopyToAsync(fs, cancellationToken);
             }
 
+            string resolvedConfigPolicy = string.IsNullOrWhiteSpace(configPolicy) ? ConfigPolicies.SeedIfMissing : configPolicy.Trim();
+            var replaceIds = string.IsNullOrWhiteSpace(replaceConflictingModIds)
+                ? []
+                : replaceConflictingModIds
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
             var result = await installer.InstallOrUpdateFromArchiveAsync(
                 archivePath,
                 new ModInstallRequest
@@ -84,15 +93,21 @@ public sealed class AdminController(
                     Version = string.IsNullOrWhiteSpace(version) ? "0.0.0" : version.Trim(),
                     Tier = string.IsNullOrWhiteSpace(tier) ? ModTiers.Enforced : tier.Trim(),
                     SyncToHeadless = syncToHeadless,
-                    ConfigPolicy = string.IsNullOrWhiteSpace(configPolicy) ? ConfigPolicies.SeedIfMissing : configPolicy.Trim(),
+                    ConfigPolicy = resolvedConfigPolicy,
                     ForgeId = parsedForgeId,
                     ForgeUrl = string.IsNullOrWhiteSpace(forgeUrl) ? null : forgeUrl.Trim(),
-                    Description = description?.Trim() ?? string.Empty
+                    Description = description?.Trim() ?? string.Empty,
+                    PreserveExistingConfigs = replaceIds.Count > 0 && resolvedConfigPolicy == ConfigPolicies.SeedIfMissing,
+                    ReplaceConflictingModIds = replaceIds
                 },
                 cancellationToken);
 
             forgeClient.InvalidateUpdateCache();
             return Ok(result);
+        }
+        catch (ModOwnershipConflictException ex)
+        {
+            return Conflict(new { error = ex.Message, conflicts = ex.Conflicts });
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidDataException or InvalidOperationException)
         {
