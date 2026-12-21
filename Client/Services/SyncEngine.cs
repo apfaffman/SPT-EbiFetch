@@ -37,6 +37,7 @@ public sealed class SyncResult
     public int Updated { get; set; }
     public int Removed { get; set; }
     public int SkippedConfig { get; set; }
+    public int CheckedFiles { get; set; }
     public int UnmanagedCount { get; set; }
     public string SyncFingerprint { get; set; } = string.Empty;
     public bool RestartRequired { get; set; }
@@ -284,6 +285,7 @@ public sealed class SyncEngine : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             string fullPath = ResolveSafeClientPath(entry.RelativePath, manifest.SyncServerModsToClients);
             bool exists = File.Exists(fullPath);
+            bool needsDownload = false;
 
             if (exists && IsSeedIfMissingConfig(entry))
             {
@@ -292,26 +294,28 @@ public sealed class SyncEngine : IDisposable
                 {
                     nextManaged.Add(entry.RelativePath);
                 }
-                checkedCount++;
-                continue;
             }
-
-            if (exists && string.Equals(ComputeFileSha256(fullPath), entry.Sha256, StringComparison.OrdinalIgnoreCase))
+            else if (exists && string.Equals(ComputeFileSha256(fullPath), entry.Sha256, StringComparison.OrdinalIgnoreCase))
             {
                 nextManaged.Add(entry.RelativePath);
-                checkedCount++;
-                continue;
+            }
+            else
+            {
+                toDownload.Add((entry, exists));
+                needsDownload = true;
             }
 
-            toDownload.Add((entry, exists));
             checkedCount++;
-            progress?.Report(new SyncProgress
+            if (needsDownload || checkedCount == desired.Count || checkedCount % 10 == 0)
             {
-                Phase = "Checking local files...",
-                Completed = checkedCount,
-                Total = desired.Count,
-                CurrentFile = entry.RelativePath
-            });
+                progress?.Report(new SyncProgress
+                {
+                    Phase = "Checking local files...",
+                    Completed = checkedCount,
+                    Total = desired.Count,
+                    CurrentFile = needsDownload ? entry.RelativePath : string.Empty
+                });
+            }
         }
 
         bool isColocated = IsColocatedServerRoot();
@@ -337,7 +341,8 @@ public sealed class SyncEngine : IDisposable
         var result = new SyncResult
         {
             Manifest = manifest,
-            SkippedConfig = skippedConfigs
+            SkippedConfig = skippedConfigs,
+            CheckedFiles = desired.Count
         };
 
         // Download missing or mismatched files concurrently (bounded).

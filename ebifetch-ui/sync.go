@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	ebifetchUIVersion = "1.3.0"
+	ebifetchUIVersion = "1.3.1"
 	selfPluginRelPath = "BepInEx/plugins/EbiFetch.dll"
 	oldFileSuffix     = ".ebifetch-old"
 	maxSyncWorkers    = 4

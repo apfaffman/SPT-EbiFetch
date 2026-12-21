@@ -716,4 +716,59 @@ public sealed class ClientSyncTests : IDisposable
             return handler(request, body);
         }
     }
+
+    [Fact]
+    public async Task SyncEngine_ReportsFileCheckProgressEvenWhenAllFilesAreUpToDate()
+    {
+        var files = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        var manifestFiles = new List<ManifestFileDto>();
+        for (int i = 1; i <= 25; i++)
+        {
+            string rel = $"BepInEx/plugins/Pack/File{i:D2}.dll";
+            byte[] content = Encoding.UTF8.GetBytes($"dll-bytes-{i}");
+            files[rel] = content;
+            manifestFiles.Add(MakeFile(rel, content, "client"));
+
+            string full = Path.Combine(_tempRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            await File.WriteAllBytesAsync(full, content);
+        }
+
+        var manifest = new ManifestDto
+        {
+            SchemaVersion = 1,
+            Mods = new Dictionary<string, ManifestModDto>
+            {
+                ["pack"] = new()
+                {
+                    Name = "Pack",
+                    Tier = "enforced",
+                    Version = "1.0.0",
+                    Files = manifestFiles
+                }
+            }
+        };
+
+        using var http = new HttpClient(new StubHandler(manifest, files));
+        var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+        var reported = new List<SyncProgress>();
+        var progress = new TestProgress(reported.Add);
+
+        var result = await engine.SyncAsync(
+            new ClientPrefs { ServerUrl = "https://127.0.0.1:6969" },
+            progress,
+            isHeadless: false);
+
+        Assert.Equal(25, result.CheckedFiles);
+        Assert.Equal(0, result.Added + result.Updated + result.Removed);
+        var checkEvents = reported.Where(p => p.Phase == "Checking local files...").ToList();
+        Assert.Contains(checkEvents, p => p.Completed == 10 && p.Total == 25);
+        Assert.Contains(checkEvents, p => p.Completed == 20 && p.Total == 25);
+        Assert.Contains(checkEvents, p => p.Completed == 25 && p.Total == 25);
+    }
+
+    private sealed class TestProgress(Action<SyncProgress> onReport) : IProgress<SyncProgress>
+    {
+        public void Report(SyncProgress value) => onReport(value);
+    }
 }

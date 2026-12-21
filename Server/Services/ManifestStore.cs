@@ -225,6 +225,54 @@ public sealed class ManifestStore(
         return updated;
     }
 
+    public async Task<(ManifestDocument Manifest, int ChangedCount)> SetModsTierAsync(
+        IReadOnlyList<string> modIds,
+        string tier,
+        CancellationToken cancellationToken = default)
+    {
+        if (!ModTiers.IsValid(tier))
+        {
+            throw new ArgumentException($"Invalid tier '{tier}'.", nameof(tier));
+        }
+
+        var changedNames = new List<string>();
+        var updated = await UpdateAsync(doc =>
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string rawId in modIds)
+            {
+                if (string.IsNullOrWhiteSpace(rawId)) continue;
+                string id = rawId.Trim();
+                if (!seen.Add(id)) continue;
+                if (!doc.Mods.TryGetValue(id, out var mod)) continue;
+
+                bool clientSynced = doc.SyncServerModsToClients || mod.Files.Any(f => f.Side == FileSides.Client);
+                if (!clientSynced) continue;
+                if (string.Equals(mod.Tier, tier, StringComparison.OrdinalIgnoreCase)) continue;
+
+                doc.Mods[id] = mod with
+                {
+                    Tier = tier,
+                    SyncToHeadless = tier == ModTiers.Enforced && mod.SyncToHeadless
+                };
+                changedNames.Add(mod.Name);
+            }
+            return doc;
+        }, cancellationToken);
+
+        if (changedNames.Count > 0)
+        {
+            activityLog?.Record(
+                ActivityActions.Config,
+                null,
+                null,
+                $"Set sync type to '{tier}' for {changedNames.Count} mod(s)",
+                string.Join(", ", changedNames));
+        }
+
+        return (updated, changedNames.Count);
+    }
+
     public async Task<ManifestDocument> SetSyncToHeadlessAsync(string modId, bool syncToHeadless, CancellationToken cancellationToken = default)
     {
         bool prev = false;

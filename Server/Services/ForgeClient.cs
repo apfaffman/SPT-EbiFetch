@@ -33,6 +33,27 @@ public sealed record ForgeModInfo(
     public string CanonicalModId => IsAddon ? $"addon-{Id}" : Id.ToString();
 }
 
+public sealed record ForgeDependencyInfo(
+    int Id,
+    string Guid,
+    string Name,
+    string Slug,
+    string DetailUrl,
+    ForgeModVersion? LatestCompatibleVersion,
+    bool HasConflict = false)
+{
+    public string CanonicalModId => Id.ToString();
+
+    public ForgeModInfo ToModInfo() => new(
+        Id,
+        Guid,
+        Name,
+        Slug,
+        string.Empty,
+        DetailUrl,
+        LatestCompatibleVersion is not null ? [LatestCompatibleVersion] : []);
+}
+
 public sealed record ForgeUpdateStatus(
     string Status, // "update" | "up_to_date" | "blocked" | "incompatible"
     int ModId,
@@ -282,6 +303,92 @@ public sealed class ForgeClient : IDisposable
             .Select(a => MapRawMod(a, isAddon: true))
             .OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
+    }
+
+    public async Task<IReadOnlyList<ForgeDependencyInfo>> GetDependenciesAsync(
+        int modId,
+        string version,
+        string sptVersion,
+        CancellationToken cancellationToken = default)
+    {
+        if (modId <= 0 || string.IsNullOrWhiteSpace(version) || string.IsNullOrWhiteSpace(sptVersion))
+        {
+            return [];
+        }
+
+        string query = $"/mods/dependencies?mods={modId}:{Uri.EscapeDataString(version.Trim())}&spt_version={Uri.EscapeDataString(sptVersion.Trim())}";
+        var env = await GetJsonAsync<ApiEnvelope<Dictionary<string, List<RawDependency>>>>(query, cancellationToken);
+        if (env is null || !env.Success || env.Data is null || env.Data.Count == 0)
+        {
+            return [];
+        }
+
+        string key = $"{modId}:{version.Trim()}";
+        if (!env.Data.TryGetValue(key, out var rawList) || rawList is null)
+        {
+            rawList = env.Data.Values.FirstOrDefault();
+        }
+        if (rawList is null || rawList.Count == 0)
+        {
+            return [];
+        }
+
+        var flattened = new List<ForgeDependencyInfo>();
+        var visited = new HashSet<int> { modId };
+        FlattenDependencies(rawList, visited, flattened);
+        return flattened;
+    }
+
+    private void FlattenDependencies(
+        IReadOnlyList<RawDependency> nodes,
+        HashSet<int> visited,
+        List<ForgeDependencyInfo> output)
+    {
+        foreach (var node in nodes)
+        {
+            if (node.Id <= 0)
+            {
+                continue;
+            }
+
+            if (node.Dependencies is { Count: > 0 })
+            {
+                FlattenDependencies(node.Dependencies, visited, output);
+            }
+
+            if (!visited.Add(node.Id))
+            {
+                continue;
+            }
+
+            string slug = node.Slug ?? string.Empty;
+            string detailUrl = $"{_siteUrl}/mod/{node.Id}/{slug}".TrimEnd('/');
+            ForgeModVersion? latest = null;
+            if (node.LatestCompatibleVersion is { } v && !string.IsNullOrWhiteSpace(v.Version))
+            {
+                string dlUrl = !string.IsNullOrWhiteSpace(v.Link)
+                    ? v.Link
+                    : $"{_siteUrl}/mod/download/{node.Id}/{slug}/{v.Version}";
+                latest = new ForgeModVersion(
+                    v.Id,
+                    v.Version,
+                    dlUrl,
+                    v.ContentLength ?? 0,
+                    string.Empty,
+                    v.FikaCompatibility ?? string.Empty,
+                    [],
+                    string.Empty);
+            }
+
+            output.Add(new ForgeDependencyInfo(
+                node.Id,
+                node.Guid ?? string.Empty,
+                node.Name ?? $"Mod {node.Id}",
+                slug,
+                detailUrl,
+                latest,
+                node.Conflict));
+        }
     }
 
     private ForgeModInfo MapRawMod(RawMod raw, bool isAddon)
@@ -537,7 +644,7 @@ public sealed class ForgeClient : IDisposable
         _logger.LogInformation("EbiFetch: starting Forge download from {Url}", uri);
 
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-        req.Headers.UserAgent.ParseAdd("EbiFetch/1.3.0");
+        req.Headers.UserAgent.ParseAdd("EbiFetch/1.3.1");
 
         using var resp = await _dlHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         resp.EnsureSuccessStatusCode();
@@ -681,7 +788,7 @@ public sealed class ForgeClient : IDisposable
 
             using var req = new HttpRequestMessage(HttpMethod.Get, _apiBaseUrl + relativePath);
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-            req.Headers.UserAgent.ParseAdd("EbiFetch/1.3.0");
+            req.Headers.UserAgent.ParseAdd("EbiFetch/1.3.1");
 
             using var resp = await _apiHttp.SendAsync(req, cancellationToken);
             NoteRateLimitHeaders(resp.Headers);
@@ -962,5 +1069,16 @@ public sealed class ForgeClient : IDisposable
         [JsonPropertyName("fika_compatibility")] public string? FikaCompatibility { get; set; }
         [JsonPropertyName("spt_versions")] public List<string>? SptVersions { get; set; }
         [JsonPropertyName("published_at")] public string? PublishedAt { get; set; }
+    }
+
+    private sealed class RawDependency
+    {
+        public int Id { get; set; }
+        public string? Guid { get; set; }
+        public string? Name { get; set; }
+        public string? Slug { get; set; }
+        public bool Conflict { get; set; }
+        [JsonPropertyName("latest_compatible_version")] public RawModVersion? LatestCompatibleVersion { get; set; }
+        public List<RawDependency>? Dependencies { get; set; }
     }
 }

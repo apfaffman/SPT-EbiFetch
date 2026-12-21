@@ -78,6 +78,16 @@ public sealed record ModDeleteResult(
     int StagedForRestartCount,
     bool RestartRequired);
 
+public sealed record BulkModDeleteResult(
+    IReadOnlyList<string> DeletedModIds,
+    int DeletedFileCount,
+    int StagedForRestartCount,
+    bool RestartRequired);
+
+public sealed record BulkModUnmanageResult(
+    IReadOnlyList<string> UnmanagedModIds,
+    int UntrackedFileCount);
+
 public sealed record ModAttributeUpdateRequest
 {
     public required string ModId { get; init; }
@@ -398,6 +408,193 @@ public sealed partial class ModInstallerService(
                 string.Join(" · ", delDetails));
 
             return new ModDeleteResult(modId, deleted, staged, serverTouched);
+        }
+        finally
+        {
+            _opGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Deletes multiple managed mods' files from server disk and removes them in a single atomic manifest commit.
+    /// </summary>
+    public async Task<BulkModDeleteResult> DeleteModsAsync(
+        IReadOnlyList<string> modIds,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(modIds);
+
+        await _opGate.WaitAsync(cancellationToken);
+        try
+        {
+            var snapshot = manifestStore.GetSnapshot();
+            var targets = new List<(string Id, ModEntry Mod)>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (string rawId in modIds)
+            {
+                if (string.IsNullOrWhiteSpace(rawId)) continue;
+                string trimmed = rawId.Trim();
+                if (!seen.Add(trimmed)) continue;
+                if (snapshot.Mods.TryGetValue(trimmed, out var mod))
+                {
+                    targets.Add((trimmed, mod));
+                }
+            }
+
+            if (targets.Count == 0)
+            {
+                return new BulkModDeleteResult([], 0, 0, false);
+            }
+
+            int deleted = 0;
+            int staged = 0;
+            bool serverTouched = false;
+
+            foreach (var (_, mod) in targets)
+            {
+                foreach (var file in mod.Files)
+                {
+                    if (file.Side == FileSides.Server)
+                    {
+                        serverTouched = true;
+                    }
+
+                    if (RemoveOrStageFile(file.RelativePath))
+                    {
+                        staged++;
+                    }
+                    else
+                    {
+                        deleted++;
+                    }
+                }
+            }
+
+            var deletedIds = targets.Select(t => t.Id).ToList();
+            await manifestStore.UpdateAsync(doc =>
+            {
+                foreach (string id in deletedIds)
+                {
+                    doc.Mods.Remove(id);
+                }
+                return doc;
+            }, CancellationToken.None);
+
+            if (serverTouched)
+            {
+                manifestStore.MarkRestartRequired();
+            }
+
+            logger.LogInformation(
+                "EbiFetch: bulk-deleted {Count} mod(s) [{Mods}] ({Deleted} deleted, {Staged} staged for restart, serverRestart={Restart})",
+                deletedIds.Count, string.Join(", ", deletedIds), deleted, staged, serverTouched);
+
+            var details = new List<string> { $"{deleted} file(s) deleted" };
+            if (staged > 0) details.Add($"{staged} staged for restart");
+            if (serverTouched) details.Add("server restart required");
+            if (targets.Count == 1)
+            {
+                var (id, mod) = targets[0];
+                activityLog?.Record(
+                    ActivityActions.Delete,
+                    id,
+                    mod.Name,
+                    $"Deleted {mod.Name} ({mod.Version})",
+                    string.Join(" · ", details));
+            }
+            else
+            {
+                details.Add(string.Join(", ", targets.Select(t => t.Mod.Name)));
+                activityLog?.Record(
+                    ActivityActions.Delete,
+                    null,
+                    null,
+                    $"Deleted {targets.Count} mod(s)",
+                    string.Join(" · ", details));
+            }
+
+            return new BulkModDeleteResult(deletedIds, deleted, staged, serverTouched);
+        }
+        finally
+        {
+            _opGate.Release();
+        }
+    }
+
+    public Task<BulkModUnmanageResult> UnmanageModAsync(string modId, CancellationToken cancellationToken = default) =>
+        UnmanageModsAsync([modId], cancellationToken);
+
+    /// <summary>
+    /// Removes one or more mods from manifest.json without deleting any files on server disk.
+    /// Synced clients that previously installed client files from these mods will prune them on next sync.
+    /// </summary>
+    public async Task<BulkModUnmanageResult> UnmanageModsAsync(
+        IReadOnlyList<string> modIds,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(modIds);
+
+        await _opGate.WaitAsync(cancellationToken);
+        try
+        {
+            var snapshot = manifestStore.GetSnapshot();
+            var targets = new List<(string Id, ModEntry Mod)>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (string rawId in modIds)
+            {
+                if (string.IsNullOrWhiteSpace(rawId)) continue;
+                string trimmed = rawId.Trim();
+                if (!seen.Add(trimmed)) continue;
+                if (snapshot.Mods.TryGetValue(trimmed, out var mod))
+                {
+                    targets.Add((trimmed, mod));
+                }
+            }
+
+            if (targets.Count == 0)
+            {
+                return new BulkModUnmanageResult([], 0);
+            }
+
+            var unmanagedIds = targets.Select(t => t.Id).ToList();
+            int untrackedFiles = targets.Sum(t => t.Mod.Files.Count);
+
+            await manifestStore.UpdateAsync(doc =>
+            {
+                foreach (string id in unmanagedIds)
+                {
+                    doc.Mods.Remove(id);
+                }
+                return doc;
+            }, CancellationToken.None);
+
+            logger.LogInformation(
+                "EbiFetch: unmanaged {Count} mod(s) [{Mods}] ({Files} file(s) kept on server disk)",
+                unmanagedIds.Count, string.Join(", ", unmanagedIds), untrackedFiles);
+
+            if (targets.Count == 1)
+            {
+                var (id, mod) = targets[0];
+                activityLog?.Record(
+                    ActivityActions.Config,
+                    id,
+                    mod.Name,
+                    $"Unmanaged {mod.Name} ({mod.Version})",
+                    $"{mod.Files.Count} file(s) left on server disk");
+            }
+            else
+            {
+                activityLog?.Record(
+                    ActivityActions.Config,
+                    null,
+                    null,
+                    $"Unmanaged {targets.Count} mod(s)",
+                    $"{untrackedFiles} file(s) left on server disk · {string.Join(", ", targets.Select(t => t.Mod.Name))}");
+            }
+
+            return new BulkModUnmanageResult(unmanagedIds, untrackedFiles);
         }
         finally
         {

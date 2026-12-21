@@ -144,7 +144,7 @@ public sealed partial class SptReleaseService : IDisposable
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, _tagApiBase + Uri.EscapeDataString(version));
-            req.Headers.UserAgent.Add(new ProductInfoHeaderValue("EbiFetch", "1.3.0"));
+            req.Headers.UserAgent.Add(new ProductInfoHeaderValue("EbiFetch", "1.3.1"));
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
 
             using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);

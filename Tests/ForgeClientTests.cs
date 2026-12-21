@@ -323,6 +323,86 @@ public sealed class ForgeClientTests
             client.DownloadArchiveAsync("http://sp-mod.com/mod.zip", Path.GetTempPath()));
     }
 
+    [Fact]
+    public async Task GetDependenciesAsync_FlattensAndDeduplicatesTransitiveDependencies()
+    {
+        const string depsJson = """
+        {
+          "success": true,
+          "data": {
+            "3340:0.4.6": [
+              {
+                "id": 2512,
+                "guid": "com.wtt.contentbackport",
+                "name": "WTT - Content Backport",
+                "slug": "wtt-content-backport",
+                "conflict": false,
+                "latest_compatible_version": {
+                  "id": 15862,
+                  "version": "2.0.5",
+                  "link": "https://sp-mod.com/mod/download/2512/wtt-content-backport/2.0.5/15223",
+                  "content_length": 1048576,
+                  "fika_compatibility": "compatible"
+                },
+                "dependencies": [
+                  {
+                    "id": 2310,
+                    "guid": "com.wtt.commonlib",
+                    "name": "WTT - CommonLib",
+                    "slug": "wtt-commonlib",
+                    "conflict": false,
+                    "latest_compatible_version": {
+                      "id": 16720,
+                      "version": "3.0.7",
+                      "link": "https://sp-mod.com/mod/download/2310/wtt-commonlib/3.0.7/16029",
+                      "content_length": 251999,
+                      "fika_compatibility": "compatible"
+                    },
+                    "dependencies": []
+                  }
+                ]
+              },
+              {
+                "id": 2310,
+                "guid": "com.wtt.commonlib",
+                "name": "WTT - CommonLib",
+                "slug": "wtt-commonlib",
+                "conflict": false,
+                "latest_compatible_version": {
+                  "id": 16720,
+                  "version": "3.0.7",
+                  "link": "https://sp-mod.com/mod/download/2310/wtt-commonlib/3.0.7/16029",
+                  "content_length": 251999,
+                  "fika_compatibility": "compatible"
+                },
+                "dependencies": []
+              }
+            ]
+          }
+        }
+        """;
+
+        string? requestedPath = null;
+        using var http = new HttpClient(new StubHttpHandler(req =>
+        {
+            requestedPath = req.RequestUri!.PathAndQuery;
+            return JsonResponse(depsJson);
+        }));
+        using var client = new ForgeClient(
+            "https://sp-mod.com/api/v0", "https://sp-mod.com", http, http, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
+
+        var deps = await client.GetDependenciesAsync(3340, "0.4.6", "4.1.7");
+
+        Assert.Equal("/api/v0/mods/dependencies?mods=3340:0.4.6&spt_version=4.1.7", requestedPath);
+        Assert.Equal(2, deps.Count);
+        // Leaf dependency (CommonLib) appears before Content Backport and is deduplicated.
+        Assert.Equal(2310, deps[0].Id);
+        Assert.Equal("3.0.7", deps[0].LatestCompatibleVersion!.Version);
+        Assert.Equal("https://sp-mod.com/mod/2310/wtt-commonlib", deps[0].DetailUrl);
+        Assert.Equal(2512, deps[1].Id);
+        Assert.Equal("2.0.5", deps[1].LatestCompatibleVersion!.Version);
+    }
+
     private static HttpResponseMessage JsonResponse(string json) => new(HttpStatusCode.OK)
     {
         Content = new StringContent(json, Encoding.UTF8, "application/json")

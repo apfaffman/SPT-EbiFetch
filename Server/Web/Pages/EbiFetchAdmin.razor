@@ -16,6 +16,9 @@
 @inject IJSRuntime JS
 
 <PageTitle>EbiFetch — Mod Sync Manager</PageTitle>
+<HeadContent>
+    <link rel="icon" type="image/x-icon" href="/EbiFetch/ebifetch.ico" />
+</HeadContent>
 
 <style>
     /* Hide BaseMudBlazorLayout's floating top-left home button; it is rendered in the page header instead. */
@@ -42,6 +45,14 @@
     .ebi-restart-alert .mud-alert-icon,
     .ebi-restart-alert code {
         color: #000000 !important;
+    }
+
+    .ebi-installed-btn,
+    .ebi-installed-btn.mud-button-root:disabled {
+        background-color: #090d16 !important;
+        color: #facc15 !important;
+        border: 1px solid #854d0e !important;
+        opacity: 1 !important;
     }
 
     .ebi-tabs .mud-tabs-header-after {
@@ -132,16 +143,19 @@
     <MudContainer MaxWidth="MaxWidth.ExtraLarge" Class="pa-6">
         <MudStack Spacing="4">
             <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap">
-                <div>
-                    <MudText Typo="Typo.h4" Class="spt-title">EbiFetch Mod Sync</MudText>
-                    <MudText Typo="Typo.body2" Color="Color.Secondary">
-                        v@(_ebiFetchVersion)
-                        @if (_lastForgeCheckUtc.HasValue)
-                        {
-                            <span> · Forge checked @FormatTimestamp(_lastForgeCheckUtc.Value, "HH:mm")</span>
-                        }
-                    </MudText>
-                </div>
+                <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2">
+                    <img src="/EbiFetch/ebifetch.ico" alt="EbiFetch" width="40" height="40" style="border-radius:8px; object-fit:contain;" />
+                    <div>
+                        <MudText Typo="Typo.h4" Class="spt-title">EbiFetch Mod Sync</MudText>
+                        <MudText Typo="Typo.body2" Color="Color.Secondary">
+                            v@(_ebiFetchVersion)
+                            @if (_lastForgeCheckUtc.HasValue)
+                            {
+                                <span> · Forge checked @FormatTimestamp(_lastForgeCheckUtc.Value, "HH:mm")</span>
+                            }
+                        </MudText>
+                    </div>
+                </MudStack>
                 <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center" Wrap="Wrap.Wrap">
                     <MudTooltip Text="Return to landing page">
                         <MudIconButton Icon="@Icons.Material.Filled.Home"
@@ -274,7 +288,79 @@
                             }
                         </MudStack>
 
-                        @if (!FilteredMods.Any())
+                        @{
+                            var filteredMods = FilteredMods.ToList();
+                            int selectedCount = _selectedModIds.Count(id => _manifest.Mods.ContainsKey(id));
+                            bool allFilteredSelected = filteredMods.Count > 0 && filteredMods.All(kv => _selectedModIds.Contains(kv.Key));
+                        }
+
+                        @if (_manifest.Mods.Count > 0)
+                        {
+                            bool hasSelection = selectedCount > 0;
+                            string bulkBorderStyle = hasSelection
+                                ? "border: 1px solid rgba(56,189,248,0.45);"
+                                : "border: 1px solid rgba(255,255,255,0.08);";
+                            <MudPaper Elevation="0" Class="spt-card pa-3" Style="@bulkBorderStyle">
+                                <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
+                                    <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2">
+                                        @if (hasSelection)
+                                        {
+                                            <MudText Typo="Typo.body2"><strong>@selectedCount mod(s) selected</strong></MudText>
+                                        }
+                                        else
+                                        {
+                                            <MudText Typo="Typo.body2" Color="Color.Secondary">0 mods selected</MudText>
+                                        }
+                                        <MudButton Size="Size.Small" Variant="Variant.Text" Disabled="@(_isBusy || !hasSelection)" OnClick="ClearModSelection">Clear</MudButton>
+                                    </MudStack>
+                                    <MudStack Row="true" AlignItems="AlignItems.Center" Wrap="Wrap.Wrap" Spacing="1">
+                                        @if (hasSelection && _pendingBulkAction == "delete")
+                                        {
+                                            <MudText Typo="Typo.caption" Color="Color.Error" Class="mr-2">
+                                                Delete @selectedCount mod(s) and their files from server disk?
+                                            </MudText>
+                                            <MudButton Size="Size.Small" Variant="Variant.Filled" Color="Color.Error" Disabled="@_isBusy" OnClick="ConfirmBulkDeleteAsync">
+                                                Confirm Delete (@selectedCount)
+                                            </MudButton>
+                                            <MudButton Size="Size.Small" Variant="Variant.Text" Disabled="@_isBusy" OnClick="@(() => _pendingBulkAction = null)">
+                                                Cancel
+                                            </MudButton>
+                                        }
+                                        else if (hasSelection && _pendingBulkAction == "unmanage")
+                                        {
+                                            <MudText Typo="Typo.caption" Color="Color.Warning" Class="mr-2">
+                                                Remove @selectedCount mod(s) from manifest? Server files stay on disk; synced clients will prune client files on next sync.
+                                            </MudText>
+                                            <MudButton Size="Size.Small" Variant="Variant.Filled" Color="Color.Warning" Disabled="@_isBusy" OnClick="ConfirmBulkUnmanageAsync">
+                                                Confirm Unmanage (@selectedCount)
+                                            </MudButton>
+                                            <MudButton Size="Size.Small" Variant="Variant.Text" Disabled="@_isBusy" OnClick="@(() => _pendingBulkAction = null)">
+                                                Cancel
+                                            </MudButton>
+                                        }
+                                        else
+                                        {
+                                            <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Primary" Disabled="@(_isBusy || !hasSelection)" OnClick="@(() => BulkSetTierAsync(ModTiers.Enforced))">
+                                                Set Enforced
+                                            </MudButton>
+                                            <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Success" Disabled="@(_isBusy || !hasSelection)" OnClick="@(() => BulkSetTierAsync(ModTiers.Optional))">
+                                                Set Optional
+                                            </MudButton>
+                                            <MudTooltip Text="Remove selected mods from manifest without deleting server files">
+                                                <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Warning" StartIcon="@Icons.Material.Filled.LinkOff" Disabled="@(_isBusy || !hasSelection)" OnClick="@(() => _pendingBulkAction = "unmanage")">
+                                                    @(hasSelection ? $"Unmanage ({selectedCount})" : "Unmanage")
+                                                </MudButton>
+                                            </MudTooltip>
+                                            <MudButton Size="Size.Small" Variant="Variant.Filled" Color="Color.Error" StartIcon="@Icons.Material.Filled.Delete" Disabled="@(_isBusy || !hasSelection)" OnClick="@(() => _pendingBulkAction = "delete")">
+                                                @(hasSelection ? $"Delete ({selectedCount})" : "Delete")
+                                            </MudButton>
+                                        }
+                                    </MudStack>
+                                </MudStack>
+                            </MudPaper>
+                        }
+
+                        @if (filteredMods.Count == 0)
                         {
                             <MudPaper Elevation="0" Class="spt-card pa-6">
                                 <MudText Align="Align.Center" Color="Color.Secondary">
@@ -284,8 +370,18 @@
                         }
                         else
                         {
-                            <MudTable T="KeyValuePair<string, ModEntry>" Items="@FilteredMods" Dense="true" Hover="true" Striped="true" Elevation="0" Class="spt-card">
+                            <MudTable T="KeyValuePair<string, ModEntry>" Items="@filteredMods" Dense="true" Hover="true" Striped="true" Elevation="0" Class="spt-card">
                                 <HeaderContent>
+                                    <MudTh Style="width:42px; padding-right:0;">
+                                        <MudTooltip Text="Select / deselect all visible mods">
+                                            <MudCheckBox T="bool"
+                                                         Value="@allFilteredSelected"
+                                                         ValueChanged="@(v => ToggleSelectAllFiltered(filteredMods, v))"
+                                                         Color="Color.Primary"
+                                                         Dense="true"
+                                                         Disabled="@_isBusy" />
+                                        </MudTooltip>
+                                    </MudTh>
                                     <MudTh>
                                         <MudTableSortLabel InitialDirection="SortDirection.Ascending" SortBy="@(new Func<KeyValuePair<string, ModEntry>, object>(x => x.Value.Name.ToLowerInvariant()))">
                                             Mod
@@ -332,11 +428,20 @@
                                     @{
                                         var modId = context.Key;
                                         var mod = context.Value;
+                                        bool isSelected = _selectedModIds.Contains(modId);
                                         _updates.TryGetValue(modId, out var upd);
                                         int serverCount = mod.Files.Count(f => f.Side == FileSides.Server);
                                         int clientCount = mod.Files.Count(f => f.Side == FileSides.Client);
                                         long totalBytes = mod.Files.Sum(f => f.Size);
                                     }
+                                    <MudTd Style="width:42px; padding-right:0;">
+                                        <MudCheckBox T="bool"
+                                                     Value="@isSelected"
+                                                     ValueChanged="@(v => ToggleSelectMod(modId, v))"
+                                                     Color="Color.Primary"
+                                                     Dense="true"
+                                                     Disabled="@_isBusy" />
+                                    </MudTd>
                                     <MudTd DataLabel="Mod">
                                         <MudStack Spacing="0">
                                             <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="1">
@@ -600,6 +705,25 @@
                                                 Cancel
                                             </MudButton>
                                         }
+                                        else if (_pendingUnmanageModId == modId)
+                                        {
+                                            <MudTooltip Text="Keeps files on server disk; synced clients will remove client files on next sync">
+                                                <MudButton Size="Size.Small"
+                                                           Variant="Variant.Filled"
+                                                           Color="Color.Warning"
+                                                           Disabled="@_isBusy"
+                                                           Class="mr-1"
+                                                           OnClick="@(() => ConfirmUnmanageModAsync(modId))">
+                                                    Unmanage
+                                                </MudButton>
+                                            </MudTooltip>
+                                            <MudButton Size="Size.Small"
+                                                       Variant="Variant.Text"
+                                                       Disabled="@_isBusy"
+                                                       OnClick="@(() => _pendingUnmanageModId = null)">
+                                                Cancel
+                                            </MudButton>
+                                        }
                                         else
                                         {
                                             bool isEditingRow = string.Equals(_editingModId, modId, StringComparison.OrdinalIgnoreCase);
@@ -611,12 +735,20 @@
                                                                OnClick="@(() => ToggleEditMod(modId, mod))"
                                                                aria-label="Edit mod" />
                                             </MudTooltip>
-                                            <MudTooltip Text="Delete mod">
+                                            <MudTooltip Text="Unmanage (remove from manifest without deleting server files; synced clients will prune client files)">
+                                                <MudIconButton Icon="@Icons.Material.Filled.LinkOff"
+                                                               Color="Color.Warning"
+                                                               Size="Size.Small"
+                                                               Disabled="@_isBusy"
+                                                               OnClick="@(() => { _pendingDeleteModId = null; _pendingUnmanageModId = modId; })"
+                                                               aria-label="Unmanage mod" />
+                                            </MudTooltip>
+                                            <MudTooltip Text="Delete mod and its files from server disk">
                                                 <MudIconButton Icon="@Icons.Material.Filled.Delete"
                                                                Color="Color.Error"
                                                                Size="Size.Small"
                                                                Disabled="@_isBusy"
-                                                               OnClick="@(() => _pendingDeleteModId = modId)"
+                                                               OnClick="@(() => { _pendingUnmanageModId = null; _pendingDeleteModId = modId; })"
                                                                aria-label="Delete mod" />
                                             </MudTooltip>
                                         }
@@ -634,7 +766,7 @@
                                             .OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)
                                             .ToList();
                                         <MudTr>
-                                            <td colspan="9" style="padding: 8px 16px 14px 16px; background: rgba(0,0,0,0.18);">
+                                            <td colspan="10" style="padding: 8px 16px 14px 16px; background: rgba(0,0,0,0.18);">
                                                 <MudStack Spacing="2">
                                                     <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
                                                         <MudStack Row="true" AlignItems="AlignItems.Center" Wrap="Wrap.Wrap" Spacing="1">
@@ -724,7 +856,7 @@
                                             .ToList();
                                         int editRemainingCount = editExisting.Count - _editPendingRemovePaths.Count + _editPendingAddPaths.Count;
                                         <MudTr>
-                                            <td colspan="9" style="padding: 12px 16px 16px 16px; background: rgba(0,0,0,0.22);">
+                                            <td colspan="10" style="padding: 12px 16px 16px 16px; background: rgba(0,0,0,0.22);">
                                                 <MudStack Spacing="2">
                                                     <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
                                                         <MudText Typo="Typo.subtitle2">
@@ -1070,7 +1202,7 @@
                                                     <MudText Typo="Typo.body2" Color="Color.Secondary">@_forgeLookup.Description</MudText>
                                                 }
 
-                                                <MudSelect T="string" Label="Version" @bind-Value="_forgeSelectedVersion" Variant="Variant.Outlined" Margin="Margin.Dense">
+                                                <MudSelect T="string" Label="Version" Value="@_forgeSelectedVersion" ValueChanged="OnForgeVersionSelectedAsync" Variant="Variant.Outlined" Margin="Margin.Dense">
                                                     @foreach (var v in _forgeLookup.Versions)
                                                     {
                                                         string sptTag = v.SptVersions.Count > 0
@@ -1104,6 +1236,103 @@
                                                            OnClick="InstallForgeModAsync">
                                                     @(_forgeLookup.IsAddon ? "Download & Install Addon" : "Download & Install")
                                                 </MudButton>
+
+                                                @if (_forgeDependencies.Count > 0)
+                                                {
+                                                    int missingDepCount = _forgeDependencies.Count(d => !TryFindInstalledForgeMod(d.Id, out _));
+                                                    <MudDivider Class="my-2" />
+                                                    <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="1">
+                                                        <MudText Typo="Typo.subtitle2">Required Dependencies (@_forgeDependencies.Count)</MudText>
+                                                        @if (missingDepCount > 0)
+                                                        {
+                                                            <MudChip T="string" Size="Size.Small" Color="Color.Warning" Variant="Variant.Outlined" Style="margin:0; height:20px;">
+                                                                @missingDepCount missing
+                                                            </MudChip>
+                                                        }
+                                                        else
+                                                        {
+                                                            <MudChip T="string" Size="Size.Small" Color="Color.Success" Variant="Variant.Outlined" Style="margin:0; height:20px;">
+                                                                All installed
+                                                            </MudChip>
+                                                        }
+                                                    </MudStack>
+                                                    <MudStack Spacing="2">
+                                                        @foreach (var dep in _forgeDependencies)
+                                                        {
+                                                            bool depInstalled = TryFindInstalledForgeMod(dep.Id, out var installedDep);
+                                                            var depVer = dep.LatestCompatibleVersion;
+                                                            <MudPaper Elevation="0" Class="pa-3" Style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px;">
+                                                                <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Spacing="2">
+                                                                    <MudStack Spacing="0">
+                                                                        <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="1" Wrap="Wrap.Wrap">
+                                                                            <MudLink Href="@dep.DetailUrl" Target="_blank" Typo="Typo.subtitle2" Color="Color.Primary">
+                                                                                @dep.Name
+                                                                            </MudLink>
+                                                                            @if (depVer is not null)
+                                                                            {
+                                                                                <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                                                                    v@(depVer.Version)@(depVer.ContentLength > 0 ? $" · {FormatBytes(depVer.ContentLength)}" : string.Empty)
+                                                                                </MudText>
+                                                                            }
+                                                                            @if (depInstalled)
+                                                                            {
+                                                                                <MudChip T="string" Size="Size.Small" Color="Color.Success" Variant="Variant.Outlined" Style="margin:0; height:20px;">
+                                                                                    Installed (@installedDep!.Version)
+                                                                                </MudChip>
+                                                                            }
+                                                                            else
+                                                                            {
+                                                                                <MudChip T="string" Size="Size.Small" Color="Color.Warning" Variant="Variant.Outlined" Style="margin:0; height:20px;">
+                                                                                    Missing
+                                                                                </MudChip>
+                                                                            }
+                                                                            @if (dep.HasConflict)
+                                                                            {
+                                                                                <MudChip T="string" Size="Size.Small" Color="Color.Error" Variant="Variant.Outlined" Style="margin:0; height:20px;">
+                                                                                    Conflict
+                                                                                </MudChip>
+                                                                            }
+                                                                        </MudStack>
+                                                                        @if (depVer is null)
+                                                                        {
+                                                                            <MudText Typo="Typo.caption" Color="Color.Warning">No compatible version listed for SPT @_sptVersion</MudText>
+                                                                        }
+                                                                    </MudStack>
+                                                                    <MudStack Row="true" Spacing="1" Style="white-space:nowrap;">
+                                                                        <MudButton Size="Size.Small"
+                                                                                   Variant="Variant.Outlined"
+                                                                                   Color="Color.Default"
+                                                                                   Disabled="@_isBusy"
+                                                                                   OnClick="@(() => LookupForgeByIdAsync(dep.Id))">
+                                                                            Select
+                                                                        </MudButton>
+                                                                        @if (depInstalled)
+                                                                        {
+                                                                            <MudButton Size="Size.Small"
+                                                                                       Variant="Variant.Outlined"
+                                                                                       StartIcon="@Icons.Material.Filled.Check"
+                                                                                       Disabled="true"
+                                                                                       Class="ebi-installed-btn">
+                                                                                Installed
+                                                                            </MudButton>
+                                                                        }
+                                                                        else if (depVer is not null && !string.IsNullOrWhiteSpace(depVer.DownloadUrl))
+                                                                        {
+                                                                            <MudButton Size="Size.Small"
+                                                                                       Variant="Variant.Filled"
+                                                                                       Color="Color.Warning"
+                                                                                       StartIcon="@Icons.Material.Filled.Download"
+                                                                                       Disabled="@_isBusy"
+                                                                                       OnClick="@(() => InstallForgeItemAsync(dep.ToModInfo(), depVer))">
+                                                                                Install
+                                                                            </MudButton>
+                                                                        }
+                                                                    </MudStack>
+                                                                </MudStack>
+                                                            </MudPaper>
+                                                        }
+                                                    </MudStack>
+                                                }
 
                                                 @if (_forgeAddons.Count > 0)
                                                 {
@@ -1145,15 +1374,25 @@
                                                                                    OnClick="@(() => SelectForgeAddon(addon))">
                                                                             Select
                                                                         </MudButton>
-                                                                        @if (latestAddon is not null && !string.IsNullOrWhiteSpace(latestAddon.DownloadUrl))
+                                                                        @if (addonInstalled)
+                                                                        {
+                                                                            <MudButton Size="Size.Small"
+                                                                                       Variant="Variant.Outlined"
+                                                                                       StartIcon="@Icons.Material.Filled.Check"
+                                                                                       Disabled="true"
+                                                                                       Class="ebi-installed-btn">
+                                                                                Installed
+                                                                            </MudButton>
+                                                                        }
+                                                                        else if (latestAddon is not null && !string.IsNullOrWhiteSpace(latestAddon.DownloadUrl))
                                                                         {
                                                                             <MudButton Size="Size.Small"
                                                                                        Variant="Variant.Filled"
-                                                                                       Color="Color.Info"
+                                                                                       Color="Color.Warning"
                                                                                        StartIcon="@Icons.Material.Filled.Download"
                                                                                        Disabled="@_isBusy"
                                                                                        OnClick="@(() => InstallForgeItemAsync(addon, latestAddon))">
-                                                                                @(addonInstalled ? "Update" : "Install")
+                                                                                Install
                                                                             </MudButton>
                                                                         }
                                                                     </MudStack>
@@ -1660,17 +1899,21 @@
                                         {
                                             <MudText Typo="Typo.caption" Color="Color.Secondary">—</MudText>
                                         }
-                                        else if (context.EnabledOptionalMods.Count == 0)
-                                        {
-                                            <MudText Typo="Typo.caption" Color="Color.Secondary">None</MudText>
-                                        }
                                         else
                                         {
-                                            <MudTooltip Text="@FormatOptionalModNames(context.EnabledOptionalMods)">
-                                                <MudChip T="string" Size="Size.Small" Color="Color.Success" Variant="Variant.Outlined" Style="margin:0; height:20px;">
-                                                    @context.EnabledOptionalMods.Count enabled
-                                                </MudChip>
-                                            </MudTooltip>
+                                            var activeOptionalNames = GetActiveOptionalModNames(context.EnabledOptionalMods);
+                                            if (activeOptionalNames.Count == 0)
+                                            {
+                                                <MudText Typo="Typo.caption" Color="Color.Secondary">None</MudText>
+                                            }
+                                            else
+                                            {
+                                                <MudTooltip Text="@string.Join(", ", activeOptionalNames)">
+                                                    <MudChip T="string" Size="Size.Small" Color="Color.Success" Variant="Variant.Outlined" Style="margin:0; height:20px;">
+                                                        @activeOptionalNames.Count enabled
+                                                    </MudChip>
+                                                </MudTooltip>
+                                            }
                                         }
                                     </MudTd>
                                     <MudTd DataLabel="Details">
@@ -2273,11 +2516,15 @@
     private CancellationTokenSource? _noticeCts;
 
     private string? _pendingDeleteModId;
+    private string? _pendingUnmanageModId;
     private string? _pendingBlockedUpdateModId;
+    private readonly HashSet<string> _selectedModIds = new(StringComparer.OrdinalIgnoreCase);
+    private string? _pendingBulkAction;
 
     // Forge install state
     private string _forgeInput = string.Empty;
     private ForgeModInfo? _forgeLookup;
+    private IReadOnlyList<ForgeDependencyInfo> _forgeDependencies = [];
     private IReadOnlyList<ForgeModInfo> _forgeAddons = [];
     private string _forgeSelectedVersion = string.Empty;
     private string _forgeTier = ModTiers.Enforced;
@@ -2526,6 +2773,11 @@
     private void ReloadAll()
     {
         _manifest = ManifestStore.GetSnapshot();
+        _selectedModIds.RemoveWhere(id => !_manifest.Mods.ContainsKey(id));
+        if (_selectedModIds.Count == 0)
+        {
+            _pendingBulkAction = null;
+        }
         _logUploadTokenInput = _manifest.LogUploadToken ?? string.Empty;
         SyncDisplayTimeZone();
         RefreshClientStatuses();
@@ -2628,14 +2880,18 @@
         _ => Color.Default
     };
 
-    private string FormatOptionalModNames(IReadOnlyList<string> modIds) =>
-        string.Join(
-            ", ",
-            modIds
-                .Select(id => _manifest.Mods.TryGetValue(id, out var mod) && !string.IsNullOrWhiteSpace(mod.Name)
-                    ? mod.Name
-                    : id)
-                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase));
+    private List<string> GetActiveOptionalModNames(IReadOnlyList<string> modIds) =>
+        modIds
+            .Where(id => _manifest.Mods.TryGetValue(id, out var mod) &&
+                         string.Equals(mod.Tier, ModTiers.Optional, StringComparison.OrdinalIgnoreCase))
+            .Select(id =>
+            {
+                var mod = _manifest.Mods[id];
+                return !string.IsNullOrWhiteSpace(mod.Name) ? mod.Name : id;
+            })
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
     private static string FormatClientSyncDetails(ClientComplianceView c)
     {
@@ -3049,6 +3305,7 @@
     private async Task ConfirmDeleteModAsync(string modId)
     {
         _pendingDeleteModId = null;
+        _selectedModIds.Remove(modId);
         if (string.Equals(_expandedModId, modId, StringComparison.OrdinalIgnoreCase))
         {
             _expandedModId = null;
@@ -3069,6 +3326,113 @@
         });
     }
 
+    private async Task ConfirmUnmanageModAsync(string modId)
+    {
+        _pendingUnmanageModId = null;
+        _selectedModIds.Remove(modId);
+        if (string.Equals(_expandedModId, modId, StringComparison.OrdinalIgnoreCase))
+        {
+            _expandedModId = null;
+        }
+        if (string.Equals(_editingModId, modId, StringComparison.OrdinalIgnoreCase))
+        {
+            CloseEditMod();
+        }
+        await RunBusyAsync($"Unmanaging {modId}...", async () =>
+        {
+            var result = await Installer.UnmanageModAsync(modId);
+            ForgeClient.InvalidateUpdateCache();
+            _updates.Remove(modId);
+            _manifest = ManifestStore.GetSnapshot();
+            Notify(
+                $"Unmanaged '{modId}' ({result.UntrackedFileCount} file(s) kept on server disk; synced clients will prune client files on next sync).",
+                Severity.Info);
+        });
+    }
+
+    private void ToggleSelectMod(string modId, bool selected)
+    {
+        if (selected) _selectedModIds.Add(modId);
+        else _selectedModIds.Remove(modId);
+        if (_selectedModIds.Count == 0) _pendingBulkAction = null;
+    }
+
+    private void ToggleSelectAllFiltered(List<KeyValuePair<string, ModEntry>> visibleMods, bool selected)
+    {
+        foreach (var kv in visibleMods)
+        {
+            if (selected) _selectedModIds.Add(kv.Key);
+            else _selectedModIds.Remove(kv.Key);
+        }
+        if (_selectedModIds.Count == 0) _pendingBulkAction = null;
+    }
+
+    private void ClearModSelection()
+    {
+        _selectedModIds.Clear();
+        _pendingBulkAction = null;
+    }
+
+    private async Task BulkSetTierAsync(string tier)
+    {
+        var ids = _selectedModIds.Where(id => _manifest.Mods.ContainsKey(id)).ToList();
+        if (ids.Count == 0) return;
+
+        _pendingBulkAction = null;
+        await RunBusyAsync($"Setting {ids.Count} mod(s) to {tier}...", async () =>
+        {
+            var (updated, changedCount) = await ManifestStore.SetModsTierAsync(ids, tier);
+            _manifest = updated;
+            Notify(
+                changedCount > 0
+                    ? $"Updated sync type to '{tier}' for {changedCount} mod(s)."
+                    : $"No client-synced mods needed a sync type change (already '{tier}' or server-only).",
+                changedCount > 0 ? Severity.Success : Severity.Info);
+        });
+    }
+
+    private async Task ConfirmBulkUnmanageAsync()
+    {
+        var ids = _selectedModIds.Where(id => _manifest.Mods.ContainsKey(id)).ToList();
+        ClearModSelection();
+        if (ids.Count == 0) return;
+
+        if (_expandedModId is not null && ids.Contains(_expandedModId, StringComparer.OrdinalIgnoreCase)) _expandedModId = null;
+        if (_editingModId is not null && ids.Contains(_editingModId, StringComparer.OrdinalIgnoreCase)) CloseEditMod();
+
+        await RunBusyAsync($"Unmanaging {ids.Count} mod(s)...", async () =>
+        {
+            var result = await Installer.UnmanageModsAsync(ids);
+            ForgeClient.InvalidateUpdateCache();
+            foreach (string id in result.UnmanagedModIds) _updates.Remove(id);
+            _manifest = ManifestStore.GetSnapshot();
+            Notify(
+                $"Unmanaged {result.UnmanagedModIds.Count} mod(s) ({result.UntrackedFileCount} file(s) kept on server disk).",
+                Severity.Info);
+        });
+    }
+
+    private async Task ConfirmBulkDeleteAsync()
+    {
+        var ids = _selectedModIds.Where(id => _manifest.Mods.ContainsKey(id)).ToList();
+        ClearModSelection();
+        if (ids.Count == 0) return;
+
+        if (_expandedModId is not null && ids.Contains(_expandedModId, StringComparer.OrdinalIgnoreCase)) _expandedModId = null;
+        if (_editingModId is not null && ids.Contains(_editingModId, StringComparer.OrdinalIgnoreCase)) CloseEditMod();
+
+        await RunBusyAsync($"Deleting {ids.Count} mod(s)...", async () =>
+        {
+            var result = await Installer.DeleteModsAsync(ids);
+            ForgeClient.InvalidateUpdateCache();
+            foreach (string id in result.DeletedModIds) _updates.Remove(id);
+            _manifest = ManifestStore.GetSnapshot();
+            Notify(
+                $"Deleted {result.DeletedModIds.Count} mod(s) ({result.DeletedFileCount} files removed, {result.StagedForRestartCount} staged for restart).",
+                result.RestartRequired ? Severity.Warning : Severity.Success);
+        });
+    }
+
     private async Task LookupForgeModAsync()
     {
         if (!ForgeClient.TryParseForgeResource(_forgeInput, out int resourceId, out bool isAddon))
@@ -3080,6 +3444,7 @@
         string label = isAddon ? $"Forge addon #{resourceId}" : $"Forge mod #{resourceId}";
         await RunBusyAsync($"Looking up {label}...", async () =>
         {
+            _forgeDependencies = [];
             _forgeAddons = [];
             _forgeLookup = isAddon
                 ? await ForgeClient.GetAddonAsync(resourceId)
@@ -3088,6 +3453,7 @@
 
             if (!isAddon)
             {
+                await LoadForgeDependenciesAsync(resourceId, _forgeSelectedVersion);
                 try
                 {
                     _forgeAddons = await ForgeClient.GetAddonsForModAsync(resourceId);
@@ -3098,14 +3464,99 @@
                     _forgeAddons = [];
                 }
             }
+            else if (_forgeLookup.ParentModId is > 0)
+            {
+                await LoadAddonParentDependencyAsync(_forgeLookup.ParentModId.Value);
+            }
         });
     }
 
-    private void SelectForgeAddon(ForgeModInfo addon)
+    private async Task LookupForgeByIdAsync(int modId)
+    {
+        _forgeInput = modId.ToString();
+        await LookupForgeModAsync();
+    }
+
+    private async Task OnForgeVersionSelectedAsync(string version)
+    {
+        _forgeSelectedVersion = version;
+        if (_forgeLookup is not null && !_forgeLookup.IsAddon && !string.IsNullOrWhiteSpace(version))
+        {
+            await LoadForgeDependenciesAsync(_forgeLookup.Id, version);
+        }
+    }
+
+    private async Task LoadForgeDependenciesAsync(int modId, string version)
+    {
+        if (modId <= 0 || string.IsNullOrWhiteSpace(version) || string.IsNullOrWhiteSpace(_sptVersion))
+        {
+            _forgeDependencies = [];
+            return;
+        }
+
+        try
+        {
+            _forgeDependencies = await ForgeClient.GetDependenciesAsync(modId, version, _sptVersion);
+        }
+        catch
+        {
+            // Dependency lookup is best-effort and must not block mod installation.
+            _forgeDependencies = [];
+        }
+    }
+
+    private async Task LoadAddonParentDependencyAsync(int parentModId)
+    {
+        try
+        {
+            var parent = await ForgeClient.GetModAsync(parentModId);
+            _forgeDependencies =
+            [
+                new ForgeDependencyInfo(
+                    parent.Id,
+                    parent.Guid,
+                    parent.Name,
+                    parent.Slug,
+                    parent.DetailUrl,
+                    parent.Versions.FirstOrDefault())
+            ];
+        }
+        catch
+        {
+            _forgeDependencies = [];
+        }
+    }
+
+    private bool TryFindInstalledForgeMod(int forgeModId, out ModEntry? entry)
+    {
+        if (_manifest.Mods.TryGetValue(forgeModId.ToString(), out entry))
+        {
+            return true;
+        }
+
+        foreach (var mod in _manifest.Mods.Values)
+        {
+            if (mod.ForgeId == forgeModId)
+            {
+                entry = mod;
+                return true;
+            }
+        }
+
+        entry = null;
+        return false;
+    }
+
+    private async Task SelectForgeAddon(ForgeModInfo addon)
     {
         _forgeLookup = addon;
         _forgeAddons = [];
+        _forgeDependencies = [];
         _forgeSelectedVersion = addon.Versions.FirstOrDefault()?.Version ?? string.Empty;
+        if (addon.ParentModId is > 0)
+        {
+            await LoadAddonParentDependencyAsync(addon.ParentModId.Value);
+        }
     }
 
     private Task InstallForgeModAsync()

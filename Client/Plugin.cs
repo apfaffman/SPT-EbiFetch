@@ -17,7 +17,7 @@ using UnityEngine;
 
 namespace PFAFFO.EbiFetch;
 
-[BepInPlugin("com.pfaffo.ebifetch", "EbiFetch", "1.3.0")]
+[BepInPlugin("com.pfaffo.ebifetch", "EbiFetch", "1.3.1")]
 public sealed class Plugin : BaseUnityPlugin
 {
     private const string OptionalModsCategory = "EbiFetch - Optional Mods";
@@ -171,18 +171,22 @@ public sealed class Plugin : BaseUnityPlugin
         _overlay.StatusText = "Contacting EbiFetch server...";
 
         string latestStatus = _overlay.StatusText;
-        var progress = new Progress<SyncProgress>(p =>
+        var progress = new DirectProgress<SyncProgress>(p =>
         {
-            latestStatus = p.Total > 0
-                ? $"{p.Phase} ({p.Completed}/{p.Total}) {Path.GetFileName(p.CurrentFile)}"
+            string fileName = string.IsNullOrEmpty(p.CurrentFile) ? string.Empty : Path.GetFileName(p.CurrentFile);
+            string formatted = p.Total > 0
+                ? (string.IsNullOrEmpty(fileName)
+                    ? $"{p.Phase} ({p.Completed}/{p.Total})"
+                    : $"{p.Phase} ({p.Completed}/{p.Total}) {fileName}")
                 : p.Phase;
+            Volatile.Write(ref latestStatus, formatted);
         });
 
         Task<SyncResult> syncTask = Task.Run(() => _syncEngine.SyncAsync(prefs, progress, _cts.Token, isHeadless), _cts.Token);
 
         while (!syncTask.IsCompleted)
         {
-            _overlay.StatusText = latestStatus;
+            _overlay.StatusText = Volatile.Read(ref latestStatus);
             yield return null;
         }
 
@@ -195,7 +199,10 @@ public sealed class Plugin : BaseUnityPlugin
                 ? $"{err.Message} ({err.InnerException.Message})"
                 : (err?.Message ?? "Unknown sync error");
             Logger.LogError($"EbiFetch startup sync failed ({prefs.ServerUrl}): {errMsg}");
-            _overlay.ShowToast($"EbiFetch sync failed: {errMsg}", 8f);
+            if (!isHeadless)
+            {
+                _overlay.ShowBannerResult($"Sync failed — {errMsg}", new Color(1f, 0.48f, 0.48f), 10f);
+            }
             ReportStatusInBackground(prefs, isHeadless, result: null, errorMessage: errMsg);
             yield break;
         }
@@ -271,6 +278,33 @@ public sealed class Plugin : BaseUnityPlugin
         else if (isHeadless)
         {
             ClearHeadlessAutoExitGuard();
+        }
+        else
+        {
+            if (result.Added + result.Updated + result.Removed == 0)
+            {
+                if (result.UnmanagedCount > 0)
+                {
+                    _overlay.ShowBannerResult(
+                        $"Mods synced ({result.CheckedFiles} verified · {result.UnmanagedCount} unmanaged local file(s))",
+                        new Color(1f, 0.84f, 0.36f),
+                        7f);
+                }
+                else
+                {
+                    _overlay.ShowBannerResult(
+                        $"All mods up to date ({result.CheckedFiles} files verified)",
+                        new Color(0.45f, 0.94f, 0.62f),
+                        5.5f);
+                }
+            }
+            else
+            {
+                _overlay.ShowBannerResult(
+                    $"Mods synced (+{result.Added} added, ~{result.Updated} updated, -{result.Removed} removed)",
+                    new Color(0.45f, 0.94f, 0.62f),
+                    6f);
+            }
         }
 
         ReportStatusInBackground(prefs, isHeadless, result, errorMessage: null);
@@ -546,5 +580,10 @@ public sealed class Plugin : BaseUnityPlugin
         if (!string.IsNullOrWhiteSpace(mod.ForgeUrl)) parts.Add($"Forge: {mod.ForgeUrl.Trim()}");
         parts.Add("Toggle updates ebifetch-prefs.json; restart SPT to apply file changes.");
         return string.Join("\n", parts);
+    }
+
+    private sealed class DirectProgress<T>(Action<T> handler) : IProgress<T>
+    {
+        public void Report(T value) => handler(value);
     }
 }

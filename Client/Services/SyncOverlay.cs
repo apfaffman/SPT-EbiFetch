@@ -25,6 +25,21 @@ internal sealed class SyncOverlay
     private string _toastText = string.Empty;
     private DateTime _toastExpiresAtUtc = DateTime.MinValue;
 
+    private readonly object _bannerLock = new object();
+    private string _bannerResultText = string.Empty;
+    private Color _bannerResultColor = Color.white;
+    private DateTime _bannerResultExpiresAtUtc = DateTime.MinValue;
+
+    public void ShowBannerResult(string message, Color textColor, float durationSeconds = 5.5f)
+    {
+        lock (_bannerLock)
+        {
+            _bannerResultText = message ?? string.Empty;
+            _bannerResultColor = textColor;
+            _bannerResultExpiresAtUtc = DateTime.UtcNow.AddSeconds(Math.Max(0.5f, durationSeconds));
+        }
+    }
+
     public void ShowToast(string message, float durationSeconds = 6f)
     {
         lock (_toastLock)
@@ -42,6 +57,30 @@ internal sealed class SyncOverlay
             var banner = new Rect((Screen.width - width) * 0.5f, 18f, width, 44f);
             GUI.Box(banner, string.Empty);
             GUI.Label(new Rect(banner.x + 12f, banner.y + 12f, banner.width - 24f, 22f), $"EbiFetch: {StatusText}");
+        }
+        else
+        {
+            string? resultText = null;
+            Color resultColor = Color.white;
+            lock (_bannerLock)
+            {
+                if (!string.IsNullOrEmpty(_bannerResultText) && DateTime.UtcNow < _bannerResultExpiresAtUtc)
+                {
+                    resultText = _bannerResultText;
+                    resultColor = _bannerResultColor;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(resultText))
+            {
+                float width = Mathf.Min(600f, Screen.width - 40f);
+                var banner = new Rect((Screen.width - width) * 0.5f, 18f, width, 44f);
+                GUI.Box(banner, string.Empty);
+                Color prevColor = GUI.contentColor;
+                GUI.contentColor = resultColor;
+                GUI.Label(new Rect(banner.x + 12f, banner.y + 12f, banner.width - 24f, 22f), $"EbiFetch: {resultText}");
+                GUI.contentColor = prevColor;
+            }
         }
 
         if (ShowRestartModal)

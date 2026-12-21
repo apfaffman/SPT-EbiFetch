@@ -456,6 +456,45 @@ public sealed class ManifestAndInstallerTests : IDisposable
         Assert.True(_store.GetSnapshot().Mods.ContainsKey("mod-b"));
     }
 
+    [Fact]
+    public async Task BulkUnmanage_BulkDelete_AndBulkSetTier_ActAtomically()
+    {
+        await _store.LoadAsync();
+
+        await _installer.InstallOrUpdateFromArchiveAsync(
+            CreateZip("bulk-a.zip", new Dictionary<string, string> { ["BepInEx/plugins/BulkA/a.dll"] = "a" }),
+            new ModInstallRequest { ModId = "bulk-a", Name = "Bulk A", Tier = ModTiers.Enforced, SyncToHeadless = true, Version = "1.0.0" });
+        await _installer.InstallOrUpdateFromArchiveAsync(
+            CreateZip("bulk-b.zip", new Dictionary<string, string> { ["SPT_Runtime/user/mods/BulkB/b.dll"] = "b" }),
+            new ModInstallRequest { ModId = "bulk-b", Name = "Bulk B", Tier = ModTiers.Enforced, Version = "1.0.0" });
+        await _installer.InstallOrUpdateFromArchiveAsync(
+            CreateZip("bulk-c.zip", new Dictionary<string, string> { ["BepInEx/plugins/BulkC/c.dll"] = "c" }),
+            new ModInstallRequest { ModId = "bulk-c", Name = "Bulk C", Tier = ModTiers.Enforced, Version = "1.0.0" });
+
+        // 1. BulkSetTier updates client-synced mod (and clears SyncToHeadless), skips server-only mod.
+        var (afterTier, changed) = await _store.SetModsTierAsync(["bulk-a", "bulk-b"], ModTiers.Optional);
+        Assert.Equal(1, changed);
+        Assert.Equal(ModTiers.Optional, afterTier.Mods["bulk-a"].Tier);
+        Assert.False(afterTier.Mods["bulk-a"].SyncToHeadless);
+        Assert.Equal(ModTiers.Enforced, afterTier.Mods["bulk-b"].Tier);
+
+        // 2. Unmanage removes manifest entry while keeping disk files intact.
+        var unman = await _installer.UnmanageModAsync("bulk-a");
+        Assert.Equal(["bulk-a"], unman.UnmanagedModIds);
+        Assert.Equal(1, unman.UntrackedFileCount);
+        Assert.False(_store.GetSnapshot().Mods.ContainsKey("bulk-a"));
+        Assert.True(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "BulkA", "a.dll")));
+
+        // 3. BulkDelete deletes files and removes remaining mods in one atomic commit.
+        var del = await _installer.DeleteModsAsync(["bulk-b", "bulk-c", "does-not-exist"]);
+        Assert.Equal(2, del.DeletedModIds.Count);
+        Assert.Equal(2, del.DeletedFileCount);
+        Assert.True(del.RestartRequired);
+        Assert.Empty(_store.GetSnapshot().Mods);
+        Assert.False(File.Exists(Path.Combine(_tempRoot, "SPT_Runtime", "user", "mods", "BulkB", "b.dll")));
+        Assert.False(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "BulkC", "c.dll")));
+    }
+
     private string CreateZip(string fileName, Dictionary<string, string> entries)
     {
         string path = Path.Combine(_tempRoot, fileName);
