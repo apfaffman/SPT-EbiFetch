@@ -5,7 +5,7 @@ namespace EbiFetch.Server;
 
 public sealed record ModMetadata : IModMetadata, IModBlazorMetadata
 {
-    public string ModGuid { get; init; } = "com.PFAFFO.EbiFetch";
+    public string ModGuid { get; init; } = "com.pfaffo.ebifetch";
     public string Name { get; init; } = "EbiFetch";
     public string Author { get; init; } = "PFAFFO";
     public List<string>? Contributors { get; init; }

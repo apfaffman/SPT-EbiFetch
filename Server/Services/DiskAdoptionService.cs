@@ -27,6 +27,7 @@ public sealed class DiskAdoptionService(ServerPathService paths)
         "BepInEx/config/BepInEx.cfg",
         "BepInEx/config/ebifetch-prefs.json",
         "BepInEx/config/.ebifetch-ledger.json",
+        "BepInEx/config/com.pfaffo.ebifetch.cfg",
         "BepInEx/config/PFAFFO.EbiFetch.cfg"
     };
 
