@@ -17,7 +17,7 @@
 
 <PageTitle>EbiFetch — Mod Sync Manager</PageTitle>
 <HeadContent>
-    <link rel="icon" type="image/x-icon" href="/EbiFetch/ebifetch.ico" />
+    <link rel="icon" type="image/svg+xml" href="/EbiFetch/favicon.svg" />
 </HeadContent>
 
 <style>
@@ -387,9 +387,14 @@
                                             Mod
                                         </MudTableSortLabel>
                                     </MudTh>
-                                    <MudTh>
+                                    <MudTh Style="white-space:nowrap;">
                                         <MudTableSortLabel SortBy="@(new Func<KeyValuePair<string, ModEntry>, object>(x => x.Value.Version))">
                                             Version
+                                        </MudTableSortLabel>
+                                    </MudTh>
+                                    <MudTh Style="white-space:nowrap;">
+                                        <MudTableSortLabel SortBy="@(new Func<KeyValuePair<string, ModEntry>, object>(x => GetForgeStatusSortKey(x.Key, x.Value)))">
+                                            Forge Status
                                         </MudTableSortLabel>
                                     </MudTh>
                                     <MudTh Style="white-space:nowrap;">
@@ -470,109 +475,117 @@
                                         </MudStack>
                                     </MudTd>
 
-                                    <MudTd DataLabel="Version">
-                                        <MudStack Spacing="1" AlignItems="AlignItems.Start">
-                                            <MudText Typo="Typo.body2">@mod.Version</MudText>
-                                            @if (upd is not null)
+                                    <MudTd DataLabel="Version" Style="white-space:nowrap;">
+                                        <MudText Typo="Typo.body2">@mod.Version</MudText>
+                                    </MudTd>
+
+                                    <MudTd DataLabel="Forge Status" Style="white-space:nowrap;">
+                                        @{
+                                            bool isForgeTracked = IsForgeTrackedMod(modId, mod);
+                                        }
+                                        @if (!isForgeTracked)
+                                        {
+                                            <MudText Typo="Typo.caption" Color="Color.Secondary">n/a</MudText>
+                                        }
+                                        else if (upd is null)
+                                        {
+                                            <MudTooltip Text="Click 'Check Forge Updates' to check status">
+                                                <MudText Typo="Typo.caption" Color="Color.Secondary">—</MudText>
+                                            </MudTooltip>
+                                        }
+                                        else if (upd.Status == "update")
+                                        {
+                                            string tip = !string.IsNullOrWhiteSpace(upd.FallbackSptTarget)
+                                                ? $"Update to {upd.LatestVersion} (targets SPT {upd.FallbackSptTarget})"
+                                                : (!string.IsNullOrWhiteSpace(upd.Reason)
+                                                    ? $"Update to {upd.LatestVersion}: {upd.Reason}"
+                                                    : $"Click to download and install {upd.LatestVersion}");
+                                            bool canUpdate = !string.IsNullOrWhiteSpace(upd.DownloadUrl) ||
+                                                             (!string.IsNullOrWhiteSpace(upd.LatestVersion) && (upd.ModId > 0 || mod.ForgeId is > 0));
+                                            if (canUpdate)
                                             {
-                                                @if (upd.Status == "update")
-                                                {
-                                                    string tip = !string.IsNullOrWhiteSpace(upd.FallbackSptTarget)
-                                                        ? $"Update to {upd.LatestVersion} (targets SPT {upd.FallbackSptTarget})"
-                                                        : (!string.IsNullOrWhiteSpace(upd.Reason)
-                                                            ? $"Update to {upd.LatestVersion}: {upd.Reason}"
-                                                            : $"Click to download and install {upd.LatestVersion}");
-                                                    bool canUpdate = !string.IsNullOrWhiteSpace(upd.DownloadUrl) ||
-                                                                     (!string.IsNullOrWhiteSpace(upd.LatestVersion) && (upd.ModId > 0 || mod.ForgeId is > 0));
-                                                    if (canUpdate)
-                                                    {
-                                                        <MudTooltip Text="@tip">
-                                                            <MudButton Size="Size.Small"
-                                                                       Variant="Variant.Filled"
-                                                                       Color="Color.Warning"
-                                                                       StartIcon="@Icons.Material.Filled.Download"
-                                                                       Disabled="@_isBusy"
-                                                                       Style="text-transform:none; padding:2px 8px; min-height:24px;"
-                                                                       OnClick="@(() => ApplyForgeUpdateAsync(modId, mod, upd))">
-                                                                Update → @upd.LatestVersion
-                                                            </MudButton>
-                                                        </MudTooltip>
-                                                    }
-                                                    else
-                                                    {
-                                                        <MudChip T="string" Size="Size.Small" Color="Color.Warning" Variant="Variant.Filled">
-                                                            Update: @upd.LatestVersion
-                                                        </MudChip>
-                                                    }
-                                                }
-                                                else if (upd.Status == "up_to_date")
-                                                {
-                                                    <MudChip T="string" Size="Size.Small" Color="Color.Success" Variant="Variant.Outlined">
-                                                        Up to date
-                                                    </MudChip>
-                                                }
-                                                else if (upd.Status == "blocked")
-                                                {
-                                                    string reasonText = string.IsNullOrWhiteSpace(upd.Reason)
-                                                        ? "Forge blocked automatic update (major version, dependency, or SPT constraint)."
-                                                        : $"Forge block reason: {upd.Reason}";
-                                                    bool canOverride = !string.IsNullOrWhiteSpace(upd.LatestVersion) &&
-                                                                       (!string.IsNullOrWhiteSpace(upd.DownloadUrl) || upd.ModId > 0 || mod.ForgeId is > 0);
-                                                    if (_pendingBlockedUpdateModId == modId && canOverride)
-                                                    {
-                                                        <MudStack Spacing="1">
-                                                            <MudText Typo="Typo.caption" Color="Color.Error">@reasonText</MudText>
-                                                            <MudStack Row="true" Spacing="1">
-                                                                <MudButton Size="Size.Small"
-                                                                           Variant="Variant.Filled"
-                                                                           Color="Color.Error"
-                                                                           StartIcon="@Icons.Material.Filled.Download"
-                                                                           Disabled="@_isBusy"
-                                                                           Style="text-transform:none; padding:2px 8px; min-height:24px;"
-                                                                           OnClick="@(() => ApplyForgeUpdateAsync(modId, mod, upd))">
-                                                                    Update → @upd.LatestVersion
-                                                                </MudButton>
-                                                                <MudButton Size="Size.Small"
-                                                                           Variant="Variant.Text"
-                                                                           Disabled="@_isBusy"
-                                                                           OnClick="@(() => _pendingBlockedUpdateModId = null)">
-                                                                    Cancel
-                                                                </MudButton>
-                                                            </MudStack>
-                                                        </MudStack>
-                                                    }
-                                                    else
-                                                    {
-                                                        string blockedTip = canOverride
-                                                            ? $"{reasonText} Click to update anyway."
-                                                            : reasonText;
-                                                        <MudTooltip Text="@blockedTip">
-                                                            <MudChip T="string"
-                                                                     Size="Size.Small"
-                                                                     Color="Color.Error"
-                                                                     Variant="Variant.Outlined"
-                                                                     Disabled="@(_isBusy || !canOverride)"
-                                                                     OnClick="@(() => { if (canOverride) _pendingBlockedUpdateModId = modId; })">
-                                                                Blocked (@upd.LatestVersion)
-                                                            </MudChip>
-                                                        </MudTooltip>
-                                                        @if (!string.IsNullOrWhiteSpace(upd.Reason))
-                                                        {
-                                                            <MudText Typo="Typo.caption" Color="Color.Secondary">@upd.Reason</MudText>
-                                                        }
-                                                    }
-                                                }
-                                                else
-                                                {
-                                                    string otherTip = string.IsNullOrWhiteSpace(upd.Reason) ? upd.Status : upd.Reason;
-                                                    <MudTooltip Text="@otherTip">
-                                                        <MudChip T="string" Size="Size.Small" Color="Color.Default" Variant="Variant.Outlined">
-                                                            @upd.Status
-                                                        </MudChip>
-                                                    </MudTooltip>
-                                                }
+                                                <MudTooltip Text="@tip">
+                                                    <MudButton Size="Size.Small"
+                                                               Variant="Variant.Filled"
+                                                               Color="Color.Warning"
+                                                               StartIcon="@Icons.Material.Filled.SystemUpdateAlt"
+                                                               Disabled="@_isBusy"
+                                                               Style="text-transform:none; padding:2px 8px; min-height:24px;"
+                                                               OnClick="@(() => ApplyForgeUpdateAsync(modId, mod, upd))">
+                                                        @upd.LatestVersion
+                                                    </MudButton>
+                                                </MudTooltip>
                                             }
-                                        </MudStack>
+                                            else
+                                            {
+                                                <MudChip T="string" Size="Size.Small" Color="Color.Warning" Variant="Variant.Filled" Style="margin:0; height:22px;">
+                                                    @upd.LatestVersion
+                                                </MudChip>
+                                            }
+                                        }
+                                        else if (upd.Status == "up_to_date")
+                                        {
+                                            <MudChip T="string" Size="Size.Small" Color="Color.Success" Variant="Variant.Outlined" Style="margin:0; height:22px;">
+                                                Current
+                                            </MudChip>
+                                        }
+                                        else if (upd.Status == "blocked")
+                                        {
+                                            string reasonText = string.IsNullOrWhiteSpace(upd.Reason)
+                                                ? "Forge blocked automatic update (major version, dependency, or SPT constraint)."
+                                                : $"Forge block reason: {upd.Reason}";
+                                            bool canOverride = !string.IsNullOrWhiteSpace(upd.LatestVersion) &&
+                                                               (!string.IsNullOrWhiteSpace(upd.DownloadUrl) || upd.ModId > 0 || mod.ForgeId is > 0);
+                                            if (_pendingBlockedUpdateModId == modId && canOverride)
+                                            {
+                                                <MudStack Spacing="1">
+                                                    <MudText Typo="Typo.caption" Color="Color.Error" Style="white-space:normal;">@reasonText</MudText>
+                                                    <MudStack Row="true" Spacing="1">
+                                                        <MudButton Size="Size.Small"
+                                                                   Variant="Variant.Filled"
+                                                                   Color="Color.Error"
+                                                                   StartIcon="@Icons.Material.Filled.Download"
+                                                                   Disabled="@_isBusy"
+                                                                   Style="text-transform:none; padding:2px 8px; min-height:24px;"
+                                                                   OnClick="@(() => ApplyForgeUpdateAsync(modId, mod, upd))">
+                                                            @upd.LatestVersion
+                                                        </MudButton>
+                                                        <MudButton Size="Size.Small"
+                                                                   Variant="Variant.Text"
+                                                                   Disabled="@_isBusy"
+                                                                   OnClick="@(() => _pendingBlockedUpdateModId = null)">
+                                                            Cancel
+                                                        </MudButton>
+                                                    </MudStack>
+                                                </MudStack>
+                                            }
+                                            else
+                                            {
+                                                string blockedTip = canOverride
+                                                    ? $"{reasonText} Click to update anyway."
+                                                    : reasonText;
+                                                <MudTooltip Text="@blockedTip">
+                                                    <MudChip T="string"
+                                                             Size="Size.Small"
+                                                             Color="Color.Error"
+                                                             Variant="Variant.Outlined"
+                                                             Style="margin:0; height:22px;"
+                                                             Disabled="@(_isBusy || !canOverride)"
+                                                             OnClick="@(() => { if (canOverride) _pendingBlockedUpdateModId = modId; })">
+                                                        Blocked (@upd.LatestVersion)
+                                                    </MudChip>
+                                                </MudTooltip>
+                                            }
+                                        }
+                                        else
+                                        {
+                                            string otherTip = string.IsNullOrWhiteSpace(upd.Reason) ? upd.Status : upd.Reason;
+                                            <MudTooltip Text="@otherTip">
+                                                <MudChip T="string" Size="Size.Small" Color="Color.Default" Variant="Variant.Outlined" Style="margin:0; height:22px;">
+                                                    @upd.Status
+                                                </MudChip>
+                                            </MudTooltip>
+                                        }
                                     </MudTd>
 
                                     <MudTd DataLabel="Type" Style="white-space:nowrap;">
@@ -766,7 +779,7 @@
                                             .OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)
                                             .ToList();
                                         <MudTr>
-                                            <td colspan="10" style="padding: 8px 16px 14px 16px; background: rgba(0,0,0,0.18);">
+                                            <td colspan="11" style="padding: 8px 16px 14px 16px; background: rgba(0,0,0,0.18);">
                                                 <MudStack Spacing="2">
                                                     <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
                                                         <MudStack Row="true" AlignItems="AlignItems.Center" Wrap="Wrap.Wrap" Spacing="1">
@@ -856,7 +869,7 @@
                                             .ToList();
                                         int editRemainingCount = editExisting.Count - _editPendingRemovePaths.Count + _editPendingAddPaths.Count;
                                         <MudTr>
-                                            <td colspan="10" style="padding: 12px 16px 16px 16px; background: rgba(0,0,0,0.22);">
+                                            <td colspan="11" style="padding: 12px 16px 16px 16px; background: rgba(0,0,0,0.22);">
                                                 <MudStack Spacing="2">
                                                     <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
                                                         <MudText Typo="Typo.subtitle2">
@@ -1159,7 +1172,7 @@
                             </MudItem>
                         }
                         <MudItem xs="12" md="6">
-                            <MudCard Elevation="0" Class="spt-card">
+                            <MudCard Elevation="0" Class="spt-card" Style="height: 100%;">
                                 <MudCardHeader>
                                     <CardHeaderContent>
                                         <MudText Typo="Typo.h6">Install from Forge (sp-mod.com)</MudText>
@@ -1181,6 +1194,9 @@
                                                 Lookup
                                             </MudButton>
                                         </MudStack>
+                                        <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                            Pulls <code>.zip</code> / <code>.7z</code> release archives from the Forge (version updates are tracked by EbiFetch).
+                                        </MudText>
 
                                         @if (_forgeLookup is not null)
                                         {
@@ -1409,7 +1425,7 @@
                         </MudItem>
 
                         <MudItem xs="12" md="6">
-                            <MudCard Elevation="0" Class="spt-card">
+                            <MudCard Elevation="0" Class="spt-card" Style="height: 100%;">
                                 <MudCardHeader>
                                     <CardHeaderContent>
                                         <MudText Typo="Typo.h6">Install from GitHub / GitLab</MudText>
@@ -2879,6 +2895,24 @@
         ClientTypes.PreFlight => Color.Info,
         _ => Color.Default
     };
+
+    private static bool IsForgeTrackedMod(string modId, ModEntry mod) =>
+        mod.ForgeId is > 0 ||
+        ForgeClient.TryParseForgeResource(mod.ForgeUrl, out _, out _) ||
+        ForgeClient.TryParseAddonId(modId, out _);
+
+    private string GetForgeStatusSortKey(string modId, ModEntry mod)
+    {
+        if (!IsForgeTrackedMod(modId, mod)) return "5_na";
+        if (!_updates.TryGetValue(modId, out var upd)) return "4_unchecked";
+        return upd.Status switch
+        {
+            "update" => $"0_update_{mod.Name}",
+            "blocked" => $"1_blocked_{mod.Name}",
+            "up_to_date" => $"3_current_{mod.Name}",
+            _ => $"2_{upd.Status}_{mod.Name}"
+        };
+    }
 
     private List<string> GetActiveOptionalModNames(IReadOnlyList<string> modIds) =>
         modIds
