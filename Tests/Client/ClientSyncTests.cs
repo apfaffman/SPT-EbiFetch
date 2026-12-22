@@ -2,8 +2,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
+using System.Text.Json;
 using PFAFFO.EbiFetch.Models;
 using PFAFFO.EbiFetch.Services;
 using Xunit;
@@ -42,9 +41,11 @@ public sealed class ClientSyncTests : IDisposable
             EnabledOptionalMods = ["opt-b", "opt-a", "opt-b"]
         });
 
-        var raw = JObject.Parse(File.ReadAllText(_prefsStore.PrefsPath));
-        Assert.Equal(["serverUrl", "profileId", "uploadLogs", "enabledOptionalMods"], raw.Properties().Select(p => p.Name));
-        Assert.Equal("https://127.0.0.1:6969", (string?)raw["serverUrl"]);
+        using (var raw = JsonDocument.Parse(File.ReadAllText(_prefsStore.PrefsPath)))
+        {
+            Assert.Equal(["serverUrl", "profileId", "uploadLogs", "enabledOptionalMods"], raw.RootElement.EnumerateObject().Select(p => p.Name));
+            Assert.Equal("https://127.0.0.1:6969", raw.RootElement.GetProperty("serverUrl").GetString());
+        }
 
         var loaded = _prefsStore.LoadPrefs();
         Assert.Equal("670000000000000000000001", loaded.ProfileId);
@@ -55,8 +56,10 @@ public sealed class ClientSyncTests : IDisposable
         // Non-empty uploadToken persists and round-trips cleanly
         loaded.UploadToken = "  my-upload-token  ";
         _prefsStore.SavePrefs(loaded);
-        var rawWithToken = JObject.Parse(File.ReadAllText(_prefsStore.PrefsPath));
-        Assert.Equal("my-upload-token", (string?)rawWithToken["uploadToken"]);
+        using (var rawWithToken = JsonDocument.Parse(File.ReadAllText(_prefsStore.PrefsPath)))
+        {
+            Assert.Equal("my-upload-token", rawWithToken.RootElement.GetProperty("uploadToken").GetString());
+        }
         Assert.Equal("my-upload-token", _prefsStore.LoadPrefs().UploadToken);
     }
 
@@ -685,7 +688,7 @@ public sealed class ClientSyncTests : IDisposable
             {
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = new StringContent(JsonConvert.SerializeObject(manifest), Encoding.UTF8, "application/json")
+                    Content = new StringContent(JsonSerializer.Serialize(manifest), Encoding.UTF8, "application/json")
                 });
             }
 

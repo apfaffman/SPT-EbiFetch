@@ -7,7 +7,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Threading;
 using System.Threading.Tasks;
-using Newtonsoft.Json.Linq;
+using System.Text.Json;
 
 namespace PFAFFO.EbiFetch.Services;
 
@@ -266,11 +266,17 @@ public sealed class LogUploader
 
             try
             {
-                var obj = JObject.Parse(File.ReadAllText(settingsPath));
-                string? prefix = (string?)obj["LinuxSettings"]?["PrefixPath"];
-                if (!string.IsNullOrWhiteSpace(prefix))
+                using var doc = JsonDocument.Parse(File.ReadAllText(settingsPath));
+                if (doc.RootElement.TryGetProperty("LinuxSettings", out var linuxSettings) &&
+                    linuxSettings.ValueKind == JsonValueKind.Object &&
+                    linuxSettings.TryGetProperty("PrefixPath", out var prefixProp) &&
+                    prefixProp.ValueKind == JsonValueKind.String)
                 {
-                    return prefix!.Trim();
+                    string? prefix = prefixProp.GetString();
+                    if (!string.IsNullOrWhiteSpace(prefix))
+                    {
+                        return prefix.Trim();
+                    }
                 }
             }
             catch

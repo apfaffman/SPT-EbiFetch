@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
-using Newtonsoft.Json;
+using System.Text.Json;
 using PFAFFO.EbiFetch.Models;
 
 namespace PFAFFO.EbiFetch.Services;
@@ -17,6 +17,11 @@ public sealed class PrefsStore
     public const string LedgerFileName = ".ebifetch-ledger.json";
 
     private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+    private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true
+    };
     private readonly object _lock = new object();
 
     public string ConfigDir { get; }
@@ -40,7 +45,7 @@ public sealed class PrefsStore
             try
             {
                 string json = File.ReadAllText(PrefsPath, Encoding.UTF8);
-                var prefs = JsonConvert.DeserializeObject<ClientPrefs>(json) ?? new ClientPrefs();
+                var prefs = JsonSerializer.Deserialize<ClientPrefs>(json, JsonOptions) ?? new ClientPrefs();
                 prefs.ServerUrl ??= string.Empty;
                 prefs.ProfileId ??= string.Empty;
                 prefs.UploadToken ??= string.Empty;
@@ -58,12 +63,13 @@ public sealed class PrefsStore
     {
         lock (_lock)
         {
+            string trimmedToken = (prefs.UploadToken ?? string.Empty).Trim();
             var clean = new ClientPrefs
             {
                 ServerUrl = (prefs.ServerUrl ?? string.Empty).Trim().TrimEnd('/'),
                 ProfileId = (prefs.ProfileId ?? string.Empty).Trim(),
                 UploadLogs = prefs.UploadLogs,
-                UploadToken = (prefs.UploadToken ?? string.Empty).Trim(),
+                UploadToken = string.IsNullOrEmpty(trimmedToken) ? null! : trimmedToken,
                 EnabledOptionalMods = NormalizeDistinct(prefs.EnabledOptionalMods)
             };
 
@@ -83,7 +89,7 @@ public sealed class PrefsStore
             try
             {
                 string json = File.ReadAllText(LedgerPath, Encoding.UTF8);
-                var ledger = JsonConvert.DeserializeObject<ClientLedger>(json) ?? new ClientLedger();
+                var ledger = JsonSerializer.Deserialize<ClientLedger>(json, JsonOptions) ?? new ClientLedger();
                 ledger.ManagedFiles = NormalizePaths(ledger.ManagedFiles);
                 return ledger;
             }
@@ -111,7 +117,7 @@ public sealed class PrefsStore
     {
         Directory.CreateDirectory(ConfigDir);
         string tmp = $"{targetPath}.{Guid.NewGuid():N}.tmp";
-        string json = JsonConvert.SerializeObject(value, Formatting.Indented) + "\n";
+        string json = JsonSerializer.Serialize(value, JsonOptions) + "\n";
         try
         {
             File.WriteAllText(tmp, json, Utf8NoBom);

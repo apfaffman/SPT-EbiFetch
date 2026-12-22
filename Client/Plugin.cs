@@ -6,28 +6,31 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using BepInEx;
-using BepInEx.Bootstrap;
 using BepInEx.Configuration;
 using BepInEx.Logging;
+using BepInEx.Unity.IL2CPP;
+using BepInEx.Unity.IL2CPP.Utils.Collections;
 using EFT.Communications;
 using PFAFFO.EbiFetch.Models;
 using PFAFFO.EbiFetch.Services;
-using SPT.Common.Http;
+using SPTushonka.Common.Http;
 using UnityEngine;
 
 namespace PFAFFO.EbiFetch;
 
-[BepInPlugin("com.pfaffo.ebifetch", "EbiFetch", "1.3.3")]
-public sealed class Plugin : BaseUnityPlugin
+[BepInPlugin("com.pfaffo.ebifetch", "EbiFetch", "2.0.0-rc1")]
+public sealed class Plugin : BasePlugin
 {
     private const string OptionalModsCategory = "EbiFetch - Optional Mods";
 
     public static ManualLogSource? LogSource { get; private set; }
+    internal static Plugin? Instance { get; private set; }
 
     private PrefsStore _prefsStore = null!;
     private SyncEngine _syncEngine = null!;
     private SyncOverlay _overlay = null!;
     private CancellationTokenSource _cts = null!;
+    private string _pluginVersion = "2.0.0-rc1";
 
     private ConfigEntry<bool> _uploadLogsEntry = null!;
     private ConfigEntry<string> _uploadTokenEntry = null!;
@@ -36,35 +39,30 @@ public sealed class Plugin : BaseUnityPlugin
 
     private bool _suppressConfigEvents;
 
-    private void Awake()
+    public override void Load()
     {
-        LogSource = Logger;
+        Instance = this;
+        LogSource = Log;
+        _pluginVersion = MetadataHelper.GetMetadata(this)?.Version?.ToString() ?? "2.0.0-rc1";
         _cts = new CancellationTokenSource();
         _overlay = new SyncOverlay();
         _prefsStore = new PrefsStore(BepInEx.Paths.ConfigPath);
         _syncEngine = new SyncEngine(BepInEx.Paths.GameRootPath, _prefsStore);
 
         InitBaseConfiguration();
+        AddComponent<EbiFetchBehaviour>();
         LogSource.LogInfo("EbiFetch initialized.");
     }
 
-    private void Start()
-    {
-        StartCoroutine(RunStartupSyncCoroutine());
-    }
+    internal void DrawOverlay() => _overlay.Draw();
 
-    private void OnGUI()
-    {
-        _overlay.Draw();
-    }
-
-    private void OnApplicationQuit()
+    internal void HandleApplicationQuit()
     {
         // Snapshot live LogOutput.log before exit so the next boot can upload it before BepInEx truncates it.
         LogUploader.SnapshotLogOutput(BepInEx.Paths.BepInExRootPath);
     }
 
-    private void OnDestroy()
+    internal void HandleDestroy()
     {
         _cts.Cancel();
         _cts.Dispose();
@@ -151,20 +149,20 @@ public sealed class Plugin : BaseUnityPlugin
         };
     }
 
-    private IEnumerator RunStartupSyncCoroutine()
+    internal IEnumerator RunStartupSyncCoroutine()
     {
         ClientPrefs prefs = ResolveAndPersistRuntimePrefs();
         if (string.IsNullOrWhiteSpace(prefs.ServerUrl))
         {
-            Logger.LogWarning("EbiFetch: serverUrl is empty and RequestHandler.Host is unavailable; skipping startup sync.");
+            Log.LogWarning("EbiFetch: serverUrl is empty and RequestHandler.Host is unavailable; skipping startup sync.");
             yield break;
         }
 
-        bool isHeadless = Chainloader.PluginInfos.ContainsKey("com.fika.headless") ||
+        bool isHeadless = IL2CPPChainloader.Instance.Plugins.ContainsKey("com.fika.headless") ||
                           SyncEngine.DetectHeadless(BepInEx.Paths.GameRootPath);
         if (isHeadless)
         {
-            Logger.LogInfo("EbiFetch: Fika Headless detected — syncing enforced headless-tagged mods only.");
+            Log.LogInfo("EbiFetch: Fika Headless detected — syncing enforced headless-tagged mods only.");
         }
 
         _overlay.IsSyncing = !isHeadless;
@@ -198,7 +196,7 @@ public sealed class Plugin : BaseUnityPlugin
             string errMsg = err?.InnerException is not null && !string.IsNullOrWhiteSpace(err.InnerException.Message)
                 ? $"{err.Message} ({err.InnerException.Message})"
                 : (err?.Message ?? "Unknown sync error");
-            Logger.LogError($"EbiFetch startup sync failed ({prefs.ServerUrl}): {errMsg}");
+            Log.LogError($"EbiFetch startup sync failed ({prefs.ServerUrl}): {errMsg}");
             if (!isHeadless)
             {
                 _overlay.ShowBannerResult($"Sync failed — {errMsg}", new Color(1f, 0.48f, 0.48f), 10f);
@@ -213,7 +211,7 @@ public sealed class Plugin : BaseUnityPlugin
         }
 
         SyncResult result = syncTask.Result;
-        Logger.LogInfo(
+        Log.LogInfo(
             $"EbiFetch sync complete: {result.Added} added, {result.Updated} updated, " +
             $"{result.Removed} removed, {result.SkippedConfig} config(s) preserved.");
 
@@ -224,7 +222,7 @@ public sealed class Plugin : BaseUnityPlugin
 
         if (result.RestartRequired)
         {
-            Logger.LogWarning(
+            Log.LogWarning(
                 $"EbiFetch modified {result.RestartTriggerFiles.Count} DLL/patcher file(s). Please exit and restart SPT.");
             if (isHeadless)
             {
@@ -232,7 +230,7 @@ public sealed class Plugin : BaseUnityPlugin
                 {
                     if (!ShouldAllowHeadlessAutoExit(result.SyncFingerprint))
                     {
-                        Logger.LogError(
+                        Log.LogError(
                             "EbiFetch: Headless auto-exit loop guard triggered (2+ restarts within 3 minutes for the same manifest). Staying running to avoid a Docker restart loop.");
                     }
                     else
@@ -251,7 +249,7 @@ public sealed class Plugin : BaseUnityPlugin
                         if (Time.realtimeSinceStartup < minHeadlessUptimeSeconds)
                         {
                             int holdSeconds = Mathf.CeilToInt(minHeadlessUptimeSeconds - Time.realtimeSinceStartup);
-                            Logger.LogInfo(
+                            Log.LogInfo(
                                 $"EbiFetch: Holding ~{holdSeconds}s before headless exit so container crash-park threshold (~30s) is not triggered.");
                             while (Time.realtimeSinceStartup < minHeadlessUptimeSeconds)
                             {
@@ -259,7 +257,7 @@ public sealed class Plugin : BaseUnityPlugin
                             }
                         }
 
-                        Logger.LogWarning(
+                        Log.LogWarning(
                             "EbiFetch: Headless client updated DLL/patcher files — exiting cleanly so Docker/systemd can restart with the updated mods.");
                         LogUploader.SnapshotLogOutput(BepInEx.Paths.BepInExRootPath);
                         Application.Quit();
@@ -396,7 +394,7 @@ public sealed class Plugin : BaseUnityPlugin
             var payload = new ClientStatusPayload
             {
                 ClientType = isHeadless ? "headless" : "player",
-                ClientVersion = Info.Metadata.Version.ToString(),
+                ClientVersion = _pluginVersion,
                 Outcome = outcome,
                 SyncFingerprint = result?.SyncFingerprint ?? string.Empty,
                 ManifestUpdatedAt = result?.Manifest?.UpdatedAt,
@@ -518,7 +516,7 @@ public sealed class Plugin : BaseUnityPlugin
 
         _prefsStore.SavePrefs(prefs);
         string verb = enabled ? "Enabled" : "Disabled";
-        Logger.LogInfo($"EbiFetch: {verb} optional mod '{modName}' ({modId}). Restart SPT to apply.");
+        Log.LogInfo($"EbiFetch: {verb} optional mod '{modName}' ({modId}). Restart SPT to apply.");
         NotifyUser($"EbiFetch: {verb} '{modName}'. Restart SPT to apply file changes.");
     }
 
@@ -542,7 +540,7 @@ public sealed class Plugin : BaseUnityPlugin
 
                 if (uploaded.Count > 0)
                 {
-                    Logger.LogInfo($"EbiFetch: uploaded client log(s) for profile {profileId}: {string.Join(", ", uploaded)}");
+                    Log.LogInfo($"EbiFetch: uploaded client log(s) for profile {profileId}: {string.Join(", ", uploaded)}");
                     if (notifyUser) _overlay.ShowToast($"EbiFetch: Uploaded {uploaded.Count} log file(s).");
                 }
                 else if (notifyUser)
@@ -552,7 +550,7 @@ public sealed class Plugin : BaseUnityPlugin
             }
             catch (Exception ex)
             {
-                Logger.LogWarning($"EbiFetch: client log upload failed: {ex.Message}");
+                Log.LogWarning($"EbiFetch: client log upload failed: {ex.Message}");
                 if (notifyUser) _overlay.ShowToast($"EbiFetch: Log upload failed ({ex.Message}).", 8f);
             }
         }, _cts.Token);
@@ -585,5 +583,35 @@ public sealed class Plugin : BaseUnityPlugin
     private sealed class DirectProgress<T>(Action<T> handler) : IProgress<T>
     {
         public void Report(T value) => handler(value);
+    }
+}
+
+public sealed class EbiFetchBehaviour : MonoBehaviour
+{
+    public EbiFetchBehaviour(IntPtr pointer) : base(pointer)
+    {
+    }
+
+    private void Start()
+    {
+        if (Plugin.Instance is { } plugin)
+        {
+            StartCoroutine(plugin.RunStartupSyncCoroutine().WrapToIl2Cpp());
+        }
+    }
+
+    private void OnGUI()
+    {
+        Plugin.Instance?.DrawOverlay();
+    }
+
+    private void OnApplicationQuit()
+    {
+        Plugin.Instance?.HandleApplicationQuit();
+    }
+
+    private void OnDestroy()
+    {
+        Plugin.Instance?.HandleDestroy();
     }
 }

@@ -1,5 +1,5 @@
 using System.Collections.Generic;
-using Newtonsoft.Json;
+using System.Text.Json.Serialization;
 
 namespace PFAFFO.EbiFetch.Models;
 
@@ -9,9 +9,9 @@ namespace PFAFFO.EbiFetch.Models;
 /// </summary>
 public sealed class ClientLedger
 {
-    [JsonProperty("schemaVersion")]
+    [JsonPropertyName("schemaVersion")]
     public int SchemaVersion { get; set; } = 1;
 
-    [JsonProperty("managedFiles")]
+    [JsonPropertyName("managedFiles")]
     public List<string> ManagedFiles { get; set; } = new List<string>();
 }

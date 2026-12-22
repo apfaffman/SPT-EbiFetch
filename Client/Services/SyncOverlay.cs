@@ -94,7 +94,7 @@ internal sealed class SyncOverlay
                 _rectCentered = true;
             }
 
-            _restartRect = GUI.Window(RestartWindowId, _restartRect, DrawRestartWindow, "EbiFetch — Restart Required");
+            _restartRect = GUI.Window(RestartWindowId, _restartRect, (GUI.WindowFunction)DrawRestartWindow, "EbiFetch — Restart Required");
         }
 
         string? activeToast = null;

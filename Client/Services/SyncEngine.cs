@@ -8,7 +8,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using Newtonsoft.Json;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using PFAFFO.EbiFetch.Models;
 
 namespace PFAFFO.EbiFetch.Services;
@@ -46,40 +47,42 @@ public sealed class SyncResult
 
 public sealed class ClientStatusPayload
 {
-    [JsonProperty("clientType")]
+    [JsonPropertyName("clientType")]
     public string ClientType { get; set; } = "player";
 
-    [JsonProperty("clientVersion")]
+    [JsonPropertyName("clientVersion")]
     public string ClientVersion { get; set; } = string.Empty;
 
-    [JsonProperty("outcome")]
+    [JsonPropertyName("outcome")]
     public string Outcome { get; set; } = "compliant";
 
-    [JsonProperty("syncFingerprint")]
+    [JsonPropertyName("syncFingerprint")]
     public string SyncFingerprint { get; set; } = string.Empty;
 
-    [JsonProperty("manifestUpdatedAt", NullValueHandling = NullValueHandling.Ignore)]
+    [JsonPropertyName("manifestUpdatedAt")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ManifestUpdatedAt { get; set; }
 
-    [JsonProperty("added")]
+    [JsonPropertyName("added")]
     public int Added { get; set; }
 
-    [JsonProperty("updated")]
+    [JsonPropertyName("updated")]
     public int Updated { get; set; }
 
-    [JsonProperty("removed")]
+    [JsonPropertyName("removed")]
     public int Removed { get; set; }
 
-    [JsonProperty("skippedConfig")]
+    [JsonPropertyName("skippedConfig")]
     public int SkippedConfig { get; set; }
 
-    [JsonProperty("unmanagedCount")]
+    [JsonPropertyName("unmanagedCount")]
     public int UnmanagedCount { get; set; }
 
-    [JsonProperty("enabledOptionalMods")]
+    [JsonPropertyName("enabledOptionalMods")]
     public List<string> EnabledOptionalMods { get; set; } = new List<string>();
 
-    [JsonProperty("errorMessage", NullValueHandling = NullValueHandling.Ignore)]
+    [JsonPropertyName("errorMessage")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ErrorMessage { get; set; }
 }
 
@@ -177,6 +180,10 @@ public sealed class SyncEngine : IDisposable
     }
 
     private static readonly TimeSpan ManifestFetchTimeout = TimeSpan.FromSeconds(15);
+    private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
+    {
+        PropertyNameCaseInsensitive = true
+    };
 
     public async Task<ManifestDto> FetchManifestAsync(string serverUrl, CancellationToken cancellationToken = default)
     {
@@ -188,7 +195,7 @@ public sealed class SyncEngine : IDisposable
             using var resp = await _http.GetAsync($"{baseUrl}/ebifetch/api/manifest", timeoutCts.Token).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
             string json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
-            return JsonConvert.DeserializeObject<ManifestDto>(json) ?? new ManifestDto();
+            return JsonSerializer.Deserialize<ManifestDto>(json, JsonOptions) ?? new ManifestDto();
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
         {
@@ -578,7 +585,7 @@ public sealed class SyncEngine : IDisposable
 
         string baseUrl = NormalizeServerUrl(serverUrl);
         string url = $"{baseUrl}/ebifetch/api/status/{Uri.EscapeDataString(profileId.Trim())}";
-        string json = JsonConvert.SerializeObject(payload);
+        string json = JsonSerializer.Serialize(payload, JsonOptions);
         using var req = new HttpRequestMessage(HttpMethod.Post, url)
         {
             Content = new StringContent(json, Encoding.UTF8, "application/json")
@@ -709,6 +716,7 @@ public sealed class SyncEngine : IDisposable
     private static bool IsProtectedStrictPath(string normPath, bool isHeadless) =>
         normPath.Equals(SelfPluginRelativePath, StringComparison.OrdinalIgnoreCase) ||
         normPath.StartsWith("BepInEx/plugins/spt/", StringComparison.OrdinalIgnoreCase) ||
+        normPath.StartsWith("BepInEx/plugins/sptushonka/", StringComparison.OrdinalIgnoreCase) ||
         normPath.Equals("BepInEx/patchers/spt-prepatch.dll", StringComparison.OrdinalIgnoreCase) ||
         normPath.StartsWith("BepInEx/plugins/Fika/Fika.Headless", StringComparison.OrdinalIgnoreCase) ||
         normPath.StartsWith("BepInEx/plugins/Fika/LICENSE-HEADLESS", StringComparison.OrdinalIgnoreCase) ||
@@ -857,7 +865,9 @@ public sealed class SyncEngine : IDisposable
             {
                 string rel = NormalizeRelativePath(dir.Substring(_sptRoot.Length));
                 if (rel.Equals("BepInEx/plugins/spt", StringComparison.OrdinalIgnoreCase) ||
-                    rel.StartsWith("BepInEx/plugins/spt/", StringComparison.OrdinalIgnoreCase))
+                    rel.StartsWith("BepInEx/plugins/spt/", StringComparison.OrdinalIgnoreCase) ||
+                    rel.Equals("BepInEx/plugins/sptushonka", StringComparison.OrdinalIgnoreCase) ||
+                    rel.StartsWith("BepInEx/plugins/sptushonka/", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }

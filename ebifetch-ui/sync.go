@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	ebifetchUIVersion = "1.3.3"
+	ebifetchUIVersion = "2.0.0-rc1"
 	selfPluginRelPath = "BepInEx/plugins/EbiFetch.dll"
 	oldFileSuffix     = ".ebifetch-old"
 	maxSyncWorkers    = 4
@@ -767,7 +767,8 @@ func (e *SyncEngine) pruneEmptyUnmanagedDirs() {
 				continue
 			}
 			lower := strings.ToLower(normalizeRelPath(relPath))
-			if lower == "bepinex/plugins/spt" || strings.HasPrefix(lower, "bepinex/plugins/spt/") {
+			if lower == "bepinex/plugins/spt" || strings.HasPrefix(lower, "bepinex/plugins/spt/") ||
+				lower == "bepinex/plugins/sptushonka" || strings.HasPrefix(lower, "bepinex/plugins/sptushonka/") {
 				continue
 			}
 			entries, err := os.ReadDir(dir)
@@ -914,6 +915,7 @@ func isProtectedStrictPath(norm string, isHeadless bool) bool {
 	lower := strings.ToLower(norm)
 	return lower == strings.ToLower(selfPluginRelPath) ||
 		strings.HasPrefix(lower, "bepinex/plugins/spt/") ||
+		strings.HasPrefix(lower, "bepinex/plugins/sptushonka/") ||
 		lower == "bepinex/patchers/spt-prepatch.dll" ||
 		strings.HasPrefix(lower, "bepinex/plugins/fika/fika.headless") ||
 		strings.HasPrefix(lower, "bepinex/plugins/fika/license-headless") ||

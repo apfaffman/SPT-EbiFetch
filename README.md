@@ -1,6 +1,8 @@
 # EbiFetch
 
-EbiFetch is a mod manager and client sync suite for **SPT 4.1.6+ / Fika**. Admins install, update, and organize mods from the built-in `:6969` SPT web interface, and players automatically stay in sync with zero manual file juggling.
+EbiFetch is a mod manager and client sync suite for **SPT 5.0+ / Fika** (BepInEx 6 IL2CPP & Unity 6). Admins install, update, and organize mods from the built-in `:6969` SPT web interface, and players automatically stay in sync with zero manual file juggling.
+
+> **Using SPT 4.1.x?** Use the [`spt-4.1`](https://github.com/apfaffman/SPT-EbiFetch/tree/spt-4.1) branch or release `v1.3.3` — SPT 5.0 requires a fresh install and is incompatible with 4.1.x mods.
 
 **Clip of EbiFetch in action:**
 
@@ -76,7 +78,7 @@ https://github.com/user-attachments/assets/c7509a5d-70f6-431d-8cc9-67755e589a03
 <summary><strong>Developer &amp; Build Details</strong></summary>
 
 ### Prerequisites
-- **SPT 4.1.6+** (server + client)
+- **SPT 5.0+** (server + client; builds standalone via `nuget.config` / SP-Tushonka NuGet feed without needing a local game install)
 - **.NET 10 SDK** (for `Server`, `Client`, and `Tests`)
 - **Go 1.25+** (for `ebifetch-ui`)
 
@@ -84,8 +86,9 @@ https://github.com/user-attachments/assets/c7509a5d-70f6-431d-8cc9-67755e589a03
 ```text
 SPT-EbiFetch/
 ├── EbiFetch.sln              # C# solution (Server, Client, Server Tests, Client Tests)
-├── Server/                   # EbiFetch.Server (.NET 10, SPT 4.1.6+ + :6969 SIC Blazor UI + tools/)
-├── Client/                   # EbiFetch.Client (netstandard2.1 BepInEx plugin)
+├── nuget.config              # SP-Tushonka + NuGet.org package source mapping
+├── Server/                   # EbiFetch.Server (.NET 10, SPT 5.0+ + :6969 SIC Blazor UI + tools/)
+├── Client/                   # EbiFetch.Client (.NET 10, BepInEx 6 IL2CPP plugin)
 ├── Tests/                    # Server & Client (Tests/Client/) xUnit suites
 ├── ebifetch-ui/              # Standalone Pure-Go pre-flight web helper + SPT updater
 └── SPEC.md                   # Functional specification

@@ -79,6 +79,23 @@ func TestDetectLocalSPT_ReadsPEVersions(t *testing.T) {
 	if got.EftBuild != "40743" {
 		t.Fatalf("expected EFT build 40743, got %q", got.EftBuild)
 	}
+
+	// SPT 5.0 layout uses BepInEx/plugins/sptushonka/SPTushonka.Core.dll
+	root5 := t.TempDir()
+	core5 := filepath.Join(root5, "BepInEx", "plugins", "sptushonka", "SPTushonka.Core.dll")
+	if err := os.MkdirAll(filepath.Dir(core5), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(core5, buildSyntheticPEWithVersion(5, 0, 0, 0), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root5, "EscapeFromTarkov.exe"), buildSyntheticPEWithVersion(1, 3, 5, 48982), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got5 := DetectLocalSPT(root5)
+	if got5.Version != "5.0.0" || got5.EftBuild != "48982" {
+		t.Fatalf("expected 5.0.0/48982, got %q/%q", got5.Version, got5.EftBuild)
+	}
 }
 
 func TestEvaluateSptUpdate_Matrix(t *testing.T) {
@@ -115,6 +132,21 @@ func TestEvaluateSptUpdate_Matrix(t *testing.T) {
 			name:   "downgrade blocked",
 			local:  LocalSptInfo{Version: "4.1.8", EftBuild: "40743"},
 			health: &ServerHealthResponse{SptVersion: "4.1.7", SptRelease: validRel},
+		},
+		{
+			name:   "major version upgrade blocked",
+			local:  LocalSptInfo{Version: "4.1.7", EftBuild: "48982"},
+			health: &ServerHealthResponse{
+				SptVersion: "5.0.0",
+				SptRelease: &SptReleaseMetadata{
+					Version:     "5.0.0",
+					EftBuild:    "48982",
+					FileName:    "SPT-5.0.0-48982-6f2bddd.7z",
+					DownloadUrl: "https://github.com/SP-Tushonka/build/releases/download/5.0.0/SPT-5.0.0-48982-6f2bddd.7z",
+					Size:        165529399,
+					Sha256:      validSha,
+				},
+			},
 		},
 		{
 			name:   "EFT build mismatch blocked",

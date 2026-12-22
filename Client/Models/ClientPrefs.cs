@@ -1,5 +1,5 @@
 using System.Collections.Generic;
-using Newtonsoft.Json;
+using System.Text.Json.Serialization;
 
 namespace PFAFFO.EbiFetch.Models;
 
@@ -9,20 +9,19 @@ namespace PFAFFO.EbiFetch.Models;
 /// </summary>
 public sealed class ClientPrefs
 {
-    [JsonProperty("serverUrl")]
+    [JsonPropertyName("serverUrl")]
     public string ServerUrl { get; set; } = string.Empty;
 
-    [JsonProperty("profileId")]
+    [JsonPropertyName("profileId")]
     public string ProfileId { get; set; } = string.Empty;
 
-    [JsonProperty("uploadLogs")]
+    [JsonPropertyName("uploadLogs")]
     public bool UploadLogs { get; set; }
 
-    [JsonProperty("uploadToken", DefaultValueHandling = DefaultValueHandling.Ignore)]
+    [JsonPropertyName("uploadToken")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string UploadToken { get; set; } = string.Empty;
 
-    public bool ShouldSerializeUploadToken() => !string.IsNullOrEmpty(UploadToken);
-
-    [JsonProperty("enabledOptionalMods")]
+    [JsonPropertyName("enabledOptionalMods")]
     public List<string> EnabledOptionalMods { get; set; } = new List<string>();
 }

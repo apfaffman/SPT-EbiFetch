@@ -1,82 +1,82 @@
 using System.Collections.Generic;
-using Newtonsoft.Json;
+using System.Text.Json.Serialization;
 
 namespace PFAFFO.EbiFetch.Models;
 
 public sealed class ManifestDto
 {
-    [JsonProperty("schemaVersion")]
+    [JsonPropertyName("schemaVersion")]
     public int SchemaVersion { get; set; } = 1;
 
-    [JsonProperty("updatedAt")]
+    [JsonPropertyName("updatedAt")]
     public string? UpdatedAt { get; set; }
 
-    [JsonProperty("strictPruning")]
+    [JsonPropertyName("strictPruning")]
     public bool StrictPruning { get; set; }
 
-    [JsonProperty("syncServerModsToClients")]
+    [JsonPropertyName("syncServerModsToClients")]
     public bool SyncServerModsToClients { get; set; }
 
-    [JsonProperty("clientHelpers")]
+    [JsonPropertyName("clientHelpers")]
     public List<ClientHelperDto>? ClientHelpers { get; set; }
 
-    [JsonProperty("mods")]
+    [JsonPropertyName("mods")]
     public Dictionary<string, ManifestModDto> Mods { get; set; } = new Dictionary<string, ManifestModDto>();
 }
 
 public sealed class ClientHelperDto
 {
-    [JsonProperty("relativePath")]
+    [JsonPropertyName("relativePath")]
     public string RelativePath { get; set; } = string.Empty;
 
-    [JsonProperty("sha256")]
+    [JsonPropertyName("sha256")]
     public string Sha256 { get; set; } = string.Empty;
 
-    [JsonProperty("size")]
+    [JsonPropertyName("size")]
     public long Size { get; set; }
 }
 
 public sealed class ManifestModDto
 {
-    [JsonProperty("name")]
+    [JsonPropertyName("name")]
     public string Name { get; set; } = string.Empty;
 
-    [JsonProperty("tier")]
+    [JsonPropertyName("tier")]
     public string Tier { get; set; } = "enforced";
 
-    [JsonProperty("syncToHeadless")]
+    [JsonPropertyName("syncToHeadless")]
     public bool SyncToHeadless { get; set; }
 
-    [JsonProperty("version")]
+    [JsonPropertyName("version")]
     public string Version { get; set; } = string.Empty;
 
-    [JsonProperty("forgeId")]
+    [JsonPropertyName("forgeId")]
     public int? ForgeId { get; set; }
 
-    [JsonProperty("forgeUrl")]
+    [JsonPropertyName("forgeUrl")]
     public string? ForgeUrl { get; set; }
 
-    [JsonProperty("description")]
+    [JsonPropertyName("description")]
     public string Description { get; set; } = string.Empty;
 
-    [JsonProperty("configPolicy")]
+    [JsonPropertyName("configPolicy")]
     public string ConfigPolicy { get; set; } = "seed_if_missing";
 
-    [JsonProperty("files")]
+    [JsonPropertyName("files")]
     public List<ManifestFileDto> Files { get; set; } = new List<ManifestFileDto>();
 }
 
 public sealed class ManifestFileDto
 {
-    [JsonProperty("relativePath")]
+    [JsonPropertyName("relativePath")]
     public string RelativePath { get; set; } = string.Empty;
 
-    [JsonProperty("sha256")]
+    [JsonPropertyName("sha256")]
     public string Sha256 { get; set; } = string.Empty;
 
-    [JsonProperty("size")]
+    [JsonPropertyName("size")]
     public long Size { get; set; }
 
-    [JsonProperty("side")]
+    [JsonPropertyName("side")]
     public string Side { get; set; } = string.Empty;
 }

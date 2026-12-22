@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <OutputType>Library</OutputType>
-    <Version>1.3.3</Version>
+    <Version>2.0.0-rc1</Version>
     <NoDefaultLaunchSettingsFile>true</NoDefaultLaunchSettingsFile>
     <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
@@ -23,23 +23,23 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="SPTushonka.Common" Version="4.1.6">
+    <PackageReference Include="SPTushonka.Common" Version="5.0.0">
       <PrivateAssets>all</PrivateAssets>
       <ExcludeAssets>runtime</ExcludeAssets>
     </PackageReference>
-    <PackageReference Include="SPTushonka.DI" Version="4.1.6">
+    <PackageReference Include="SPTushonka.DI" Version="5.0.0">
       <PrivateAssets>all</PrivateAssets>
       <ExcludeAssets>runtime</ExcludeAssets>
     </PackageReference>
-    <PackageReference Include="SPTushonka.Server.Core" Version="4.1.6">
+    <PackageReference Include="SPTushonka.Server.Core" Version="5.0.0">
       <PrivateAssets>all</PrivateAssets>
       <ExcludeAssets>runtime</ExcludeAssets>
     </PackageReference>
-    <PackageReference Include="SPTushonka.Server.Web" Version="4.1.6">
+    <PackageReference Include="SPTushonka.Server.Web" Version="5.0.0">
       <PrivateAssets>all</PrivateAssets>
       <ExcludeAssets>runtime</ExcludeAssets>
     </PackageReference>
-    <PackageReference Include="MudBlazor" Version="9.7.0">
+    <PackageReference Include="MudBlazor" Version="9.11.0">
       <PrivateAssets>all</PrivateAssets>
       <ExcludeAssets>runtime</ExcludeAssets>
     </PackageReference>
@@ -96,12 +96,12 @@
     <Copy SourceFiles="@(ServerWwwRootFiles)" DestinationFiles="@(ServerWwwRootFiles->'$(ModPackageDir)\wwwroot\%(RecursiveDir)%(Filename)%(Extension)')" Condition="'@(ServerWwwRootFiles)' != ''" />
 
     <MakeDir Directories="$(ModPackageDir)\client" />
-    <Copy SourceFiles="$(ProjectDir)..\Client\bin\$(Configuration)\netstandard2.1\$(AssemblyName).dll" DestinationFolder="$(ModPackageDir)\client" />
+    <Copy SourceFiles="$(ProjectDir)..\Client\bin\$(Configuration)\net10.0\$(AssemblyName).dll" DestinationFolder="$(ModPackageDir)\client" />
     <Copy SourceFiles="$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui.exe" DestinationFolder="$(ModPackageDir)\client" Condition="Exists('$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui.exe')" />
     <Copy SourceFiles="$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui" DestinationFolder="$(ModPackageDir)\client" Condition="Exists('$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui')" />
 
     <MakeDir Directories="$(TempPackageDir)\BepInEx\plugins" />
-    <Copy SourceFiles="$(ProjectDir)..\Client\bin\$(Configuration)\netstandard2.1\$(AssemblyName).dll" DestinationFolder="$(TempPackageDir)\BepInEx\plugins" />
+    <Copy SourceFiles="$(ProjectDir)..\Client\bin\$(Configuration)\net10.0\$(AssemblyName).dll" DestinationFolder="$(TempPackageDir)\BepInEx\plugins" />
     <Copy SourceFiles="$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui.exe" DestinationFolder="$(TempPackageDir)" Condition="Exists('$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui.exe')" />
     <Copy SourceFiles="$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui" DestinationFolder="$(TempPackageDir)" Condition="Exists('$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui')" />
     <ZipDirectory SourceDirectory="$(TempPackageDir)" DestinationFile="$(ProjectDir)..\$(ZipFileName)" Overwrite="true" />
