@@ -2,6 +2,8 @@
 
 EbiFetch is a mod manager and client sync suite for **SPT 4.1.6+ / Fika**. Admins install, update, and organize mods from the built-in `:6969` SPT web interface, and players automatically stay in sync with zero manual file juggling.
 
+https://github.com/user-attachments/assets/c7509a5d-70f6-431d-8cc9-67755e589a03
+
 ## Features
 
 ### Server (`SPT_Runtime/user/mods/EbiFetch`)
