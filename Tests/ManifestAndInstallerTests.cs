@@ -495,6 +495,50 @@ public sealed class ManifestAndInstallerTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "BulkC", "c.dll")));
     }
 
+    [Fact]
+    public async Task FindMissingFilesOnDisk_DetectsDeletedTrackedFiles()
+    {
+        await _store.LoadAsync();
+
+        string zip = CreateZip("integrity.zip", new Dictionary<string, string>
+        {
+            ["BepInEx/plugins/Integrity/Mod.dll"] = "dll",
+            ["BepInEx/config/Integrity.cfg"] = "cfg"
+        });
+        await _installer.InstallOrUpdateFromArchiveAsync(zip, new ModInstallRequest
+        {
+            ModId = "999",
+            Name = "Integrity Mod",
+            Tier = ModTiers.Enforced,
+            Version = "1.0.0"
+        });
+
+        Assert.Empty(_installer.FindMissingFilesOnDisk(_store.GetSnapshot()));
+
+        // Delete one tracked file on disk
+        string dllPath = Path.Combine(_tempRoot, "BepInEx", "plugins", "Integrity", "Mod.dll");
+        File.Delete(dllPath);
+
+        var missing = _installer.FindMissingFilesOnDisk(_store.GetSnapshot());
+        Assert.True(missing.ContainsKey("999"));
+        Assert.Single(missing["999"]);
+        Assert.Contains("BepInEx/plugins/Integrity/Mod.dll", missing["999"]);
+
+        // Reinstall with PreserveExistingConfigs restores missing DLL and keeps config intact
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "BepInEx", "config", "Integrity.cfg"), "user-edited");
+        var repaired = await _installer.InstallOrUpdateFromArchiveAsync(zip, new ModInstallRequest
+        {
+            ModId = "999",
+            Name = "Integrity Mod",
+            Tier = ModTiers.Enforced,
+            Version = "1.0.0",
+            PreserveExistingConfigs = true
+        });
+        Assert.Equal(1, repaired.PreservedConfigCount);
+        Assert.Empty(_installer.FindMissingFilesOnDisk(_store.GetSnapshot()));
+        Assert.Equal("user-edited", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "BepInEx", "config", "Integrity.cfg")));
+    }
+
     private string CreateZip(string fileName, Dictionary<string, string> entries)
     {
         string path = Path.Combine(_tempRoot, fileName);

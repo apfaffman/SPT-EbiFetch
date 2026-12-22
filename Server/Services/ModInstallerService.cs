@@ -135,6 +135,46 @@ public sealed partial class ModInstallerService(
         SweepDirectory(paths.PendingDeleteRoot, "pending-delete");
     }
 
+    /// <summary>
+    /// Scans all tracked files in manifest.json and returns any relative paths that no longer exist on server disk,
+    /// grouped by modId. Uses lightweight File.Exists checks without hashing.
+    /// </summary>
+    public Dictionary<string, HashSet<string>> FindMissingFilesOnDisk(ManifestDocument manifest)
+    {
+        var missing = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (modId, mod) in manifest.Mods)
+        {
+            HashSet<string>? modMissing = null;
+            foreach (var file in mod.Files)
+            {
+                string fullPath;
+                try
+                {
+                    fullPath = paths.ResolveSafeFullPath(file.RelativePath);
+                }
+                catch
+                {
+                    modMissing ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    modMissing.Add(file.RelativePath);
+                    continue;
+                }
+
+                if (!File.Exists(fullPath))
+                {
+                    modMissing ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    modMissing.Add(file.RelativePath);
+                }
+            }
+
+            if (modMissing is { Count: > 0 })
+            {
+                missing[modId] = modMissing;
+            }
+        }
+
+        return missing;
+    }
+
     public async Task<ModInstallResult> InstallOrUpdateFromArchiveAsync(
         string archivePath,
         ModInstallRequest request,
