@@ -968,3 +968,84 @@ func TestSyncEngine_FailedRemovalRetainsEntryInLedger(t *testing.T) {
 		t.Fatalf("expected undeletable file to remain in ledger, got %v", ledger.ManagedFiles)
 	}
 }
+
+func TestSyncEngine_BacksUpRemovedFiles_SendsProfileCookie_AndProtectsSpt5Prepatcher(t *testing.T) {
+	sptRoot := t.TempDir()
+	prepatch5 := filepath.Join(sptRoot, "BepInEx", "patchers", "sptushonka-prepatch.dll")
+	if err := os.MkdirAll(filepath.Dir(prepatch5), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prepatch5, []byte("spt5-prepatch"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	unmanaged := filepath.Join(sptRoot, "BepInEx", "plugins", "OldMod", "OldMod.dll")
+	if err := os.MkdirAll(filepath.Dir(unmanaged), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unmanaged, []byte("old-mod-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-seed 5 older backup directories to verify rolling 5-run cap
+	store := NewStateStore(sptRoot)
+	backupsRoot := filepath.Join(store.configDir, backupsDirName)
+	for i := 1; i <= 5; i++ {
+		if err := os.MkdirAll(filepath.Join(backupsRoot, "20250101-00000"+string(rune('0'+i))+"-000"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var gotCookie string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if c, err := r.Cookie("PHPSESSID"); err == nil {
+			gotCookie = c.Value
+		} else {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(ManifestDocument{SchemaVersion: 1, StrictPruning: true, Mods: map[string]ManifestMod{}})
+	}))
+	defer ts.Close()
+
+	engine := NewSyncEngine(sptRoot, store, ts.Client())
+
+	// Missing profile ID -> 401
+	if _, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL}, nil); err == nil {
+		t.Fatalf("expected error when server returns 401")
+	}
+
+	// Valid profile ID -> succeeds, backs up removed file, keeps sptushonka-prepatch.dll, prunes to 5 backup runs
+	res, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL, ProfileId: "670000000000000000000001"}, nil)
+	if err != nil {
+		t.Fatalf("sync with profile cookie: %v", err)
+	}
+	if gotCookie != "670000000000000000000001" {
+		t.Fatalf("expected PHPSESSID cookie, got %q", gotCookie)
+	}
+	if res.Removed != 1 {
+		t.Fatalf("expected Removed=1, got %+v", res)
+	}
+	if _, err := os.Stat(prepatch5); err != nil {
+		t.Fatalf("sptushonka-prepatch.dll must be protected: %v", err)
+	}
+	if _, err := os.Stat(unmanaged); !os.IsNotExist(err) {
+		t.Fatalf("expected unmanaged mod removed")
+	}
+
+	entries, err := os.ReadDir(backupsRoot)
+	if err != nil {
+		t.Fatalf("read backups dir: %v", err)
+	}
+	if len(entries) != 5 {
+		t.Fatalf("expected 5 rolling backup dirs, got %d", len(entries))
+	}
+	newest := filepath.Join(backupsRoot, entries[len(entries)-1].Name(), "BepInEx", "plugins", "OldMod", "OldMod.dll")
+	data, err := os.ReadFile(newest)
+	if err != nil {
+		t.Fatalf("expected backed up file at %s: %v", newest, err)
+	}
+	if string(data) != "old-mod-bytes" {
+		t.Fatalf("unexpected backup content %q", string(data))
+	}
+}

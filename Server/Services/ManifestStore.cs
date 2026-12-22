@@ -59,6 +59,7 @@ public sealed class ManifestStore(
                 StrictPruning = loaded?.StrictPruning ?? false,
                 SyncServerModsToClients = loaded?.SyncServerModsToClients ?? false,
                 AutoSyncClientPlugin = loaded?.AutoSyncClientPlugin ?? true,
+                RequireProfileAuthForSync = loaded?.RequireProfileAuthForSync ?? false,
                 ClientLogUploadsEnabled = loaded?.ClientLogUploadsEnabled ?? false,
                 LogUploadToken = string.IsNullOrWhiteSpace(loaded?.LogUploadToken) ? null : loaded.LogUploadToken.Trim(),
                 DisplayTimeZone = TimeZoneHelper.NormalizeId(loaded?.DisplayTimeZone),
@@ -346,6 +347,23 @@ public sealed class ManifestStore(
         if (prev != enabled)
         {
             activityLog?.Record(ActivityActions.Config, null, "Server Options", $"Auto-sync EbiFetch client plugin {(enabled ? "enabled" : "disabled")}");
+        }
+
+        return updated;
+    }
+
+    public async Task<ManifestDocument> SetRequireProfileAuthForSyncAsync(bool enabled, CancellationToken cancellationToken = default)
+    {
+        bool prev = false;
+        var updated = await UpdateAsync(doc =>
+        {
+            prev = doc.RequireProfileAuthForSync;
+            return doc with { RequireProfileAuthForSync = enabled };
+        }, cancellationToken);
+
+        if (prev != enabled)
+        {
+            activityLog?.Record(ActivityActions.Config, null, "Server Options", $"Profile auth gate for mod sync {(enabled ? "enabled" : "disabled")}");
         }
 
         return updated;

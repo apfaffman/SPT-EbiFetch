@@ -355,6 +355,63 @@ public sealed class LogStoreAndListenerTests : IDisposable
         Assert.Single(reloaded.GetSnapshots());
     }
 
+    [Fact]
+    public async Task SyncEndpoints_RequireProfileCookie_WhenAuthGateEnabled()
+    {
+        string zipPath = Path.Combine(_tempRoot, "auth-mod.zip");
+        using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+        {
+            using var w = new StreamWriter(zip.CreateEntry("BepInEx/plugins/AuthMod/Mod.dll").Open(), new UTF8Encoding(false));
+            w.Write("auth-dll-bytes");
+        }
+
+        await _installer.InstallOrUpdateFromArchiveAsync(zipPath, new ModInstallRequest
+        {
+            ModId = "auth-mod",
+            Name = "Auth Mod",
+            Tier = ModTiers.Enforced,
+            Version = "1.0.0"
+        });
+        await _manifestStore.SetRequireProfileAuthForSyncAsync(true);
+
+        var cfg = new ServerConfigService(new ServerConfig());
+        var logStore = new LogStoreService(_paths, cfg, NullLogger<LogStoreService>.Instance);
+        var listener = new EbiFetchHttpListener(
+            _paths,
+            _manifestStore,
+            logStore,
+            cfg,
+            profileId => profileId == "670000000000000000000001",
+            () => "5.0.0",
+            NullLogger<EbiFetchHttpListener>.Instance);
+
+        // Missing cookie -> 401 on manifest and file download
+        var noCookieManifest = CreateContext("GET", "/ebifetch/api/manifest");
+        await listener.HandleAsync(MongoId.Empty(), noCookieManifest);
+        Assert.Equal(StatusCodes.Status401Unauthorized, noCookieManifest.Response.StatusCode);
+
+        var badCookieFile = CreateContext("GET", "/ebifetch/api/files/BepInEx/plugins/AuthMod/Mod.dll");
+        badCookieFile.Request.Headers["Cookie"] = "PHPSESSID=unknown-profile";
+        await listener.HandleAsync(MongoId.Empty(), badCookieFile);
+        Assert.Equal(StatusCodes.Status401Unauthorized, badCookieFile.Response.StatusCode);
+
+        // Valid PHPSESSID cookie -> 200 on both manifest and file download
+        var okManifest = CreateContext("GET", "/ebifetch/api/manifest");
+        okManifest.Request.Headers["Cookie"] = "PHPSESSID=670000000000000000000001";
+        await listener.HandleAsync(MongoId.Empty(), okManifest);
+        Assert.Equal(StatusCodes.Status200OK, okManifest.Response.StatusCode);
+
+        var okFile = CreateContext("GET", "/ebifetch/api/files/BepInEx/plugins/AuthMod/Mod.dll");
+        okFile.Request.Headers["Cookie"] = "PHPSESSID=670000000000000000000001";
+        await listener.HandleAsync(MongoId.Empty(), okFile);
+        Assert.Equal(StatusCodes.Status200OK, okFile.Response.StatusCode);
+
+        // Health endpoint stays accessible without cookie
+        var healthCtx = CreateContext("GET", "/ebifetch/api/health");
+        await listener.HandleAsync(MongoId.Empty(), healthCtx);
+        Assert.Equal(StatusCodes.Status200OK, healthCtx.Response.StatusCode);
+    }
+
     private static DefaultHttpContext CreateJsonContext<T>(string method, string path, T payload)
     {
         var ctx = CreateContext(method, path);

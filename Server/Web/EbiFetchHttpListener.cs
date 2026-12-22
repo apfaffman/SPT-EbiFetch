@@ -182,8 +182,39 @@ public sealed class EbiFetchHttpListener : IHttpListener
         await WriteJsonAsync(context, StatusCodes.Status200OK, payload, cancellationToken);
     }
 
+    private bool IsSyncRequestAuthorized(HttpContext context, ManifestDocument manifest)
+    {
+        if (!manifest.RequireProfileAuthForSync)
+        {
+            return true;
+        }
+
+        if (context.Request.Cookies.TryGetValue("PHPSESSID", out string? rawCookie) &&
+            !string.IsNullOrWhiteSpace(rawCookie))
+        {
+            string profileId = rawCookie.Trim();
+            if (_profileExists(profileId))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private async Task HandleManifestAsync(HttpContext context, CancellationToken cancellationToken)
     {
+        var current = _manifestStore.GetSnapshot();
+        if (!IsSyncRequestAuthorized(context, current))
+        {
+            await WriteJsonErrorAsync(
+                context,
+                StatusCodes.Status401Unauthorized,
+                "Server requires a valid SPT profile ID (PHPSESSID cookie) to sync.",
+                cancellationToken);
+            return;
+        }
+
         var manifest = await _manifestStore.RehashModifiedFilesAsync(cancellationToken);
 
         // Never leak the server's secret LogUploadToken on the unauthenticated manifest endpoint.
@@ -231,6 +262,17 @@ public sealed class EbiFetchHttpListener : IHttpListener
         string encodedRelativePath,
         CancellationToken cancellationToken)
     {
+        var snapshot = _manifestStore.GetSnapshot();
+        if (!IsSyncRequestAuthorized(context, snapshot))
+        {
+            await WriteJsonErrorAsync(
+                context,
+                StatusCodes.Status401Unauthorized,
+                "Server requires a valid SPT profile ID (PHPSESSID cookie) to download mod files.",
+                cancellationToken);
+            return;
+        }
+
         string relativePath = Uri.UnescapeDataString(encodedRelativePath).Replace('\\', '/').TrimStart('/');
 
         // Strict allowlist: serve ONLY client-side files tracked in manifest.json
