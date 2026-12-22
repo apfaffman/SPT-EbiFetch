@@ -1069,7 +1069,10 @@ public sealed partial class ModInstallerService(
                 paths.IsProtectedSelfPath(canonical) ||
                 ProtectedEditablePaths.Contains(canonical) ||
                 canonical.StartsWith("BepInEx/plugins/spt/", StringComparison.OrdinalIgnoreCase) ||
-                canonical.Equals("BepInEx/patchers/spt-prepatch.dll", StringComparison.OrdinalIgnoreCase))
+                canonical.StartsWith("BepInEx/plugins/sptushonka/", StringComparison.OrdinalIgnoreCase) ||
+                canonical.Equals("BepInEx/patchers/spt-prepatch.dll", StringComparison.OrdinalIgnoreCase) ||
+                canonical.Equals("BepInEx/patchers/sptushonka-prepatch.dll", StringComparison.OrdinalIgnoreCase) ||
+                canonical.StartsWith("BepInEx/config/.ebifetch-backups/", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -1106,6 +1109,8 @@ public sealed partial class ModInstallerService(
 
             if (paths.IsProtectedSelfPath(canonicalDir) ||
                 canonicalDir.Equals("BepInEx/plugins/spt", StringComparison.OrdinalIgnoreCase) ||
+                canonicalDir.Equals("BepInEx/plugins/sptushonka", StringComparison.OrdinalIgnoreCase) ||
+                canonicalDir.Equals("BepInEx/config/.ebifetch-backups", StringComparison.OrdinalIgnoreCase) ||
                 di.Name.Equals("__MACOSX", StringComparison.OrdinalIgnoreCase) ||
                 di.Name.StartsWith(".git", StringComparison.OrdinalIgnoreCase))
             {

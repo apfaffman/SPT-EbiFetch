@@ -25,6 +25,8 @@ const (
 	ebifetchUIVersion = "1.3.4"
 	selfPluginRelPath = "BepInEx/plugins/EbiFetch.dll"
 	oldFileSuffix     = ".ebifetch-old"
+	backupsDirName    = ".ebifetch-backups"
+	maxBackupRuns     = 5
 	maxSyncWorkers    = 4
 )
 
@@ -148,7 +150,17 @@ func DetectHeadless(sptRoot string) bool {
 	return err == nil && !info.IsDir()
 }
 
+func attachProfileCookie(req *http.Request, profileID string) {
+	if trimmed := strings.TrimSpace(profileID); trimmed != "" {
+		req.AddCookie(&http.Cookie{Name: "PHPSESSID", Value: trimmed})
+	}
+}
+
 func (e *SyncEngine) FetchManifest(ctx context.Context, serverURL string) (ManifestDocument, error) {
+	return e.FetchManifestWithProfile(ctx, serverURL, "")
+}
+
+func (e *SyncEngine) FetchManifestWithProfile(ctx context.Context, serverURL, profileID string) (ManifestDocument, error) {
 	base := strings.TrimRight(strings.TrimSpace(serverURL), "/")
 	if base == "" {
 		return ManifestDocument{}, errors.New("serverUrl is empty")
@@ -161,12 +173,16 @@ func (e *SyncEngine) FetchManifest(ctx context.Context, serverURL string) (Manif
 	if err != nil {
 		return ManifestDocument{}, err
 	}
+	attachProfileCookie(req, profileID)
 	resp, err := e.http.Do(req)
 	if err != nil {
 		return ManifestDocument{}, fmt.Errorf("contacting %s: %w", base, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		return ManifestDocument{}, errors.New("server requires a valid SPT Profile ID to sync (enter your Profile ID or launch SPT once)")
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return ManifestDocument{}, fmt.Errorf("server returned HTTP %d for /ebifetch/api/manifest", resp.StatusCode)
 	}
@@ -246,7 +262,7 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 	e.sweepOldFiles()
 
 	emit(SyncEvent{Type: "progress", Phase: "Fetching server manifest..."})
-	manifest, err := e.FetchManifest(ctx, base)
+	manifest, err := e.FetchManifestWithProfile(ctx, base, prefs.ProfileId)
 	if err != nil {
 		return SyncResult{}, err
 	}
@@ -339,7 +355,7 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 				return
 			}
 
-			if err := e.downloadAndVerify(dlCtx, base, j.file, manifest.SyncServerModsToClients); err != nil {
+			if err := e.downloadAndVerify(dlCtx, base, prefs.ProfileId, j.file, manifest.SyncServerModsToClients); err != nil {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err
@@ -399,25 +415,26 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 	}
 	sort.Strings(toRemove)
 
+	var backupRunDir string
 	for _, rel := range toRemove {
 		fullPath, err := e.resolveSafePath(rel, true)
 		if err != nil {
 			continue
 		}
-		if err := os.Remove(fullPath); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			// Windows cannot delete a DLL loaded by a running process: stage aside to *.ebifetch-old.
-			aside := fmt.Sprintf("%s.%d%s", fullPath, time.Now().UnixNano(), oldFileSuffix)
-			if errAside := os.Rename(fullPath, aside); errAside != nil {
-				// Keep the file in the ledger so a future sync retries cleanup instead of orphaning it.
-				nextManaged[strings.ToLower(rel)] = rel
-				continue
-			}
+		removed, failed := e.backupAndRemoveFile(rel, fullPath, &backupRunDir)
+		if failed {
+			// Keep the file in the ledger so a future sync retries cleanup instead of orphaning it.
+			nextManaged[strings.ToLower(rel)] = rel
+			continue
+		}
+		if !removed {
+			continue
 		}
 		result.Removed++
 		e.pruneEmptyParents(filepath.Dir(fullPath))
+	}
+	if backupRunDir != "" {
+		e.pruneOldBackups()
 	}
 
 	if manifest.StrictPruning {
@@ -439,10 +456,80 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 	}
 
 	if !e.isHeadless && len(manifest.ClientHelpers) > 0 {
-		result.Updated += e.syncExistingHelpers(ctx, base, manifest.ClientHelpers, emit)
+		result.Updated += e.syncExistingHelpers(ctx, base, prefs.ProfileId, manifest.ClientHelpers, emit)
 	}
 
 	return result, nil
+}
+
+func (e *SyncEngine) backupAndRemoveFile(relPath, fullPath string, backupRunDir *string) (removed bool, failed bool) {
+	if _, err := os.Stat(fullPath); errors.Is(err, os.ErrNotExist) {
+		return false, false
+	}
+
+	if *backupRunDir == "" {
+		*backupRunDir = filepath.Join(e.store.configDir, backupsDirName, time.Now().UTC().Format("20060102-150405.000"))
+	}
+	backupPath := filepath.Join(*backupRunDir, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(backupPath), 0o755); err == nil {
+		if err := os.Rename(fullPath, backupPath); err == nil {
+			return true, false
+		}
+		// Cross-device or locked file fallback: best-effort copy to backup before deleting/staging aside.
+		_ = copyFileBestEffort(fullPath, backupPath)
+	}
+
+	if err := os.Remove(fullPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false
+		}
+		// Windows cannot delete a DLL loaded by a running process: stage aside to *.ebifetch-old.
+		aside := fmt.Sprintf("%s.%d%s", fullPath, time.Now().UnixNano(), oldFileSuffix)
+		if errAside := os.Rename(fullPath, aside); errAside != nil {
+			return false, true
+		}
+	}
+	return true, false
+}
+
+func copyFileBestEffort(srcPath, dstPath string) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(dst, src)
+	closeErr := dst.Close()
+	if copyErr != nil {
+		_ = os.Remove(dstPath)
+		return copyErr
+	}
+	return closeErr
+}
+
+func (e *SyncEngine) pruneOldBackups() {
+	root := filepath.Join(e.store.configDir, backupsDirName)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	var dirs []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			dirs = append(dirs, entry.Name())
+		}
+	}
+	if len(dirs) <= maxBackupRuns {
+		return
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(dirs)))
+	for _, old := range dirs[maxBackupRuns:] {
+		_ = os.RemoveAll(filepath.Join(root, old))
+	}
 }
 
 func isAllowedHelperFileName(name string) bool {
@@ -451,7 +538,7 @@ func isAllowedHelperFileName(name string) bool {
 
 // syncExistingHelpers updates ebifetch-ui / ebifetch-ui.exe in sptRoot ONLY if that exact binary
 // already exists locally and its SHA-256 differs from the server's bundled copy.
-func (e *SyncEngine) syncExistingHelpers(ctx context.Context, baseURL string, helpers []ClientHelperFile, emit func(SyncEvent)) int {
+func (e *SyncEngine) syncExistingHelpers(ctx context.Context, baseURL, profileID string, helpers []ClientHelperFile, emit func(SyncEvent)) int {
 	updated := 0
 	for _, helper := range helpers {
 		name := normalizeRelPath(helper.RelativePath)
@@ -471,20 +558,21 @@ func (e *SyncEngine) syncExistingHelpers(ctx context.Context, baseURL string, he
 		}
 
 		emit(SyncEvent{Type: "progress", Phase: "Updating " + name + "...", File: name})
-		if err := e.downloadAndSwapHelper(ctx, baseURL, name, destPath, expectedSha); err == nil {
+		if err := e.downloadAndSwapHelper(ctx, baseURL, profileID, name, destPath, expectedSha); err == nil {
 			updated++
 		}
 	}
 	return updated
 }
 
-func (e *SyncEngine) downloadAndSwapHelper(ctx context.Context, baseURL, name, destPath, expectedSha string) error {
+func (e *SyncEngine) downloadAndSwapHelper(ctx context.Context, baseURL, profileID, name, destPath, expectedSha string) error {
 	fileURL := baseURL + "/ebifetch/api/files/" + url.PathEscape(name)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Accept-Encoding", "gzip")
+	attachProfileCookie(req, profileID)
 
 	resp, err := e.http.Do(req)
 	if err != nil {
@@ -630,7 +718,7 @@ func (e *SyncEngine) ReportStatus(ctx context.Context, prefs ClientPrefs, res *S
 	return nil
 }
 
-func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL string, file DesiredFile, allowServerMods bool) error {
+func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL, profileID string, file DesiredFile, allowServerMods bool) error {
 	destPath, err := e.resolveSafePath(file.RelativePath, allowServerMods)
 	if err != nil {
 		return err
@@ -650,6 +738,7 @@ func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL string, file
 		return err
 	}
 	req.Header.Set("Accept-Encoding", "gzip")
+	attachProfileCookie(req, profileID)
 
 	resp, err := e.http.Do(req)
 	if err != nil {
@@ -915,6 +1004,7 @@ func isProtectedStrictPath(norm string, isHeadless bool) bool {
 	return lower == strings.ToLower(selfPluginRelPath) ||
 		strings.HasPrefix(lower, "bepinex/plugins/spt/") ||
 		lower == "bepinex/patchers/spt-prepatch.dll" ||
+		lower == "bepinex/patchers/sptushonka-prepatch.dll" ||
 		strings.HasPrefix(lower, "bepinex/plugins/fika/fika.headless") ||
 		strings.HasPrefix(lower, "bepinex/plugins/fika/license-headless") ||
 		(isHeadless && strings.HasPrefix(lower, "bepinex/plugins/fika/fika.core")) ||

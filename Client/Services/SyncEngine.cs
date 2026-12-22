@@ -92,6 +92,8 @@ public sealed class SyncEngine : IDisposable
     private const string OldFileSuffix = ".ebifetch-old";
     private const string PartFileSuffix = ".ebifetch.part";
     private const string SelfPluginRelativePath = "BepInEx/plugins/EbiFetch.dll";
+    private const string BackupsDirName = ".ebifetch-backups";
+    private const int MaxBackupRuns = 5;
     private const int MaxConcurrency = 4;
 
     private readonly string _sptRoot;
@@ -130,6 +132,7 @@ public sealed class SyncEngine : IDisposable
     {
         var handler = new HttpClientHandler
         {
+            UseCookies = false,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             // SPT servers use a self-signed TLS certificate on :6969 by default.
             ServerCertificateCustomValidationCallback = (_, _, _, _) => true
@@ -178,14 +181,31 @@ public sealed class SyncEngine : IDisposable
 
     private static readonly TimeSpan ManifestFetchTimeout = TimeSpan.FromSeconds(15);
 
-    public async Task<ManifestDto> FetchManifestAsync(string serverUrl, CancellationToken cancellationToken = default)
+    private static void AttachProfileCookie(HttpRequestMessage req, string? profileId)
+    {
+        if (!string.IsNullOrWhiteSpace(profileId))
+        {
+            req.Headers.TryAddWithoutValidation("Cookie", $"PHPSESSID={profileId.Trim()}");
+        }
+    }
+
+    public async Task<ManifestDto> FetchManifestAsync(
+        string serverUrl,
+        CancellationToken cancellationToken = default,
+        string? profileId = null)
     {
         string baseUrl = NormalizeServerUrl(serverUrl);
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(ManifestFetchTimeout);
         try
         {
-            using var resp = await _http.GetAsync($"{baseUrl}/ebifetch/api/manifest", timeoutCts.Token).ConfigureAwait(false);
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/ebifetch/api/manifest");
+            AttachProfileCookie(req, profileId);
+            using var resp = await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
+            if (resp.StatusCode == HttpStatusCode.Unauthorized)
+            {
+                throw new InvalidOperationException("Server requires a valid SPT profile ID (PHPSESSID cookie) to sync.");
+            }
             resp.EnsureSuccessStatusCode();
             string json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
             return JsonConvert.DeserializeObject<ManifestDto>(json) ?? new ManifestDto();
@@ -267,7 +287,7 @@ public sealed class SyncEngine : IDisposable
         SweepOldFiles();
 
         progress?.Report(new SyncProgress { Phase = "Fetching server manifest..." });
-        ManifestDto manifest = await FetchManifestAsync(baseUrl, cancellationToken).ConfigureAwait(false);
+        ManifestDto manifest = await FetchManifestAsync(baseUrl, cancellationToken, prefs.ProfileId).ConfigureAwait(false);
 
         var desired = ComputeDesiredFiles(manifest, prefs, headlessMode);
         var prevLedger = _prefsStore.LoadLedger();
@@ -355,7 +375,7 @@ public sealed class SyncEngine : IDisposable
             await sem.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                await DownloadAndVerifyFileAsync(baseUrl, item.File, manifest.SyncServerModsToClients, cancellationToken).ConfigureAwait(false);
+                await DownloadAndVerifyFileAsync(baseUrl, item.File, manifest.SyncServerModsToClients, cancellationToken, prefs.ProfileId).ConfigureAwait(false);
                 lock (dlLock)
                 {
                     nextManaged.Add(item.File.RelativePath);
@@ -386,14 +406,16 @@ public sealed class SyncEngine : IDisposable
 
         await Task.WhenAll(tasks).ConfigureAwait(false);
 
-        // Remove previously managed files (and unmanaged files in strict mode) that are no longer desired.
+        // Remove previously managed files (and unmanaged files in strict mode) that are no longer desired,
+        // moving each removed file into a rolling 5-run backup folder under BepInEx/config/.ebifetch-backups/.
+        string? backupRunDir = null;
         foreach (string rel in toRemove)
         {
             cancellationToken.ThrowIfCancellationRequested();
             string fullPath = ResolveSafeClientPath(rel, allowServerMods: true);
             if (!File.Exists(fullPath)) continue;
 
-            DeleteOrStageOld(fullPath);
+            BackupAndRemoveFile(rel, fullPath, ref backupRunDir);
             PruneEmptyParents(Path.GetDirectoryName(fullPath));
             result.Removed++;
 
@@ -402,6 +424,11 @@ public sealed class SyncEngine : IDisposable
                 result.RestartRequired = true;
                 result.RestartTriggerFiles.Add(rel);
             }
+        }
+
+        if (backupRunDir is not null)
+        {
+            PruneOldBackups();
         }
 
         if (manifest.StrictPruning)
@@ -420,7 +447,7 @@ public sealed class SyncEngine : IDisposable
 
         if (!headlessMode && manifest.ClientHelpers != null && manifest.ClientHelpers.Count > 0)
         {
-            result.Updated += await SyncExistingHelpersAsync(baseUrl, manifest.ClientHelpers, progress, cancellationToken)
+            result.Updated += await SyncExistingHelpersAsync(baseUrl, manifest.ClientHelpers, progress, cancellationToken, prefs.ProfileId)
                 .ConfigureAwait(false);
         }
 
@@ -446,7 +473,8 @@ public sealed class SyncEngine : IDisposable
         string baseUrl,
         IReadOnlyList<ClientHelperDto> helpers,
         IProgress<SyncProgress>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? profileId = null)
     {
         int updated = 0;
         foreach (var helper in helpers)
@@ -479,6 +507,7 @@ public sealed class SyncEngine : IDisposable
             {
                 progress?.Report(new SyncProgress { Phase = $"Updating {name}...", CurrentFile = name });
                 using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/ebifetch/api/files/{Uri.EscapeDataString(name)}");
+                AttachProfileCookie(req, profileId);
                 using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode) continue;
 
@@ -710,6 +739,7 @@ public sealed class SyncEngine : IDisposable
         normPath.Equals(SelfPluginRelativePath, StringComparison.OrdinalIgnoreCase) ||
         normPath.StartsWith("BepInEx/plugins/spt/", StringComparison.OrdinalIgnoreCase) ||
         normPath.Equals("BepInEx/patchers/spt-prepatch.dll", StringComparison.OrdinalIgnoreCase) ||
+        normPath.Equals("BepInEx/patchers/sptushonka-prepatch.dll", StringComparison.OrdinalIgnoreCase) ||
         normPath.StartsWith("BepInEx/plugins/Fika/Fika.Headless", StringComparison.OrdinalIgnoreCase) ||
         normPath.StartsWith("BepInEx/plugins/Fika/LICENSE-HEADLESS", StringComparison.OrdinalIgnoreCase) ||
         (isHeadless && normPath.StartsWith("BepInEx/plugins/Fika/Fika.Core", StringComparison.OrdinalIgnoreCase)) ||
@@ -754,7 +784,8 @@ public sealed class SyncEngine : IDisposable
         string baseUrl,
         DesiredClientFile file,
         bool allowServerMods,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? profileId = null)
     {
         string destPath = ResolveSafeClientPath(file.RelativePath, allowServerMods);
         string destDir = Path.GetDirectoryName(destPath)!;
@@ -766,6 +797,7 @@ public sealed class SyncEngine : IDisposable
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/ebifetch/api/files/{encodedPath}");
+            AttachProfileCookie(req, profileId);
             using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
 
@@ -817,6 +849,56 @@ public sealed class SyncEngine : IDisposable
             }
 
             File.Move(partPath, destPath);
+        }
+    }
+
+    private void BackupAndRemoveFile(string relPath, string fullPath, ref string? backupRunDir)
+    {
+        backupRunDir ??= Path.Combine(
+            _prefsStore.ConfigDir,
+            BackupsDirName,
+            DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff"));
+
+        string backupPath = Path.Combine(backupRunDir, relPath.Replace('/', Path.DirectorySeparatorChar));
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(backupPath)!);
+            if (File.Exists(backupPath)) File.Delete(backupPath);
+            File.Move(fullPath, backupPath);
+            return;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Cross-volume or Windows-locked DLL fallback: best-effort copy to backup, then delete or stage aside.
+            try { File.Copy(fullPath, backupPath, overwrite: true); } catch { /* best effort */ }
+        }
+
+        DeleteOrStageOld(fullPath);
+    }
+
+    private void PruneOldBackups()
+    {
+        string backupsRoot = Path.Combine(_prefsStore.ConfigDir, BackupsDirName);
+        if (!Directory.Exists(backupsRoot))
+        {
+            return;
+        }
+
+        try
+        {
+            var oldDirs = Directory.EnumerateDirectories(backupsRoot)
+                .OrderByDescending(d => Path.GetFileName(d), StringComparer.Ordinal)
+                .Skip(MaxBackupRuns)
+                .ToList();
+
+            foreach (string dir in oldDirs)
+            {
+                try { Directory.Delete(dir, recursive: true); } catch { /* ignore */ }
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup.
         }
     }
 

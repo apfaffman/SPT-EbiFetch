@@ -220,7 +220,7 @@ func (a *AppServer) handleState(w http.ResponseWriter, r *http.Request) {
 		if health, hErr := a.engine.FetchServerHealth(r.Context(), prefs.ServerUrl); hErr == nil {
 			resp.SptUpdate = EvaluateSptUpdate(localSpt, &health, a.engine.sptDownloadPrefix)
 		}
-		manifest, err := a.engine.FetchManifest(r.Context(), prefs.ServerUrl)
+		manifest, err := a.engine.FetchManifestWithProfile(r.Context(), prefs.ServerUrl, prefs.ProfileId)
 		if err != nil {
 			resp.ManifestError = err.Error()
 		} else {

@@ -48,6 +48,7 @@ public sealed record ManifestDocument
     public bool StrictPruning { get; init; }
     public bool SyncServerModsToClients { get; init; }
     public bool AutoSyncClientPlugin { get; init; } = true;
+    public bool RequireProfileAuthForSync { get; init; }
     public bool ClientLogUploadsEnabled { get; init; }
     public string? LogUploadToken { get; init; }
     public string? DisplayTimeZone { get; init; }
@@ -99,6 +100,7 @@ public sealed record ServerConfigExport
     public bool StrictPruning { get; init; }
     public bool SyncServerModsToClients { get; init; }
     public bool? AutoSyncClientPlugin { get; init; }
+    public bool? RequireProfileAuthForSync { get; init; }
     public bool? ClientLogUploadsEnabled { get; init; }
     public string? DisplayTimeZone { get; init; }
     public List<ExportedModEntry> Mods { get; init; } = [];
@@ -110,6 +112,7 @@ public sealed record ServerConfigExport
         StrictPruning = manifest.StrictPruning,
         SyncServerModsToClients = manifest.SyncServerModsToClients,
         AutoSyncClientPlugin = manifest.AutoSyncClientPlugin,
+        RequireProfileAuthForSync = manifest.RequireProfileAuthForSync,
         ClientLogUploadsEnabled = manifest.ClientLogUploadsEnabled,
         DisplayTimeZone = manifest.DisplayTimeZone,
         Mods = manifest.Mods

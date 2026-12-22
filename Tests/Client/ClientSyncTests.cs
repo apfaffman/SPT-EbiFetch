@@ -767,6 +767,55 @@ public sealed class ClientSyncTests : IDisposable
         Assert.Contains(checkEvents, p => p.Completed == 25 && p.Total == 25);
     }
 
+    [Fact]
+    public async Task SyncEngine_BacksUpRemovedFiles_SendsProfileCookie_AndProtectsSpt5Prepatcher()
+    {
+        // Pre-existing SPT 5.0 core prepatcher + unmanaged file
+        string spt5Prepatch = Path.Combine(_tempRoot, "BepInEx", "patchers", "sptushonka-prepatch.dll");
+        await File.WriteAllTextAsync(spt5Prepatch, "spt5-core-prepatch");
+        string unmanaged = Path.Combine(_tempRoot, "BepInEx", "plugins", "OldMod", "OldMod.dll");
+        Directory.CreateDirectory(Path.GetDirectoryName(unmanaged)!);
+        await File.WriteAllTextAsync(unmanaged, "old-mod-bytes");
+
+        // Pre-seed 5 older backup folders so pruning to 5 newest is also verified
+        string backupsRoot = Path.Combine(_configDir, ".ebifetch-backups");
+        for (int i = 1; i <= 5; i++)
+        {
+            Directory.CreateDirectory(Path.Combine(backupsRoot, $"20250101-00000{i}-000"));
+        }
+
+        var manifest = new ManifestDto { SchemaVersion = 1, StrictPruning = true, Mods = new() };
+        var seenCookies = new List<string>();
+        using var http = new HttpClient(new CaptureHandler((req, _) =>
+        {
+            if (req.Headers.TryGetValues("Cookie", out var vals))
+            {
+                seenCookies.AddRange(vals);
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonConvert.SerializeObject(manifest), Encoding.UTF8, "application/json")
+            };
+        }));
+
+        var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+        var res = await engine.SyncAsync(
+            new ClientPrefs { ServerUrl = "https://127.0.0.1:6969", ProfileId = "670000000000000000000001" },
+            isHeadless: false);
+
+        Assert.Contains("PHPSESSID=670000000000000000000001", seenCookies);
+        Assert.Equal(1, res.Removed);
+        Assert.True(File.Exists(spt5Prepatch));
+        Assert.False(File.Exists(unmanaged));
+
+        var backupDirs = Directory.EnumerateDirectories(backupsRoot).OrderBy(d => d, StringComparer.Ordinal).ToList();
+        Assert.Equal(5, backupDirs.Count); // oldest pruned; 5 newest kept
+        Assert.DoesNotContain(backupDirs, d => d.EndsWith("20250101-000001-000", StringComparison.Ordinal));
+        string newestBackupFile = Path.Combine(backupDirs[^1], "BepInEx", "plugins", "OldMod", "OldMod.dll");
+        Assert.True(File.Exists(newestBackupFile));
+        Assert.Equal("old-mod-bytes", await File.ReadAllTextAsync(newestBackupFile));
+    }
+
     private sealed class TestProgress(Action<SyncProgress> onReport) : IProgress<SyncProgress>
     {
         public void Report(SyncProgress value) => onReport(value);

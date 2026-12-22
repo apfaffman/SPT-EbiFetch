@@ -654,7 +654,8 @@ func isAllowedSptArchivePath(norm string) (allowed bool, seedIfMissing bool) {
 	}
 
 	switch lower {
-	case ".doorstop_version", "doorstop_config.ini", "winhttp.dll", "bepinex/patchers/spt-prepatch.dll":
+	case ".doorstop_version", "doorstop_config.ini", "winhttp.dll",
+		"bepinex/patchers/spt-prepatch.dll", "bepinex/patchers/sptushonka-prepatch.dll":
 		return true, false
 	}
 	if strings.HasPrefix(lower, "bepinex/core/") || strings.HasPrefix(lower, "bepinex/plugins/spt/") {

@@ -2361,6 +2361,20 @@
                                         On by default. Serves the bundled <code>EbiFetch.dll</code> client plugin automatically to players and
                                         headless hosts so friends only need <code>ebifetch-ui</code> to bootstrap everything and stay up to date.
                                     </MudText>
+
+                                    <MudDivider Class="my-2" />
+
+                                    <MudSwitch T="bool"
+                                               Value="@_manifest.RequireProfileAuthForSync"
+                                               ValueChanged="ToggleRequireProfileAuthForSyncAsync"
+                                               Color="Color.Warning"
+                                               Disabled="@_isBusy"
+                                               Label="Require Valid SPT Profile ID to Sync (PHPSESSID cookie)" />
+                                    <MudText Typo="Typo.body2" Color="Color.Secondary">
+                                        Off by default. When enabled, <code>/ebifetch/api/manifest</code> and <code>/ebifetch/api/files/*</code>
+                                        require a valid SPT profile ID in the <code>PHPSESSID</code> cookie (sent automatically by
+                                        <code>EbiFetch.dll</code> and <code>ebifetch-ui</code> once a profile exists).
+                                    </MudText>
                                 </MudStack>
                             </MudCardContent>
                         </MudCard>
@@ -3350,6 +3364,19 @@
                 enabled
                     ? "Auto-sync of EbiFetch client plugin enabled."
                     : "Auto-sync of EbiFetch client plugin disabled.",
+                Severity.Success);
+        });
+    }
+
+    private async Task ToggleRequireProfileAuthForSyncAsync(bool enabled)
+    {
+        await RunBusyAsync("Updating sync options...", async () =>
+        {
+            _manifest = await ManifestStore.SetRequireProfileAuthForSyncAsync(enabled);
+            Notify(
+                enabled
+                    ? "Sync endpoints now require a valid SPT profile ID (PHPSESSID cookie)."
+                    : "Sync endpoints are open (no profile cookie required).",
                 Severity.Success);
         });
     }
@@ -4909,6 +4936,10 @@
                 if (snapshotToImport.AutoSyncClientPlugin.HasValue)
                 {
                     _manifest = await ManifestStore.SetAutoSyncClientPluginAsync(snapshotToImport.AutoSyncClientPlugin.Value, ct);
+                }
+                if (snapshotToImport.RequireProfileAuthForSync.HasValue)
+                {
+                    _manifest = await ManifestStore.SetRequireProfileAuthForSyncAsync(snapshotToImport.RequireProfileAuthForSync.Value, ct);
                 }
                 if (snapshotToImport.ClientLogUploadsEnabled.HasValue)
                 {
