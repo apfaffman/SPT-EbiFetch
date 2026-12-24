@@ -56,7 +56,7 @@ public sealed class ManifestStore(
             {
                 SchemaVersion = loaded?.SchemaVersion is > 0 ? loaded.SchemaVersion : 1,
                 UpdatedAt = loaded?.UpdatedAt ?? DateTimeOffset.UtcNow,
-                StrictPruning = loaded?.StrictPruning ?? true,
+                StrictPruning = loaded?.StrictPruning ?? false,
                 SyncServerModsToClients = loaded?.SyncServerModsToClients ?? false,
                 AutoSyncClientPlugin = loaded?.AutoSyncClientPlugin ?? true,
                 RequireProfileAuthForSync = loaded?.RequireProfileAuthForSync ?? false,

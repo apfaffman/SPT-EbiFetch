@@ -160,6 +160,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
         // Switching from enforced -> optional clears SyncToHeadless automatically.
         await _store.SetModTierAsync("hud-tweaks", ModTiers.Optional);
         await _store.SetConfigPolicyAsync("hud-tweaks", ConfigPolicies.Overwrite);
+        Assert.False(_store.GetSnapshot().StrictPruning);
         await _store.SetStrictPruningAsync(true);
         await _store.SetSyncServerModsToClientsAsync(true);
 
