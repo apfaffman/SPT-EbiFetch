@@ -18,7 +18,7 @@ using UnityEngine;
 
 namespace PFAFFO.EbiFetch;
 
-[BepInPlugin("com.pfaffo.ebifetch", "EbiFetch", "2.0.0-rc1")]
+[BepInPlugin("com.pfaffo.ebifetch", "EbiFetch", "2.0.0")]
 public sealed class Plugin : BasePlugin
 {
     private const string OptionalModsCategory = "EbiFetch - Optional Mods";
@@ -30,7 +30,7 @@ public sealed class Plugin : BasePlugin
     private SyncEngine _syncEngine = null!;
     private SyncOverlay _overlay = null!;
     private CancellationTokenSource _cts = null!;
-    private string _pluginVersion = "2.0.0-rc1";
+    private string _pluginVersion = "2.0.0";
 
     private ConfigEntry<bool> _uploadLogsEntry = null!;
     private ConfigEntry<string> _uploadTokenEntry = null!;
@@ -43,7 +43,7 @@ public sealed class Plugin : BasePlugin
     {
         Instance = this;
         LogSource = Log;
-        _pluginVersion = MetadataHelper.GetMetadata(this)?.Version?.ToString() ?? "2.0.0-rc1";
+        _pluginVersion = MetadataHelper.GetMetadata(this)?.Version?.ToString() ?? "2.0.0";
         _cts = new CancellationTokenSource();
         _overlay = new SyncOverlay();
         _prefsStore = new PrefsStore(BepInEx.Paths.ConfigPath);

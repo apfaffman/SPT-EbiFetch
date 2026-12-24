@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	ebifetchUIVersion = "2.0.0-rc1"
+	ebifetchUIVersion = "2.0.0"
 	selfPluginRelPath = "BepInEx/plugins/EbiFetch.dll"
 	oldFileSuffix     = ".ebifetch-old"
 	backupsDirName    = ".ebifetch-backups"

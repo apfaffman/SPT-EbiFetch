@@ -9,7 +9,7 @@ public sealed record ModMetadata : IModMetadata, IModBlazorMetadata
     public string Name { get; init; } = "EbiFetch";
     public string Author { get; init; } = "PFAFFO";
     public List<string>? Contributors { get; init; }
-    public SemanticVersioning.Version Version { get; init; } = new("2.0.0-rc1");
+    public SemanticVersioning.Version Version { get; init; } = new("2.0.0");
     public SemanticVersioning.Range SptVersion { get; init; } = new("~5.0.0");
     public bool HasPrepatcher { get; init; } = false;
     public List<string>? Incompatibilities { get; init; }

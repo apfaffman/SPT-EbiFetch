@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <OutputType>Library</OutputType>
-    <Version>2.0.0-rc1</Version>
+    <Version>2.0.0</Version>
     <NoDefaultLaunchSettingsFile>true</NoDefaultLaunchSettingsFile>
     <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
