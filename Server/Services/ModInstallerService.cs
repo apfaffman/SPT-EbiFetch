@@ -21,7 +21,32 @@ public sealed record ModInstallRequest
     public string Description { get; init; } = string.Empty;
     public string ConfigPolicy { get; init; } = ConfigPolicies.SeedIfMissing;
     public bool PreserveExistingConfigs { get; init; }
+    public bool IgnoreUntrackedFiles { get; init; }
     public IReadOnlyList<string> ReplaceConflictingModIds { get; init; } = [];
+}
+
+public sealed class ArchiveUntrackedFilesException : InvalidOperationException
+{
+    public IReadOnlyList<string> UntrackedFiles { get; }
+    public int InstallableFileCount { get; }
+
+    public ArchiveUntrackedFilesException(IReadOnlyList<string> untrackedFiles, int installableFileCount)
+        : base(FormatMessage(untrackedFiles, installableFileCount))
+    {
+        UntrackedFiles = untrackedFiles;
+        InstallableFileCount = installableFileCount;
+    }
+
+    private static string FormatMessage(IReadOnlyList<string> untrackedFiles, int installableFileCount)
+    {
+        string preview = string.Join(", ", untrackedFiles.Take(3));
+        if (untrackedFiles.Count > 3)
+        {
+            preview += $" (+{untrackedFiles.Count - 3} more)";
+        }
+
+        return $"Archive contains {untrackedFiles.Count} file(s) outside tracked roots ({preview}) alongside {installableFileCount} installable file(s).";
+    }
 }
 
 public sealed record ModOwnershipConflict(
@@ -199,9 +224,17 @@ public sealed partial class ModInstallerService(
             string? refusal = ArchiveNormalizer.BuildPlan(
                 entries,
                 p => paths.IsProtectedSelfPath(p) || ProtectedEditablePaths.Contains(p),
-                out var built);
+                request.IgnoreUntrackedFiles,
+                out var built,
+                out var untrackedFiles,
+                out int installableCount);
             if (refusal is not null || built is null)
             {
+                if (!request.IgnoreUntrackedFiles && untrackedFiles.Count > 0 && installableCount > 0)
+                {
+                    throw new ArchiveUntrackedFilesException(untrackedFiles, installableCount);
+                }
+
                 throw new InvalidDataException(refusal ?? "Archive validation failed.");
             }
             return built;

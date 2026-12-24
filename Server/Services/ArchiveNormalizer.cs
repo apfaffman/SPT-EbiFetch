@@ -328,9 +328,20 @@ public static partial class ArchiveNormalizer
     public static string? BuildPlan(
         IReadOnlyList<ArchiveRawEntry> entries,
         Func<string, bool> isProtectedPath,
-        out NormalizedArchivePlan? plan)
+        out NormalizedArchivePlan? plan) =>
+        BuildPlan(entries, isProtectedPath, ignoreUntrackedFiles: false, out plan, out _, out _);
+
+    public static string? BuildPlan(
+        IReadOnlyList<ArchiveRawEntry> entries,
+        Func<string, bool> isProtectedPath,
+        bool ignoreUntrackedFiles,
+        out NormalizedArchivePlan? plan,
+        out IReadOnlyList<string> untrackedFiles,
+        out int installableFileCount)
     {
         plan = null;
+        untrackedFiles = [];
+        installableFileCount = 0;
         if (entries.Count == 0)
         {
             return "Archive is empty.";
@@ -343,6 +354,7 @@ public static partial class ArchiveNormalizer
 
         var files = new List<NormalizedArchiveFile>();
         var discarded = new List<string>();
+        var untracked = new List<string>();
         var seenDestinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long totalUnpacked = 0;
 
@@ -389,7 +401,8 @@ public static partial class ArchiveNormalizer
 
             if (!TryNormalizeTrackedPath(cleaned, out string canonical, out string side))
             {
-                return $"Entry '{entry.RawPath}' is outside tracked roots (SPT_Runtime/user/mods, BepInEx/plugins, BepInEx/config, BepInEx/patchers, EscapeFromTarkov_Data).";
+                untracked.Add(cleaned);
+                continue;
             }
 
             if (isProtectedPath(canonical))
@@ -405,9 +418,26 @@ public static partial class ArchiveNormalizer
             files.Add(new NormalizedArchiveFile(entry.RawPath, canonical, side));
         }
 
+        installableFileCount = files.Count;
         if (files.Count == 0)
         {
+            if (untracked.Count > 0)
+            {
+                return $"Entry '{untracked[0]}' is outside tracked roots (SPT_Runtime/user/mods, BepInEx/plugins, BepInEx/config, BepInEx/patchers, EscapeFromTarkov_Data).";
+            }
+
             return "Archive contains no installable files under tracked mod directories.";
+        }
+
+        if (untracked.Count > 0)
+        {
+            if (!ignoreUntrackedFiles)
+            {
+                untrackedFiles = untracked;
+                return $"Entry '{untracked[0]}' is outside tracked roots (SPT_Runtime/user/mods, BepInEx/plugins, BepInEx/config, BepInEx/patchers, EscapeFromTarkov_Data).";
+            }
+
+            discarded.AddRange(untracked);
         }
 
         plan = new NormalizedArchivePlan(files, discarded);

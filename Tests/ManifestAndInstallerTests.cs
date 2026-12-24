@@ -539,6 +539,41 @@ public sealed class ManifestAndInstallerTests : IDisposable
         Assert.Equal("user-edited", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "BepInEx", "config", "Integrity.cfg")));
     }
 
+    [Fact]
+    public async Task Install_UntrackedArchiveFiles_ThrowsPromptExceptionAndInstallsWhenIgnored()
+    {
+        string zip = CreateZip("ScopeWheelZoom.zip", new()
+        {
+            ["BepInEx/plugins/ScopeWheelZoom/ScopeWheelZoom.dll"] = "zoom-dll-bytes",
+            ["build-info.json"] = "{\"version\":\"1.0.5\"}",
+            ["FORGE-SUBMISSION.md"] = "submission",
+            ["README.md"] = "readme"
+        });
+
+        var baseReq = new ModInstallRequest
+        {
+            ModId = "3703",
+            Name = "Scope Wheel Zoom",
+            Tier = ModTiers.Optional,
+            Version = "1.0.5"
+        };
+
+        // First pass prompts user with the untracked file list
+        var ex = await Assert.ThrowsAsync<ArchiveUntrackedFilesException>(() =>
+            _installer.InstallOrUpdateFromArchiveAsync(zip, baseReq));
+        Assert.Equal(1, ex.InstallableFileCount);
+        Assert.Equal(["build-info.json"], ex.UntrackedFiles);
+        Assert.False(File.Exists(Path.Combine(_tempRoot, "build-info.json")));
+        Assert.False(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "ScopeWheelZoom", "ScopeWheelZoom.dll")));
+
+        // Confirmed retry discards build-info.json and installs only the tracked DLL
+        var result = await _installer.InstallOrUpdateFromArchiveAsync(zip, baseReq with { IgnoreUntrackedFiles = true });
+        Assert.Equal(1, result.AddedOrUpdatedCount);
+        Assert.Equal(3, result.DiscardedClutterCount);
+        Assert.True(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "ScopeWheelZoom", "ScopeWheelZoom.dll")));
+        Assert.False(File.Exists(Path.Combine(_tempRoot, "build-info.json")));
+    }
+
     private string CreateZip(string fileName, Dictionary<string, string> entries)
     {
         string path = Path.Combine(_tempRoot, fileName);

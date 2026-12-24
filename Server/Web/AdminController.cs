@@ -41,6 +41,7 @@ public sealed class AdminController(
         [FromForm] string? forgeUrl,
         [FromForm] string? description,
         [FromForm] string? replaceConflictingModIds,
+        [FromForm] bool ignoreUntrackedFiles,
         CancellationToken cancellationToken)
     {
         if (!IsSameOriginRequest())
@@ -98,6 +99,7 @@ public sealed class AdminController(
                     ForgeUrl = string.IsNullOrWhiteSpace(forgeUrl) ? null : forgeUrl.Trim(),
                     Description = description?.Trim() ?? string.Empty,
                     PreserveExistingConfigs = replaceIds.Count > 0 && resolvedConfigPolicy == ConfigPolicies.SeedIfMissing,
+                    IgnoreUntrackedFiles = ignoreUntrackedFiles,
                     ReplaceConflictingModIds = replaceIds
                 },
                 cancellationToken);
@@ -108,6 +110,15 @@ public sealed class AdminController(
         catch (ModOwnershipConflictException ex)
         {
             return Conflict(new { error = ex.Message, conflicts = ex.Conflicts });
+        }
+        catch (ArchiveUntrackedFilesException ex)
+        {
+            return UnprocessableEntity(new
+            {
+                error = ex.Message,
+                untrackedFiles = ex.UntrackedFiles,
+                installableFileCount = ex.InstallableFileCount
+            });
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidDataException or InvalidOperationException)
         {

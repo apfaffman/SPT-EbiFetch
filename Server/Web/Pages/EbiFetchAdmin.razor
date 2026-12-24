@@ -1183,6 +1183,49 @@
 
                 <MudTabPanel Text="Install Mod" Icon="@Icons.Material.Filled.AddCircle">
                     <MudGrid Spacing="4" Class="pt-4">
+                        @if (_pendingUntracked is not null)
+                        {
+                            <MudItem xs="12">
+                                <MudAlert Severity="Severity.Warning" Variant="Variant.Outlined" Dense="false">
+                                    <MudStack Spacing="2">
+                                        <MudText Typo="Typo.subtitle2">
+                                            Untracked Archive Files — @_pendingUntracked.IncomingName @_pendingUntracked.IncomingVersion
+                                        </MudText>
+                                        <MudText Typo="Typo.body2">
+                                            Found <strong>@_pendingUntracked.UntrackedFiles.Count</strong> file(s) outside tracked sync paths
+                                            (<code>SPT_Runtime/user/mods</code>, <code>BepInEx/plugins</code>, <code>BepInEx/config</code>, <code>BepInEx/patchers</code>, <code>EscapeFromTarkov_Data</code>):
+                                        </MudText>
+                                        <ul style="margin: 0; padding-left: 20px;">
+                                            @foreach (string u in _pendingUntracked.UntrackedFiles.Take(10))
+                                            {
+                                                <li><code>@u</code></li>
+                                            }
+                                            @if (_pendingUntracked.UntrackedFiles.Count > 10)
+                                            {
+                                                <li><MudText Typo="Typo.caption" Color="Color.Secondary">…and @(_pendingUntracked.UntrackedFiles.Count - 10) more</MudText></li>
+                                            }
+                                        </ul>
+                                        <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                            You can discard these untracked files and install the remaining <strong>@_pendingUntracked.InstallableFileCount</strong> valid mod file(s), or cancel the install.
+                                        </MudText>
+                                        <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
+                                            <MudButton Variant="Variant.Filled"
+                                                       Color="Color.Warning"
+                                                       StartIcon="@Icons.Material.Filled.CleaningServices"
+                                                       Disabled="@_isBusy"
+                                                       OnClick="ConfirmDiscardUntrackedAsync">
+                                                Discard Untracked &amp; Install (@_pendingUntracked.InstallableFileCount file(s))
+                                            </MudButton>
+                                            <MudButton Variant="Variant.Text"
+                                                       Disabled="@_isBusy"
+                                                       OnClick="ClearPendingUntracked">
+                                                Cancel
+                                            </MudButton>
+                                        </MudStack>
+                                    </MudStack>
+                                </MudAlert>
+                            </MudItem>
+                        }
                         @if (_pendingConflict is not null)
                         {
                             <MudItem xs="12">
@@ -2787,6 +2830,7 @@
     public void Dispose()
     {
         ClearPendingConflict();
+        ClearPendingUntracked();
         _noticeCts?.Cancel();
         _noticeCts?.Dispose();
         _noticeCts = null;
@@ -2799,11 +2843,22 @@
     }
 
     private PendingConflictInstall? _pendingConflict;
+    private PendingUntrackedInstall? _pendingUntracked;
 
     private void ClearPendingConflict()
     {
         var pending = _pendingConflict;
         _pendingConflict = null;
+        if (!string.IsNullOrEmpty(pending?.StagedDir))
+        {
+            try { Directory.Delete(pending.StagedDir, recursive: true); } catch { /* ignore */ }
+        }
+    }
+
+    private void ClearPendingUntracked()
+    {
+        var pending = _pendingUntracked;
+        _pendingUntracked = null;
         if (!string.IsNullOrEmpty(pending?.StagedDir))
         {
             try { Directory.Delete(pending.StagedDir, recursive: true); } catch { /* ignore */ }
@@ -3416,7 +3471,8 @@
                     ForgeUrl = string.IsNullOrWhiteSpace(existing.ForgeUrl) ? info.DetailUrl : existing.ForgeUrl,
                     Description = existing.Description,
                     ConfigPolicy = existing.ConfigPolicy,
-                    PreserveExistingConfigs = true
+                    PreserveExistingConfigs = true,
+                    IgnoreUntrackedFiles = true
                 }, progress: CreateInstallProgress());
 
                 ForgeClient.InvalidateUpdateCache();
@@ -3501,7 +3557,8 @@
                 ForgeId = isAddon ? null : (existing.ForgeId ?? (update.ModId > 0 ? update.ModId : null)),
                 ForgeUrl = existing.ForgeUrl ?? detailUrl,
                 Description = existing.Description,
-                ConfigPolicy = existing.ConfigPolicy
+                ConfigPolicy = existing.ConfigPolicy,
+                IgnoreUntrackedFiles = true
             }, cancellationToken, progress: CreateInstallProgress());
 
             _updates.Remove(modId);
@@ -3854,6 +3911,7 @@
 
         _pendingForgeDepsConfirm = false;
         ClearPendingConflict();
+        ClearPendingUntracked();
 
         await RunBusyAsync($"Installing {queue.Count} mod(s) from Forge...", async () =>
         {
@@ -3888,6 +3946,7 @@
     private async Task InstallForgeItemAsync(ForgeModInfo item, ForgeModVersion selected, bool clearFormOnSuccess = false)
     {
         ClearPendingConflict();
+        ClearPendingUntracked();
         await RunBusyAsync($"Downloading {item.Name} {selected.Version}...", async () =>
         {
             var result = await DownloadAndInstallSingleForgeItemCoreAsync(item, selected, string.Empty);
@@ -3932,6 +3991,22 @@
         try
         {
             return await Installer.InstallOrUpdateFromArchiveAsync(archivePath, request, progress: CreateInstallProgress());
+        }
+        catch (ArchiveUntrackedFilesException ex)
+        {
+            keepDownloadDir = true;
+            _pendingUntracked = new PendingUntrackedInstall(
+                "Forge",
+                item.Name,
+                selected.Version,
+                ex.UntrackedFiles,
+                ex.InstallableFileCount,
+                archivePath,
+                dlDir,
+                request,
+                IsManualUpload: false);
+            Notify(ex.Message, Severity.Warning);
+            return null;
         }
         catch (ModOwnershipConflictException ex)
         {
@@ -4003,6 +4078,7 @@
         string sourceUrl = !string.IsNullOrWhiteSpace(selected?.ReleaseUrl) ? selected.ReleaseUrl : _gitLookup.RepoUrl;
 
         ClearPendingConflict();
+        ClearPendingUntracked();
         await RunBusyAsync($"Downloading {name} {version}...", async () =>
         {
             string archivePath = await ForgeClient.DownloadArchiveAsync(
@@ -4035,6 +4111,21 @@
                     $"Installed {name} {version} from {provider} ({result.AddedOrUpdatedCount} files, {result.DiscardedClutterCount} clutter discarded).",
                     Severity.Success);
             }
+            catch (ArchiveUntrackedFilesException ex)
+            {
+                keepDownloadDir = true;
+                _pendingUntracked = new PendingUntrackedInstall(
+                    _gitLookup.Provider,
+                    name,
+                    version,
+                    ex.UntrackedFiles,
+                    ex.InstallableFileCount,
+                    archivePath,
+                    dlDir,
+                    request,
+                    IsManualUpload: false);
+                Notify(ex.Message, Severity.Warning);
+            }
             catch (ModOwnershipConflictException ex)
             {
                 keepDownloadDir = true;
@@ -4059,17 +4150,22 @@
         });
     }
 
-    private Task UploadArchiveAsync() => UploadArchiveCoreAsync(null);
+    private Task UploadArchiveAsync() => UploadArchiveCoreAsync(null, ignoreUntrackedFiles: false);
 
-    private async Task UploadArchiveCoreAsync(IReadOnlyList<string>? replaceModIds)
+    private async Task UploadArchiveCoreAsync(IReadOnlyList<string>? replaceModIds, bool ignoreUntrackedFiles = false)
     {
-        if (replaceModIds is null or { Count: 0 })
+        if (replaceModIds is null or { Count: 0 } && !ignoreUntrackedFiles)
         {
             ClearPendingConflict();
+            ClearPendingUntracked();
         }
         string replaceCsv = replaceModIds is { Count: > 0 } ? string.Join(",", replaceModIds) : string.Empty;
 
-        await RunBusyAsync(replaceModIds is { Count: > 0 } ? "Replacing conflicting mod(s) and installing archive..." : "Uploading and installing archive...", async () =>
+        await RunBusyAsync(
+            replaceModIds is { Count: > 0 }
+                ? "Replacing conflicting mod(s) and installing archive..."
+                : (ignoreUntrackedFiles ? "Discarding untracked files and installing archive..." : "Uploading and installing archive..."),
+            async () =>
         {
             // Stream directly via browser fetch -> AdminController so multi-GB archives bypass Blazor SignalR limits.
             // Use an extended JS interop timeout (30 min) so large multi-GB uploads + extractions don't hit Blazor's 60s default.
@@ -4091,9 +4187,13 @@
                     fd.append('forgeUrl', {{System.Text.Json.JsonSerializer.Serialize(_uploadForgeUrl)}});
                     fd.append('description', {{System.Text.Json.JsonSerializer.Serialize(_uploadDescription)}});
                     fd.append('replaceConflictingModIds', {{System.Text.Json.JsonSerializer.Serialize(replaceCsv)}});
+                    fd.append('ignoreUntrackedFiles', {{(ignoreUntrackedFiles ? "'true'" : "'false'")}});
                     const res = await fetch('/ebifetch/admin/upload', { method: 'POST', body: fd, credentials: 'same-origin' });
                     const data = await res.json().catch(() => ({}));
                     if (!res.ok) {
+                        if (res.status === 422 && Array.isArray(data.untrackedFiles)) {
+                            return { ok: false, isUntracked: true, message: data.error || 'Archive contains untracked files.', untrackedFiles: data.untrackedFiles, installableFileCount: data.installableFileCount || 0 };
+                        }
                         if (res.status === 409 && Array.isArray(data.conflicts)) {
                             return { ok: false, isConflict: true, message: data.error || 'File ownership conflict.', conflicts: data.conflicts };
                         }
@@ -4110,9 +4210,28 @@
             if (response.Ok)
             {
                 ClearPendingConflict();
+                ClearPendingUntracked();
                 RefreshManifestState();
                 ResetUploadForm();
                 Notify(response.Message, Severity.Success);
+            }
+            else if (response.IsUntracked && response.UntrackedFiles is { Count: > 0 })
+            {
+                string displayName = string.IsNullOrWhiteSpace(_uploadName)
+                    ? (string.IsNullOrWhiteSpace(_uploadModId) ? "Uploaded Archive" : _uploadModId.Trim())
+                    : _uploadName.Trim();
+                string displayVer = string.IsNullOrWhiteSpace(_uploadVersion) ? "0.0.0" : _uploadVersion.Trim();
+                _pendingUntracked = new PendingUntrackedInstall(
+                    "Upload",
+                    displayName,
+                    displayVer,
+                    response.UntrackedFiles,
+                    response.InstallableFileCount,
+                    StagedArchivePath: null,
+                    StagedDir: null,
+                    DirectRequest: null,
+                    IsManualUpload: true);
+                Notify(response.Message, Severity.Warning);
             }
             else if (response.IsConflict && response.Conflicts is { Count: > 0 })
             {
@@ -4128,12 +4247,87 @@
                     StagedArchivePath: null,
                     StagedDir: null,
                     DirectRequest: null,
-                    IsManualUpload: true);
+                    IsManualUpload: true,
+                    IgnoreUntrackedFiles: ignoreUntrackedFiles);
                 Notify(response.Message, Severity.Warning);
             }
             else
             {
                 Notify(response.Message, Severity.Error);
+            }
+        });
+    }
+
+    private async Task ConfirmDiscardUntrackedAsync()
+    {
+        var pending = _pendingUntracked;
+        if (pending is null)
+        {
+            return;
+        }
+
+        _pendingUntracked = null;
+        if (pending.IsManualUpload)
+        {
+            await UploadArchiveCoreAsync(null, ignoreUntrackedFiles: true);
+            return;
+        }
+
+        bool handOffToConflict = false;
+        await RunBusyAsync($"Installing {pending.IncomingName} {pending.IncomingVersion} (discarding {pending.UntrackedFiles.Count} untracked file(s))...", async () =>
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(pending.StagedArchivePath) || pending.DirectRequest is null || !File.Exists(pending.StagedArchivePath))
+                {
+                    Notify("Staged archive is no longer available. Please retry the install.", Severity.Error);
+                    return;
+                }
+
+                var updatedReq = pending.DirectRequest with { IgnoreUntrackedFiles = true };
+                try
+                {
+                    var result = await Installer.InstallOrUpdateFromArchiveAsync(
+                        pending.StagedArchivePath,
+                        updatedReq,
+                        progress: CreateInstallProgress());
+
+                    ForgeClient.InvalidateUpdateCache();
+                    RefreshManifestState();
+                    if (string.Equals(pending.SourceLabel, "Forge", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ResetForgeForm();
+                    }
+                    else
+                    {
+                        ResetGitForm();
+                    }
+                    Notify(
+                        $"Installed {pending.IncomingName} {pending.IncomingVersion} ({result.AddedOrUpdatedCount} files, {result.DiscardedClutterCount} untracked/clutter discarded).",
+                        Severity.Success);
+                }
+                catch (ModOwnershipConflictException ex)
+                {
+                    handOffToConflict = true;
+                    _pendingConflict = new PendingConflictInstall(
+                        pending.SourceLabel,
+                        pending.IncomingName,
+                        pending.IncomingVersion,
+                        ex.Conflicts,
+                        pending.StagedArchivePath,
+                        pending.StagedDir,
+                        updatedReq,
+                        IsManualUpload: false,
+                        IgnoreUntrackedFiles: true);
+                    Notify(ex.Message, Severity.Warning);
+                }
+            }
+            finally
+            {
+                if (!handOffToConflict && !string.IsNullOrEmpty(pending.StagedDir))
+                {
+                    try { Directory.Delete(pending.StagedDir, recursive: true); } catch { /* ignore */ }
+                }
             }
         });
     }
@@ -4150,7 +4344,7 @@
         if (pending.IsManualUpload)
         {
             _pendingConflict = null;
-            await UploadArchiveCoreAsync(replaceIds);
+            await UploadArchiveCoreAsync(replaceIds, ignoreUntrackedFiles: pending.IgnoreUntrackedFiles);
             return;
         }
 
@@ -4879,7 +5073,8 @@
                             ForgeUrl = string.IsNullOrWhiteSpace(m.ForgeUrl) ? info.DetailUrl : m.ForgeUrl,
                             Description = string.IsNullOrWhiteSpace(m.Description) ? info.Description : m.Description,
                             ConfigPolicy = normPolicy,
-                            PreserveExistingConfigs = _importPreserveConfigs
+                            PreserveExistingConfigs = _importPreserveConfigs,
+                            IgnoreUntrackedFiles = true
                         }, ct, CreateInstallProgress(stepPrefix));
 
                         _manifest = ManifestStore.GetSnapshot();
@@ -5192,13 +5387,28 @@
         bool Ok,
         string Message,
         bool IsConflict = false,
-        List<ModOwnershipConflict>? Conflicts = null);
+        List<ModOwnershipConflict>? Conflicts = null,
+        bool IsUntracked = false,
+        List<string>? UntrackedFiles = null,
+        int InstallableFileCount = 0);
 
     private sealed record PendingConflictInstall(
         string SourceLabel,
         string IncomingName,
         string IncomingVersion,
         IReadOnlyList<ModOwnershipConflict> Conflicts,
+        string? StagedArchivePath,
+        string? StagedDir,
+        ModInstallRequest? DirectRequest,
+        bool IsManualUpload,
+        bool IgnoreUntrackedFiles = false);
+
+    private sealed record PendingUntrackedInstall(
+        string SourceLabel,
+        string IncomingName,
+        string IncomingVersion,
+        IReadOnlyList<string> UntrackedFiles,
+        int InstallableFileCount,
         string? StagedArchivePath,
         string? StagedDir,
         ModInstallRequest? DirectRequest,
