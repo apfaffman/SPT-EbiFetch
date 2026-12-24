@@ -13,7 +13,7 @@ https://github.com/user-attachments/assets/c7509a5d-70f6-431d-8cc9-67755e589a03
 ### Server (`SPT_Runtime/user/mods/EbiFetch`)
 - **Native `:6969` SIC integration** — manage everything in-browser with your existing SPT admin login
 - **Manifest-based allowlisting** — one atomic `manifest.json`, no fragile exclusion lists
-- **Forge, GitHub/GitLab, archive & disk installs** — pull mods/addons from `sp-mod.com` (with automatic required-dependency detection and one-click **Install Mod + Dependencies**), pull release archives from GitHub or GitLab, upload `.zip`/`.7z` (bundled native 7-Zip), or **Scan Disk** to adopt existing mods
+- **Forge, GitHub/GitLab, archive & disk installs** — pull mods/addons from `sp-mod.com` (with automatic required-dependency detection and one-click **Install Mod + Dependencies**), pull release archives from GitHub or GitLab, upload `.zip`/`.7z` (bundled native 7-Zip), interactively discard untracked root files (e.g. `build-info.json`) or cancel, or **Scan Disk** to adopt existing mods
 - **File conflict protection & atomic replace** — blocks accidental file overlaps across mods and offers one-click **Replace Conflicting Mod(s) & Install** (preserving configs and removing orphans atomically)
 - **Missing-file detection & Forge repair** — flags tracked manifest files missing on server disk (with alert banner, **Missing Files** quick filter, and per-file badges) and offers one-click **Repair** from Forge while preserving existing server configs
 - **Server-coordinated SPT client updates** — caches official SPT release metadata (SHA-256 + EFT build) via `/ebifetch/api/health` so clients only upgrade to match the server's SPT version
@@ -28,7 +28,7 @@ https://github.com/user-attachments/assets/c7509a5d-70f6-431d-8cc9-67755e589a03
 - **Self-updating client & helper binaries** — keeps `EbiFetch.dll` and any existing `ebifetch-ui` binary up to date automatically
 - **One-click SPT client updater** — `ebifetch-ui` checks local SPT & EFT versions, verifies the official release SHA-256 and EFT build match, and updates SPT files in-place via Pure-Go `.7z` extraction while preserving `BepInEx/config/` and `SPT_Runtime/user/`
 - **~8.5 MB single-binary Go pre-flight helper (`ebifetch-ui`)** — portable Linux & Windows app with live download sizes, SPT updates, and one-click client bootstrap
-- **Ledger-safe cleanup & rolling backups** — removes opted-out mods without touching unmanaged plugins (optional **Strict Client Pruning**) and moves removed files into a rolling 5-run backup folder (`BepInEx/config/.ebifetch-backups/`)
+- **Ledger-safe cleanup & rolling backups** — removes opted-out mods without touching unmanaged plugins (optional **Strict Client Pruning**, off by default) and moves removed files into a rolling 5-run backup folder (`BepInEx/config/.ebifetch-backups/`) without touching SPT core files or configs
 - **In-game `F12` menu** — toggle optional mods or upload logs in-game (shares settings with `ebifetch-ui`)
 - **Fika Headless & Docker aware** — syncs only headless-flagged mods, holds past Docker's 30s crash-park threshold on DLL updates, and guards against restart loops
 

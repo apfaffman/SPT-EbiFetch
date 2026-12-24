@@ -48,7 +48,7 @@ public sealed class ActivityLogTests : IDisposable
         });
 
         await _store.SetModTierAsync("demo", ModTiers.Optional);
-        await _store.SetStrictPruningAsync(false);
+        await _store.SetStrictPruningAsync(true);
 
         string v2Zip = CreateZip("v2.zip", "BepInEx/plugins/Demo.dll", "v2");
         await _installer.InstallOrUpdateFromArchiveAsync(v2Zip, new ModInstallRequest
@@ -74,7 +74,7 @@ public sealed class ActivityLogTests : IDisposable
         Assert.Contains("1.0.0 → 2.0.0", entries[1].Summary);
 
         Assert.Equal(ActivityActions.Config, entries[2].Action);
-        Assert.Contains("Strict client pruning disabled", entries[2].Summary);
+        Assert.Contains("Strict client pruning enabled", entries[2].Summary);
 
         Assert.Equal(ActivityActions.Config, entries[3].Action);
         Assert.Contains("enforced → optional", entries[3].Summary);
