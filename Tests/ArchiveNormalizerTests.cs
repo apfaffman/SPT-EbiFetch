@@ -93,6 +93,42 @@ public sealed class ArchiveNormalizerTests
     }
 
     [Fact]
+    public void BuildPlan_CanDiscardUntrackedFilesWhenConfirmedWhileStillRefusingEmptyOrUnsafeArchives()
+    {
+        var mixed = new List<ArchiveRawEntry>
+        {
+            new("BepInEx/plugins/ScopeWheelZoom/ScopeWheelZoom.dll", 1024, 512, false, false),
+            new("build-info.json", 120, 80, false, false),
+            new("FORGE-SUBMISSION.md", 200, 100, false, false),
+            new("README.md", 300, 150, false, false)
+        };
+
+        // Strict default reports untracked files and installable count
+        string? errStrict = ArchiveNormalizer.BuildPlan(mixed, NeverProtected, false, out var strictPlan, out var untracked, out int installable);
+        Assert.NotNull(errStrict);
+        Assert.Null(strictPlan);
+        Assert.Equal(1, installable);
+        Assert.Equal(["build-info.json"], untracked);
+
+        // Opt-in discard installs tracked DLL and counts build-info.json + .md files as discarded
+        string? errIgnored = ArchiveNormalizer.BuildPlan(mixed, NeverProtected, true, out var plan, out var remainingUntracked, out int ignoredInstallable);
+        Assert.Null(errIgnored);
+        Assert.NotNull(plan);
+        Assert.Empty(remainingUntracked);
+        Assert.Equal(1, ignoredInstallable);
+        Assert.Single(plan.Files);
+        Assert.Equal("BepInEx/plugins/ScopeWheelZoom/ScopeWheelZoom.dll", plan.Files[0].RelativePath);
+        Assert.Contains("build-info.json", plan.DiscardedClutter);
+
+        // Archive with ONLY untracked files still fails even with ignoreUntrackedFiles=true
+        var untrackedOnly = new List<ArchiveRawEntry> { new("build-info.json", 100, 50, false, false) };
+        string? errOnly = ArchiveNormalizer.BuildPlan(untrackedOnly, NeverProtected, true, out var onlyPlan, out _, out int onlyInstallable);
+        Assert.NotNull(errOnly);
+        Assert.Null(onlyPlan);
+        Assert.Equal(0, onlyInstallable);
+    }
+
+    [Fact]
     public void ForEachPlannedFile_ExtractsSolidSevenZipWithClutterSinglePass()
     {
         if (!File.Exists("/usr/bin/7z"))

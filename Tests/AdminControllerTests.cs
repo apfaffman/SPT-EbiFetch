@@ -69,7 +69,7 @@ public sealed class AdminControllerTests : IDisposable
         // Unsupported file extension -> 400
         using var badMs = new MemoryStream(Encoding.UTF8.GetBytes("nope"));
         var badFile = new FormFile(badMs, 0, badMs.Length, "file", "mod.rar");
-        var badRes = await controller.UploadModArchiveAsync(badFile, null, null, null, null, false, null, null, null, null, default);
+        var badRes = await controller.UploadModArchiveAsync(badFile, null, null, null, null, false, null, null, null, null, false, default);
         Assert.IsType<BadRequestObjectResult>(badRes);
 
         // Valid zip -> 200 & stored in manifest.json
@@ -84,7 +84,7 @@ public sealed class AdminControllerTests : IDisposable
         var goodFile = new FormFile(zipMs, 0, zipMs.Length, "file", "SampleMod.zip");
         var okRes = await controller.UploadModArchiveAsync(
             goodFile, "sample-mod", "Sample Mod", "1.2.3", ModTiers.Optional, false, ConfigPolicies.SeedIfMissing,
-            "https://sp-mod.com/mod/555/sample-mod", "A sample mod", null, default);
+            "https://sp-mod.com/mod/555/sample-mod", "A sample mod", null, false, default);
 
         var ok = Assert.IsType<OkObjectResult>(okRes);
         var installResult = Assert.IsType<ModInstallResult>(ok.Value);
@@ -97,19 +97,41 @@ public sealed class AdminControllerTests : IDisposable
         var conflictFile = new FormFile(zipMs, 0, zipMs.Length, "file", "SampleModNew.zip");
         var conflictRes = await controller.UploadModArchiveAsync(
             conflictFile, "sample-mod-new", "Sample Mod New", "1.2.4", ModTiers.Enforced, false, ConfigPolicies.SeedIfMissing,
-            null, "Replaced", null, default);
+            null, "Replaced", null, false, default);
         Assert.IsType<ConflictObjectResult>(conflictRes);
 
         zipMs.Position = 0;
         var replaceFile = new FormFile(zipMs, 0, zipMs.Length, "file", "SampleModNew.zip");
         var replaceRes = await controller.UploadModArchiveAsync(
             replaceFile, "sample-mod-new", "Sample Mod New", "1.2.4", ModTiers.Enforced, false, ConfigPolicies.SeedIfMissing,
-            null, "Replaced", "sample-mod", default);
+            null, "Replaced", "sample-mod", false, default);
         var replacedOk = Assert.IsType<OkObjectResult>(replaceRes);
         var replacedInstall = Assert.IsType<ModInstallResult>(replacedOk.Value);
         Assert.Equal(["sample-mod"], replacedInstall.ReplacedModIds);
         Assert.False(_manifestStore.GetSnapshot().Mods.ContainsKey("sample-mod"));
         Assert.True(_manifestStore.GetSnapshot().Mods.ContainsKey("sample-mod-new"));
+
+        // Archive with untracked root file -> 422 UnprocessableEntity; retrying with ignoreUntrackedFiles=true -> 200 OK
+        using var untrackedMs = new MemoryStream();
+        using (var zip = new ZipArchive(untrackedMs, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            using (var w1 = new StreamWriter(zip.CreateEntry("BepInEx/plugins/Zoom/Zoom.dll").Open(), new UTF8Encoding(false))) w1.Write("zoom");
+            using (var w2 = new StreamWriter(zip.CreateEntry("build-info.json").Open(), new UTF8Encoding(false))) w2.Write("{}");
+        }
+        untrackedMs.Position = 0;
+        var untrackedFile = new FormFile(untrackedMs, 0, untrackedMs.Length, "file", "Zoom.zip");
+        var untrackedRes = await controller.UploadModArchiveAsync(
+            untrackedFile, "zoom", "Zoom", "1.0.5", ModTiers.Optional, false, ConfigPolicies.SeedIfMissing,
+            null, "", null, false, default);
+        Assert.IsType<UnprocessableEntityObjectResult>(untrackedRes);
+
+        untrackedMs.Position = 0;
+        var confirmedFile = new FormFile(untrackedMs, 0, untrackedMs.Length, "file", "Zoom.zip");
+        var confirmedRes = await controller.UploadModArchiveAsync(
+            confirmedFile, "zoom", "Zoom", "1.0.5", ModTiers.Optional, false, ConfigPolicies.SeedIfMissing,
+            null, "", null, true, default);
+        Assert.IsType<OkObjectResult>(confirmedRes);
+        Assert.True(_manifestStore.GetSnapshot().Mods.ContainsKey("zoom"));
     }
 
     [Fact]
