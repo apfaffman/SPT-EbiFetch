@@ -56,7 +56,7 @@ public sealed class ManifestStore(
             {
                 SchemaVersion = loaded?.SchemaVersion is > 0 ? loaded.SchemaVersion : 1,
                 UpdatedAt = loaded?.UpdatedAt ?? DateTimeOffset.UtcNow,
-                StrictPruning = loaded?.StrictPruning ?? false,
+                StrictPruning = loaded?.StrictPruning ?? true,
                 SyncServerModsToClients = loaded?.SyncServerModsToClients ?? false,
                 AutoSyncClientPlugin = loaded?.AutoSyncClientPlugin ?? true,
                 RequireProfileAuthForSync = loaded?.RequireProfileAuthForSync ?? false,
@@ -303,7 +303,7 @@ public sealed class ManifestStore(
 
     public async Task<ManifestDocument> SetStrictPruningAsync(bool enabled, CancellationToken cancellationToken = default)
     {
-        bool prev = false;
+        bool prev = true;
         var updated = await UpdateAsync(doc =>
         {
             prev = doc.StrictPruning;

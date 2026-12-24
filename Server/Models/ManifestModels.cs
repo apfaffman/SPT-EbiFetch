@@ -45,7 +45,7 @@ public sealed record ManifestDocument
 {
     public int SchemaVersion { get; init; } = 1;
     public DateTimeOffset UpdatedAt { get; init; } = DateTimeOffset.UtcNow;
-    public bool StrictPruning { get; init; }
+    public bool StrictPruning { get; init; } = true;
     public bool SyncServerModsToClients { get; init; }
     public bool AutoSyncClientPlugin { get; init; } = true;
     public bool RequireProfileAuthForSync { get; init; }
@@ -97,7 +97,7 @@ public sealed record ServerConfigExport
 {
     public int SchemaVersion { get; init; } = 1;
     public DateTimeOffset ExportedAt { get; init; } = DateTimeOffset.UtcNow;
-    public bool StrictPruning { get; init; }
+    public bool StrictPruning { get; init; } = true;
     public bool SyncServerModsToClients { get; init; }
     public bool? AutoSyncClientPlugin { get; init; }
     public bool? RequireProfileAuthForSync { get; init; }

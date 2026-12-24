@@ -2327,9 +2327,10 @@
                                                Disabled="@_isBusy"
                                                Label="Strict Client Pruning (remove untracked mods in BepInEx/plugins and BepInEx/patchers)" />
                                     <MudText Typo="Typo.body2" Color="Color.Secondary">
-                                        When enabled, clients automatically remove any unmanaged <code>.dll</code>/<code>.exe</code> files and
+                                        On by default. When enabled, clients automatically remove any unmanaged <code>.dll</code>/<code>.exe</code> files and
                                         untracked mod folders under <code>BepInEx/plugins</code> and <code>BepInEx/patchers</code> that are not
-                                        part of their desired manifest set. SPT core files, <code>EbiFetch.dll</code>, <code>BepInEx/config</code>,
+                                        part of their desired manifest set (removed files are moved to <code>BepInEx/config/.ebifetch-backups/</code>).
+                                        SPT core files, <code>EbiFetch.dll</code>, <code>BepInEx/config</code>,
                                         and runtime data inside approved mod folders are always preserved.
                                     </MudText>
                                     <MudText Typo="Typo.caption" Color="Color.Secondary">
