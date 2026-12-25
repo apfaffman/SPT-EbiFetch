@@ -2,7 +2,7 @@
 
 EbiFetch is a mod manager and client sync suite for **SPT 5.0+ / Fika** (BepInEx 6 IL2CPP & Unity 6). Admins install, update, and organize mods from the built-in `:6969` SPT web interface, and players automatically stay in sync with zero manual file juggling.
 
-> **Using SPT 4.1.x?** Use the [`spt-4.1`](https://github.com/apfaffman/SPT-EbiFetch/tree/spt-4.1) branch or release `v1.3.4` — SPT 5.0 requires a fresh install and is incompatible with 4.1.x mods.
+> **Using SPT 4.1.x?** Grab the SPT 4.1 build (`EbiFetch-v2.0.0-spt4.1.zip` from the [`spt-4.1`](https://github.com/apfaffman/SPT-EbiFetch/tree/spt-4.1) branch) — SPT 5.0 requires a fresh install and is incompatible with 4.1.x mods.
 
 **Clip of EbiFetch in action:**
 
