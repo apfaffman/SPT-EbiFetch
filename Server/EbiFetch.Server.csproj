@@ -102,8 +102,6 @@
 
     <MakeDir Directories="$(TempPackageDir)\BepInEx\plugins" />
     <Copy SourceFiles="$(ProjectDir)..\Client\bin\$(Configuration)\netstandard2.1\$(AssemblyName).dll" DestinationFolder="$(TempPackageDir)\BepInEx\plugins" />
-    <Copy SourceFiles="$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui.exe" DestinationFolder="$(TempPackageDir)" Condition="Exists('$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui.exe')" />
-    <Copy SourceFiles="$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui" DestinationFolder="$(TempPackageDir)" Condition="Exists('$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui')" />
     <ZipDirectory SourceDirectory="$(TempPackageDir)" DestinationFile="$(ProjectDir)..\$(ZipFileName)" Overwrite="true" />
 
     <RemoveDir Directories="$(TempPackageDir)" />

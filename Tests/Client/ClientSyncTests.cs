@@ -635,6 +635,50 @@ public sealed class ClientSyncTests : IDisposable
     }
 
     [Fact]
+    public async Task SyncEngine_AutoFetchesBothClientHelpersWhenNeitherExistsLocally()
+    {
+        string localLinuxHelper = Path.Combine(_tempRoot, "ebifetch-ui");
+        string localWinHelper = Path.Combine(_tempRoot, "ebifetch-ui.exe");
+
+        byte[] linuxBytes = Encoding.UTF8.GetBytes("linux-helper-v1.3.4");
+        byte[] winBytes = Encoding.UTF8.GetBytes("win-helper-v1.3.4");
+        var serverFiles = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ebifetch-ui"] = linuxBytes,
+            ["ebifetch-ui.exe"] = winBytes
+        };
+
+        var manifest = new ManifestDto
+        {
+            SchemaVersion = 1,
+            ClientHelpers =
+            [
+                new ClientHelperDto
+                {
+                    RelativePath = "ebifetch-ui",
+                    Sha256 = Convert.ToHexStringLower(SHA256.HashData(linuxBytes)),
+                    Size = linuxBytes.Length
+                },
+                new ClientHelperDto
+                {
+                    RelativePath = "ebifetch-ui.exe",
+                    Sha256 = Convert.ToHexStringLower(SHA256.HashData(winBytes)),
+                    Size = winBytes.Length
+                }
+            ]
+        };
+
+        using var http = new HttpClient(new StubHandler(manifest, serverFiles));
+        using var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+        var res = await engine.SyncAsync(new ClientPrefs { ServerUrl = "https://127.0.0.1:6969" });
+
+        Assert.Equal(2, res.Updated);
+        Assert.False(res.RestartRequired);
+        Assert.Equal("linux-helper-v1.3.4", await File.ReadAllTextAsync(localLinuxHelper));
+        Assert.Equal("win-helper-v1.3.4", await File.ReadAllTextAsync(localWinHelper));
+    }
+
+    [Fact]
     public async Task LogUploader_CapsOversizedLogsUnderTwoMiBCompressedBudget()
     {
         string bepRoot = Path.Combine(_tempRoot, "BepInEx");
