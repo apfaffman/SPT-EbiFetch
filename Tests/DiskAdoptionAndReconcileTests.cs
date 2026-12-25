@@ -135,7 +135,7 @@ public sealed class DiskAdoptionAndReconcileTests : IDisposable
         await _store.LoadAsync();
 
         // Protected / core / clutter files that MUST be ignored by ScanUnmanaged
-        WriteFile("SPT_Runtime/user/mods/EbiFetch/EbiFetch.dll", "self");
+        WriteFile("SPT_Runtime/user/mods/EbiFetch/EbiFetchServer.dll", "self");
         WriteFile("BepInEx/plugins/EbiFetch.dll", "self-client");
         WriteFile("BepInEx/plugins/spt/spt-core.dll", "spt-core");
         WriteFile("BepInEx/patchers/spt-prepatch.dll", "prepatch");

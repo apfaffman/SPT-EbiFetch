@@ -75,7 +75,7 @@ public sealed class ArchiveNormalizerTests
         var bomb = new List<ArchiveRawEntry> { new("BepInEx/plugins/bomb.bin", 500L * 1024 * 1024, 1024, false, false) };
         Assert.Contains("compression ratio", ArchiveNormalizer.BuildPlan(bomb, NeverProtected, out _), StringComparison.OrdinalIgnoreCase);
 
-        var selfOverwrite = new List<ArchiveRawEntry> { new("SPT_Runtime/user/mods/EbiFetch/EbiFetch.dll", 100, 50, false, false) };
+        var selfOverwrite = new List<ArchiveRawEntry> { new("SPT_Runtime/user/mods/EbiFetch/EbiFetchServer.dll", 100, 50, false, false) };
         Assert.Contains("protected", ArchiveNormalizer.BuildPlan(
             selfOverwrite,
             p => p.StartsWith("SPT_Runtime/user/mods/EbiFetch/", StringComparison.OrdinalIgnoreCase),
