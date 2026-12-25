@@ -117,14 +117,18 @@ dotnet build EbiFetch.sln -c Release -m:1 -p:SptDir=/path/to/SPT
 
 </details>
 
-## Credits & Inspiration
+## Credits & Acknowledgements
 
-EbiFetch is a ground-up build inspired by the SPT mod-sync projects that came before it:
-- **Corter's ModSync** — for pioneering the first practical SPT mod sync solution.
-- **Bewa's ModGod** — for showing how usable a full-featured web management UI can be.
-- **NarcoNet** — for carrying Corter's ModSync torch forward and introducing a practical pre-flight sync tool.
+EbiFetch was developed with substantial assistance from Google's Gemini and builds upon ideas and implementation patterns established by other members of the SPT modding community.
 
-EbiFetch tries to blend the best ideas from each, and it wouldn't exist without them.
+I would particularly like to acknowledge:
+- **Corter — ModSync**, for pioneering practical mod synchronization within SPT.
+- **Bewa — ModGod**, for its web-based mod management experience and Forge integration.
+- **madmanbeavis and flir063 — NarcoNet**, for their work on mod synchronization, pre-flight tooling, archive handling, and SPT server integration.
+
+NarcoNet was made available as reference material during EbiFetch's early development. Subsequent review identified implementation similarities with both NarcoNet and ModGod.
+
+I am grateful to these developers for making their work available to the community under open-source licenses. Their contributions are acknowledged here and in the accompanying [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
 ## AI Disclosure
 
@@ -132,4 +136,4 @@ I am not a software engineer—the code and documentation in this repository wer
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) — see [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) for upstream and bundled third-party license notices.

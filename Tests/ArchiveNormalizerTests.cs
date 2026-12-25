@@ -23,6 +23,8 @@ public sealed class ArchiveNormalizerTests
             new(@"MyMod-v1.2.3\escapefromtarkov_data\Managed\Unity.VectorGraphics.dll", 768, 384, false, false),
             new(@"MyMod-v1.2.3\EscapeFromTarkov_Data\StreamingAssets\Windows\custom.bundle", 4096, 2048, false, false),
             new(@"MyMod-v1.2.3\SPT\user\mods\CoolServer\CoolServer.dll", 2048, 1024, false, false),
+            new(@"MyMod-v1.2.3\SPT\user\mods\CoolServer\LICENSE", 400, 200, false, false),
+            new(@"MyMod-v1.2.3\BepInEx\plugins\CoolMod\LICENSE.txt", 300, 150, false, false),
             new(@"user\mods\CoolServer\config.json", 64, 32, false, false),
             new(@"MyMod-v1.2.3\SPT\user\mods\CoolServer\CHANGELOG.md", 120, 60, false, false),
         };
@@ -32,14 +34,16 @@ public sealed class ArchiveNormalizerTests
         Assert.Null(error);
         Assert.NotNull(plan);
         Assert.Equal(5, plan.DiscardedClutter.Count);
-        Assert.Equal(7, plan.Files.Count);
+        Assert.Equal(9, plan.Files.Count);
 
         Assert.Contains(plan.Files, f => f.RelativePath == "BepInEx/plugins/CoolMod/CoolMod.dll" && f.Side == FileSides.Client);
+        Assert.Contains(plan.Files, f => f.RelativePath == "BepInEx/plugins/CoolMod/LICENSE.txt" && f.Side == FileSides.Client);
         Assert.Contains(plan.Files, f => f.RelativePath == "BepInEx/config/com.cool.mod.cfg" && f.Side == FileSides.Client);
         Assert.Contains(plan.Files, f => f.RelativePath == "BepInEx/patchers/CoolPatcher.dll" && f.Side == FileSides.Client);
         Assert.Contains(plan.Files, f => f.RelativePath == "EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll" && f.Side == FileSides.Client);
         Assert.Contains(plan.Files, f => f.RelativePath == "EscapeFromTarkov_Data/StreamingAssets/Windows/custom.bundle" && f.Side == FileSides.Client);
         Assert.Contains(plan.Files, f => f.RelativePath == "SPT_Runtime/user/mods/CoolServer/CoolServer.dll" && f.Side == FileSides.Server);
+        Assert.Contains(plan.Files, f => f.RelativePath == "SPT_Runtime/user/mods/CoolServer/LICENSE" && f.Side == FileSides.Server);
         Assert.Contains(plan.Files, f => f.RelativePath == "SPT_Runtime/user/mods/CoolServer/config.json" && f.Side == FileSides.Server);
     }
 

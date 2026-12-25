@@ -1,0 +1,64 @@
+THIRD-PARTY NOTICES AND ATTRIBUTIONS
+====================================
+
+EbiFetch is distributed under the MIT License (see LICENSE).
+EbiFetch builds upon ideas and implementation patterns from open-source SPT
+community projects and bundles third-party libraries and tools listed below.
+
+------------------------------------------------------------------------
+1. Upstream SPT Community Projects (Reference & Inspiration)
+------------------------------------------------------------------------
+
+NarcoNet
+- Authors / Maintainers: madmanbeavis, flir063
+- License: MIT License
+- Notes: Referenced during early development of EbiFetch (mod synchronization,
+  pre-flight tooling, archive validation/handling, and SPT server integration).
+
+ModGod
+- Author: Bewa
+- License: MIT License
+- Notes: Inspiration and reference patterns for SPT web-based mod management
+  and Forge URL/resource integration.
+
+Corter's ModSync
+- Author: Corter (c-orter)
+- License: WTFPL
+- Notes: Pioneered practical client/server mod synchronization for SPT.
+
+------------------------------------------------------------------------
+2. Bundled Libraries & Tools
+------------------------------------------------------------------------
+
+SharpCompress (SharpCompress.dll)
+- Copyright (c) 2014 Adam Hathcock and contributors
+- Project: https://github.com/adamhathcock/sharpcompress
+- License: MIT License
+
+7-Zip (tools/win-x64/7za.exe, tools/linux-x64/7zzs)
+- Copyright (C) 1999-2026 Igor Pavlov
+- Project: https://www.7-zip.org/
+- License: GNU LGPL v2.1+ (with BSD 3-Clause / BSD 2-Clause / unRAR restriction
+  components as detailed in tools/7zip-License.txt, bundled alongside the tools)
+
+Go Dependencies Compiled into ebifetch-ui / ebifetch-ui.exe:
+- github.com/bodgit/sevenzip (Copyright (c) 2020 Matt Dainty) — BSD 3-Clause
+- github.com/bodgit/plumbing, github.com/bodgit/windows — BSD 3-Clause
+- github.com/andybalholm/brotli — MIT License
+- github.com/hashicorp/golang-lru/v2 — MPL-2.0
+- github.com/klauspost/compress — BSD 3-Clause / Apache-2.0 / MIT
+- github.com/pierrec/lz4/v4 — BSD 3-Clause
+- github.com/spf13/afero — Apache-2.0
+- github.com/stangelandcl/ppmd — MIT License
+- github.com/ulikunitz/xz — BSD 3-Clause
+- go4.org — Apache-2.0
+- golang.org/x/text — BSD 3-Clause
+
+------------------------------------------------------------------------
+License Reference
+------------------------------------------------------------------------
+
+All MIT-licensed components listed above are governed by the standard MIT
+License (identical terms to the LICENSE file distributed with EbiFetch).
+BSD 3-Clause and GNU LGPL terms for 7-Zip are included in full in
+SPT_Runtime/user/mods/EbiFetch/tools/7zip-License.txt.

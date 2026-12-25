@@ -401,6 +401,12 @@ public static partial class ArchiveNormalizer
 
             if (!TryNormalizeTrackedPath(cleaned, out string canonical, out string side))
             {
+                if (IsRootOnlyLicensePath(cleaned))
+                {
+                    discarded.Add(cleaned);
+                    continue;
+                }
+
                 untracked.Add(cleaned);
                 continue;
             }
@@ -556,8 +562,15 @@ public static partial class ArchiveNormalizer
         return fileName.Equals(".DS_Store", StringComparison.OrdinalIgnoreCase) ||
                fileName.Equals("Thumbs.db", StringComparison.OrdinalIgnoreCase) ||
                fileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ||
-               fileName.StartsWith("LICENSE", StringComparison.OrdinalIgnoreCase) ||
                fileName.StartsWith("README", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Preserve LICENSE* inside tracked mod directories; only discard orphan root-level LICENSE* outside tracked roots.
+    private static bool IsRootOnlyLicensePath(string posixPath)
+    {
+        int slash = posixPath.LastIndexOf('/');
+        string fileName = slash >= 0 ? posixPath[(slash + 1)..] : posixPath;
+        return fileName.StartsWith("LICENSE", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

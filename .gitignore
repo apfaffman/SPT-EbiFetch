@@ -16,6 +16,7 @@ ebifetch-ui/ebifetch-ui
 .DS_Store
 Thumbs.db
 GEMINI.md
+CODEX-*.md
 
 # Local test SPT instances, references & runtime data
 ref/

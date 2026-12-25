@@ -2,7 +2,7 @@
 
 Build **EbiFetch**, a lightweight, deterministic mod synchronization system for Single Player Tarkov (SPT) / Fika. Prioritize simplicity, atomic state management, and zero configuration drift.
 
-> **Inspiration:** EbiFetch is a ground-up implementation inspired by **Corter's ModSync** (the first practical SPT mod sync solution), **Bewa's ModGod** (a usable, full-featured web UI), and **NarcoNet** (carrying Corter's ModSync torch forward and introducing a practical pre-flight sync tool). EbiFetch blends the best ideas from each and wouldn't exist without them.
+> **Credits & Acknowledgements:** EbiFetch builds upon ideas and implementation patterns established by **Corter's ModSync**, **Bewa's ModGod**, and **madmanbeavis & flir063's NarcoNet** (which was used as reference material during early development). See `README.md` and `THIRD-PARTY-NOTICES.txt` for full credits and upstream license notices.
 
 ## Core Architecture & Guiding Principles
 - **Single Source of Truth:** Do NOT split server state across multiple JSON files. Maintain a single `manifest.json` on the server as the authoritative registry for all managed mods, their file trees, SHA-256 hashes, and deployment tiers.
@@ -25,7 +25,7 @@ Build **EbiFetch**, a lightweight, deterministic mod synchronization system for 
   - Support `.zip` and `.7z` archives via direct file upload or Forge Mod ID / URL fetch.
   - Normalize Windows backslashes (`\`) to POSIX forward slashes (`/`).
   - Auto-detect and strip arbitrary top-level wrapper folders until reaching standard `BepInEx/`, `EscapeFromTarkov_Data/`, or `user/` roots.
-  - Discard non-runtime clutter (`LICENSE*`, `*.md`, `README*`, `.git*`, `.DS_Store`).
+  - Discard non-runtime clutter (`*.md`, `README*`, `.git*`, `.DS_Store`, `__MACOSX`), while preserving `LICENSE*` files inside tracked mod directories.
   - Record every extracted file's normalized path and SHA-256 hash into `manifest.json`.
 - **Versioning, Updates & Clean Removal:**
   - Check Forge for newer versions against the stored `version` field.
