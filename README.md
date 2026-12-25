@@ -25,7 +25,7 @@ https://github.com/user-attachments/assets/c7509a5d-70f6-431d-8cc9-67755e589a03
 
 ### Client (`EbiFetch.dll` + `ebifetch-ui`)
 - **Automatic startup sync** — live file-check progress and status banner, SHA-256 verification, and restart prompt only when `.dll`/patcher files change
-- **Self-updating client & helper binaries** — keeps `EbiFetch.dll` and any existing `ebifetch-ui` binary up to date automatically
+- **Self-updating client & helper binaries** — keeps `EbiFetch.dll` and `ebifetch-ui` up to date automatically, and auto-fetches `ebifetch-ui` / `ebifetch-ui.exe` on first client sync if neither is present
 - **One-click SPT client updater** — `ebifetch-ui` checks local SPT & EFT versions, verifies the official release SHA-256 and EFT build match, and updates SPT files in-place via Pure-Go `.7z` extraction while preserving `BepInEx/config/` and `SPT_Runtime/user/`
 - **~8.5 MB single-binary Go pre-flight helper (`ebifetch-ui`)** — portable Linux & Windows app with live download sizes, SPT updates, and one-click client bootstrap
 - **Ledger-safe cleanup & rolling backups** — removes opted-out mods without touching unmanaged plugins (optional **Strict Client Pruning**, off by default) and moves removed files into a rolling 5-run backup folder (`BepInEx/config/.ebifetch-backups/`) without touching SPT core files or configs
@@ -41,9 +41,9 @@ https://github.com/user-attachments/assets/c7509a5d-70f6-431d-8cc9-67755e589a03
 2. Start the SPT server.
 
 ### Players (Two Ways)
-- **Easiest (1 file):** Drop `ebifetch-ui.exe` (Windows) or `ebifetch-ui` (Linux) into your SPT root folder (next to `EscapeFromTarkov.exe` and `BepInEx/`) and run it. Enter the server URL and click **Save & Sync Now** — it automatically pulls `BepInEx/plugins/EbiFetch.dll` and all server mods.
+- **Easiest (1 file):** Grab `ebifetch-ui.exe` (Windows) or `ebifetch-ui` (Linux) from the server's `SPT_Runtime/user/mods/EbiFetch/client/` folder, drop it into your SPT root (next to `EscapeFromTarkov.exe` and `BepInEx/`), and run it. Enter the server URL and click **Save & Sync Now** — it automatically pulls `BepInEx/plugins/EbiFetch.dll` and all server mods.
   - *Windows note:* `ebifetch-ui.exe` is unsigned, so Windows SmartScreen may ask you to click **More info → Run anyway** on first launch. Close EFT before running it.
-- **Manual plugin install:** Copy `BepInEx/plugins/EbiFetch.dll` from the release zip into your SPT `BepInEx/plugins/` folder and launch SPT.
+- **Manual plugin install:** Copy `BepInEx/plugins/EbiFetch.dll` from the release zip into your SPT `BepInEx/plugins/` folder and launch SPT once — EbiFetch will auto-fetch `ebifetch-ui` and `ebifetch-ui.exe` into your SPT root (on Linux, run `chmod +x ebifetch-ui` once before launching it).
 
 ### Headless Clients (Fika Headless)
 1. Copy `BepInEx/plugins/EbiFetch.dll` from the release zip into your headless client's `BepInEx/plugins/` folder.

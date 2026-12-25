@@ -473,8 +473,9 @@ public sealed class SyncEngine : IDisposable
         string.Equals(name, "ebifetch-ui", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Updates ebifetch-ui.exe / ebifetch-ui in SPT root ONLY if that exact file already exists locally
-    /// and its SHA-256 differs from the server's bundled copy. Never triggers an EFT restart.
+    /// Syncs ebifetch-ui.exe / ebifetch-ui in SPT root. If neither exists locally, fetches both;
+    /// once at least one is present, only updates existing binaries when their SHA-256 differs.
+    /// Never triggers an EFT restart.
     /// </summary>
     private async Task<int> SyncExistingHelpersAsync(
         string baseUrl,
@@ -483,6 +484,18 @@ public sealed class SyncEngine : IDisposable
         CancellationToken cancellationToken,
         string? profileId = null)
     {
+        bool anyHelperExists = false;
+        foreach (var helper in helpers)
+        {
+            if (helper == null) continue;
+            string name = NormalizeRelativePath(helper.RelativePath);
+            if (IsAllowedHelperFileName(name) && File.Exists(Path.GetFullPath(Path.Combine(_sptRoot, name))))
+            {
+                anyHelperExists = true;
+                break;
+            }
+        }
+
         int updated = 0;
         foreach (var helper in helpers)
         {
@@ -491,28 +504,32 @@ public sealed class SyncEngine : IDisposable
             if (!IsAllowedHelperFileName(name)) continue;
 
             string destPath = Path.GetFullPath(Path.Combine(_sptRoot, name));
-            if (!File.Exists(destPath)) continue;
+            bool exists = File.Exists(destPath);
+            if (anyHelperExists && !exists) continue;
 
             string expectedSha = (helper.Sha256 ?? string.Empty).Trim().ToLowerInvariant();
             if (expectedSha.Length == 0) continue;
 
-            try
+            if (exists)
             {
-                string currentSha = ComputeFileSha256(destPath);
-                if (string.Equals(currentSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                try
                 {
-                    continue;
+                    string currentSha = ComputeFileSha256(destPath);
+                    if (string.Equals(currentSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
                 }
-            }
-            catch
-            {
-                // Proceed to attempt update if hashing failed.
+                catch
+                {
+                    // Proceed to attempt update if hashing failed.
+                }
             }
 
             string partPath = destPath + PartFileSuffix;
             try
             {
-                progress?.Report(new SyncProgress { Phase = $"Updating {name}...", CurrentFile = name });
+                progress?.Report(new SyncProgress { Phase = exists ? $"Updating {name}..." : $"Downloading {name}...", CurrentFile = name });
                 using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/ebifetch/api/files/{Uri.EscapeDataString(name)}");
                 AttachProfileCookie(req, profileId);
                 using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
@@ -539,7 +556,7 @@ public sealed class SyncEngine : IDisposable
                     continue;
                 }
 
-                if (name.Equals("ebifetch-ui", StringComparison.OrdinalIgnoreCase))
+                if (exists && name.Equals("ebifetch-ui", StringComparison.OrdinalIgnoreCase))
                 {
                     // Under Wine/Proton on Linux, renaming a newly created temp file drops the Unix +x bit.
                     // Overwriting the existing binary in-place after SHA-256 verification preserves +x.
