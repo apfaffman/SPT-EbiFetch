@@ -1316,17 +1316,43 @@
                                                     <MudText Typo="Typo.body2" Color="Color.Secondary">@_forgeLookup.Description</MudText>
                                                 }
 
-                                                <MudSelect T="string" Label="Version" Value="@_forgeSelectedVersion" ValueChanged="OnForgeVersionSelectedAsync" Variant="Variant.Outlined" Margin="Margin.Dense">
-                                                    @foreach (var v in _forgeLookup.Versions)
+                                                @{
+                                                    var compatibleForgeVersions = _forgeLookup.Versions
+                                                        .Where(v => ForgeClient.ScoreSptCompatibility(v, _sptVersion) >= 2)
+                                                        .ToList();
+                                                    int hiddenIncompatibleCount = compatibleForgeVersions.Count > 0
+                                                        ? _forgeLookup.Versions.Count - compatibleForgeVersions.Count
+                                                        : 0;
+                                                    var visibleForgeVersions = (_forgeShowIncompatibleVersions || compatibleForgeVersions.Count == 0)
+                                                        ? _forgeLookup.Versions
+                                                        : compatibleForgeVersions;
+                                                }
+                                                <MudSelect T="int" Label="Version" Value="@_forgeSelectedVersionId" ValueChanged="OnForgeVersionSelectedAsync" Variant="Variant.Outlined" Margin="Margin.Dense">
+                                                    @foreach (var v in visibleForgeVersions)
                                                     {
                                                         string sptTag = v.SptVersions.Count > 0
                                                             ? $"SPT {string.Join(", ", v.SptVersions)}"
                                                             : v.SptVersionConstraint;
-                                                        <MudSelectItem Value="@v.Version">
+                                                        <MudSelectItem Value="@v.Id">
                                                             @v.Version (@sptTag @(string.IsNullOrEmpty(v.FikaCompatibility) ? "" : $"· Fika: {v.FikaCompatibility}"))
                                                         </MudSelectItem>
                                                     }
                                                 </MudSelect>
+                                                @if (hiddenIncompatibleCount > 0)
+                                                {
+                                                    <MudCheckBox T="bool"
+                                                                 Value="@_forgeShowIncompatibleVersions"
+                                                                 ValueChanged="ToggleForgeShowIncompatibleAsync"
+                                                                 Dense="true"
+                                                                 Size="Size.Small"
+                                                                 Label="@($"Show {hiddenIncompatibleCount} incompatible version(s) for other SPT releases")" />
+                                                }
+                                                else if (!_forgeLookup.IsAddon && compatibleForgeVersions.Count == 0 && _forgeLookup.Versions.Count > 0)
+                                                {
+                                                    <MudText Typo="Typo.caption" Color="Color.Warning">
+                                                        No versions explicitly target SPT @_sptVersion — showing all @_forgeLookup.Versions.Count release(s).
+                                                    </MudText>
+                                                }
 
                                                 <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
                                                     <MudSelect T="string" Label="Sync Type" @bind-Value="_forgeTier" Variant="Variant.Outlined" Margin="Margin.Dense" Class="@GetTierClass(_forgeTier)">
@@ -1379,7 +1405,7 @@
                                                                 }
                                                             </ul>
                                                             <MudText Typo="Typo.caption" Color="Color.Secondary">
-                                                                Dependencies will be installed first as <code>@_forgeTier</code> (<code>@_forgeConfigPolicy</code>), followed by @_forgeLookup.Name @_forgeSelectedVersion.
+                                                                Dependencies will be installed first as <code>@_forgeTier</code> (<code>@_forgeConfigPolicy</code>), followed by @_forgeLookup.Name @(SelectedForgeVersion?.Version).
                                                             </MudText>
                                                             <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center" Wrap="Wrap.Wrap">
                                                                 <MudButton Variant="Variant.Filled"
@@ -1407,7 +1433,7 @@
                                                     <MudButton Variant="Variant.Filled"
                                                                Color="Color.Success"
                                                                StartIcon="@Icons.Material.Filled.Download"
-                                                               Disabled="@(_isBusy || string.IsNullOrWhiteSpace(_forgeSelectedVersion))"
+                                                               Disabled="@(_isBusy || SelectedForgeVersion is null)"
                                                                OnClick="InstallForgeModAsync">
                                                         @(_forgeLookup.IsAddon ? "Download & Install Addon" : "Download & Install")
                                                     </MudButton>
@@ -1486,7 +1512,7 @@
                                                     <MudStack Spacing="2">
                                                         @foreach (var addon in _forgeAddons)
                                                         {
-                                                            var latestAddon = addon.Versions.FirstOrDefault();
+                                                            var latestAddon = ForgeClient.SelectBestVersion(addon.Versions, _sptVersion);
                                                             bool addonInstalled = _manifest.Mods.TryGetValue(addon.CanonicalModId, out var installedAddon);
                                                             <MudPaper Elevation="0" Class="pa-3" Style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px;">
                                                                 <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Spacing="2">
@@ -2688,7 +2714,9 @@
     private ForgeModInfo? _forgeLookup;
     private IReadOnlyList<ForgeDependencyInfo> _forgeDependencies = [];
     private IReadOnlyList<ForgeModInfo> _forgeAddons = [];
-    private string _forgeSelectedVersion = string.Empty;
+    private int _forgeSelectedVersionId;
+    private bool _forgeShowIncompatibleVersions;
+    private ForgeModVersion? SelectedForgeVersion => _forgeLookup?.Versions.FirstOrDefault(v => v.Id == _forgeSelectedVersionId);
     private bool _pendingForgeDepsConfirm;
     private string _forgeTier = ModTiers.Enforced;
     private bool _forgeSyncToHeadless;
@@ -3470,14 +3498,9 @@
                 ? await ForgeClient.GetAddonAsync(resourceId)
                 : await ForgeClient.GetModAsync(resourceId);
 
-            var matched = info.Versions.FirstOrDefault(v =>
-                v.Version.Equals(existing.Version, StringComparison.OrdinalIgnoreCase));
-            bool usedFallbackVersion = false;
-            if (matched is null)
-            {
-                matched = info.Versions.FirstOrDefault();
-                usedFallbackVersion = matched is not null;
-            }
+            var matched = ForgeClient.SelectBestVersion(info.Versions, _sptVersion, existing.Version);
+            bool usedFallbackVersion = matched is not null &&
+                !matched.Version.Equals(existing.Version, StringComparison.OrdinalIgnoreCase);
             if (matched is null || string.IsNullOrWhiteSpace(matched.DownloadUrl))
             {
                 throw new InvalidOperationException($"Forge did not return a downloadable version for '{existing.Name}'.");
@@ -3554,9 +3577,7 @@
             var info = isAddon
                 ? await ForgeClient.GetAddonAsync(resourceId, cancellationToken)
                 : await ForgeClient.GetModAsync(resourceId, cancellationToken);
-            var matched = info.Versions.FirstOrDefault(v =>
-                v.Version.Equals(update.LatestVersion, StringComparison.OrdinalIgnoreCase))
-                ?? info.Versions.FirstOrDefault();
+            var matched = ForgeClient.SelectBestVersion(info.Versions, _sptVersion, update.LatestVersion);
             if (matched is null || string.IsNullOrWhiteSpace(matched.DownloadUrl))
             {
                 throw new InvalidOperationException($"Forge did not return a download URL for {existing.Name} {update.LatestVersion}.");
@@ -3747,15 +3768,17 @@
         {
             _forgeDependencies = [];
             _forgeAddons = [];
+            _forgeShowIncompatibleVersions = false;
             _pendingForgeDepsConfirm = false;
             _forgeLookup = isAddon
                 ? await ForgeClient.GetAddonAsync(resourceId)
                 : await ForgeClient.GetModAsync(resourceId);
-            _forgeSelectedVersion = _forgeLookup.Versions.FirstOrDefault()?.Version ?? string.Empty;
+            var defaultVersion = ForgeClient.SelectBestVersion(_forgeLookup.Versions, _sptVersion);
+            _forgeSelectedVersionId = defaultVersion?.Id ?? 0;
 
             if (!isAddon)
             {
-                await LoadForgeDependenciesAsync(resourceId, _forgeSelectedVersion);
+                await LoadForgeDependenciesAsync(resourceId, defaultVersion?.Version ?? string.Empty);
                 try
                 {
                     _forgeAddons = await ForgeClient.GetAddonsForModAsync(resourceId);
@@ -3773,13 +3796,28 @@
         });
     }
 
-    private async Task OnForgeVersionSelectedAsync(string version)
+    private async Task OnForgeVersionSelectedAsync(int versionId)
     {
-        _forgeSelectedVersion = version;
+        _forgeSelectedVersionId = versionId;
         _pendingForgeDepsConfirm = false;
-        if (_forgeLookup is not null && !_forgeLookup.IsAddon && !string.IsNullOrWhiteSpace(version))
+        var selected = SelectedForgeVersion;
+        if (_forgeLookup is not null && !_forgeLookup.IsAddon && selected is not null && !string.IsNullOrWhiteSpace(selected.Version))
         {
-            await LoadForgeDependenciesAsync(_forgeLookup.Id, version);
+            await LoadForgeDependenciesAsync(_forgeLookup.Id, selected.Version);
+        }
+    }
+
+    private async Task ToggleForgeShowIncompatibleAsync(bool show)
+    {
+        _forgeShowIncompatibleVersions = show;
+        if (!show && _forgeLookup is not null && SelectedForgeVersion is { } current &&
+            ForgeClient.ScoreSptCompatibility(current, _sptVersion) < 2)
+        {
+            var best = ForgeClient.SelectBestVersion(_forgeLookup.Versions, _sptVersion);
+            if (best is not null && best.Id != _forgeSelectedVersionId)
+            {
+                await OnForgeVersionSelectedAsync(best.Id);
+            }
         }
     }
 
@@ -3815,7 +3853,7 @@
                     parent.Name,
                     parent.Slug,
                     parent.DetailUrl,
-                    parent.Versions.FirstOrDefault())
+                    ForgeClient.SelectBestVersion(parent.Versions, _sptVersion))
             ];
         }
         catch
@@ -3849,8 +3887,9 @@
         _forgeLookup = addon;
         _forgeAddons = [];
         _forgeDependencies = [];
+        _forgeShowIncompatibleVersions = false;
         _pendingForgeDepsConfirm = false;
-        _forgeSelectedVersion = addon.Versions.FirstOrDefault()?.Version ?? string.Empty;
+        _forgeSelectedVersionId = ForgeClient.SelectBestVersion(addon.Versions, _sptVersion)?.Id ?? 0;
         if (addon.ParentModId is > 0)
         {
             await LoadAddonParentDependencyAsync(addon.ParentModId.Value);
@@ -3863,7 +3902,8 @@
         _forgeLookup = null;
         _forgeDependencies = [];
         _forgeAddons = [];
-        _forgeSelectedVersion = string.Empty;
+        _forgeSelectedVersionId = 0;
+        _forgeShowIncompatibleVersions = false;
         _pendingForgeDepsConfirm = false;
     }
 
@@ -3894,7 +3934,7 @@
             return Task.CompletedTask;
         }
 
-        var selected = _forgeLookup.Versions.FirstOrDefault(v => v.Version == _forgeSelectedVersion);
+        var selected = SelectedForgeVersion;
         if (selected is null || string.IsNullOrWhiteSpace(selected.DownloadUrl))
         {
             Notify("Selected Forge version has no download URL.", Severity.Error);
@@ -3920,7 +3960,7 @@
         }
 
         var targetItem = _forgeLookup;
-        var targetVer = targetItem.Versions.FirstOrDefault(v => v.Version == _forgeSelectedVersion);
+        var targetVer = targetItem.Versions.FirstOrDefault(v => v.Id == _forgeSelectedVersionId);
         if (targetVer is null || string.IsNullOrWhiteSpace(targetVer.DownloadUrl))
         {
             _pendingForgeDepsConfirm = false;
@@ -5075,10 +5115,9 @@
                             ? await ForgeClient.GetAddonAsync(resourceId, ct)
                             : await ForgeClient.GetModAsync(resourceId, ct);
 
-                        var matched = info.Versions.FirstOrDefault(v =>
-                            v.Version.Equals(m.Version, StringComparison.OrdinalIgnoreCase));
-                        bool usedFallbackVersion = matched is null;
-                        matched ??= info.Versions.FirstOrDefault();
+                        var matched = ForgeClient.SelectBestVersion(info.Versions, _sptVersion, m.Version);
+                        bool usedFallbackVersion = matched is not null &&
+                            !matched.Version.Equals(m.Version, StringComparison.OrdinalIgnoreCase);
 
                         if (matched is null || string.IsNullOrWhiteSpace(matched.DownloadUrl))
                         {

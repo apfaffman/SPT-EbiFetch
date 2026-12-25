@@ -335,14 +335,15 @@ public sealed class ForgeClient : IDisposable
 
         var flattened = new List<ForgeDependencyInfo>();
         var visited = new HashSet<int> { modId };
-        FlattenDependencies(rawList, visited, flattened);
+        FlattenDependencies(rawList, visited, flattened, sptVersion);
         return flattened;
     }
 
     private void FlattenDependencies(
         IReadOnlyList<RawDependency> nodes,
         HashSet<int> visited,
-        List<ForgeDependencyInfo> output)
+        List<ForgeDependencyInfo> output,
+        string sptVersion)
     {
         foreach (var node in nodes)
         {
@@ -353,7 +354,7 @@ public sealed class ForgeClient : IDisposable
 
             if (node.Dependencies is { Count: > 0 })
             {
-                FlattenDependencies(node.Dependencies, visited, output);
+                FlattenDependencies(node.Dependencies, visited, output, sptVersion);
             }
 
             if (!visited.Add(node.Id))
@@ -366,18 +367,8 @@ public sealed class ForgeClient : IDisposable
             ForgeModVersion? latest = null;
             if (node.LatestCompatibleVersion is { } v && !string.IsNullOrWhiteSpace(v.Version))
             {
-                string dlUrl = !string.IsNullOrWhiteSpace(v.Link)
-                    ? v.Link
-                    : $"{_siteUrl}/mod/download/{node.Id}/{slug}/{v.Version}";
-                latest = new ForgeModVersion(
-                    v.Id,
-                    v.Version,
-                    dlUrl,
-                    v.ContentLength ?? 0,
-                    string.Empty,
-                    v.FikaCompatibility ?? string.Empty,
-                    [],
-                    string.Empty);
+                var mapped = ExpandRawVersion(v, "mod", node.Id, slug).ToList();
+                latest = SelectBestVersion(mapped, sptVersion);
             }
 
             output.Add(new ForgeDependencyInfo(
@@ -399,22 +390,10 @@ public sealed class ForgeClient : IDisposable
             : $"{_siteUrl}/{kind}/{raw.Id}/{raw.Slug}";
 
         var versions = (raw.Versions ?? [])
-            .Select(v =>
-            {
-                string constraint = !string.IsNullOrWhiteSpace(v.SptVersionConstraint)
-                    ? v.SptVersionConstraint
-                    : (!string.IsNullOrWhiteSpace(v.ModVersionConstraint) ? $"Mod {v.ModVersionConstraint}" : string.Empty);
-                return new ForgeModVersion(
-                    v.Id,
-                    v.Version ?? string.Empty,
-                    !string.IsNullOrWhiteSpace(v.Link) ? v.Link : $"{_siteUrl}/{kind}/download/{raw.Id}/{raw.Slug}/{v.Version}",
-                    v.ContentLength ?? 0,
-                    constraint,
-                    v.FikaCompatibility ?? string.Empty,
-                    v.SptVersions ?? [],
-                    v.PublishedAt ?? string.Empty);
-            })
+            .SelectMany(v => ExpandRawVersion(v, kind, raw.Id, raw.Slug ?? string.Empty))
             .OrderByDescending(v => v.Version, VersionComparer.Instance)
+            .ThenByDescending(v => v.PublishedAt, StringComparer.Ordinal)
+            .ThenByDescending(v => v.Id)
             .ToList();
 
         return new ForgeModInfo(
@@ -427,6 +406,45 @@ public sealed class ForgeClient : IDisposable
             versions,
             IsAddon: isAddon,
             ParentModId: isAddon ? raw.ModId : null);
+    }
+
+    private IEnumerable<ForgeModVersion> ExpandRawVersion(RawModVersion v, string kind, int resourceId, string slug)
+    {
+        string parentConstraint = !string.IsNullOrWhiteSpace(v.SptVersionConstraint)
+            ? v.SptVersionConstraint
+            : (!string.IsNullOrWhiteSpace(v.ModVersionConstraint) ? $"Mod {v.ModVersionConstraint}" : string.Empty);
+        string fallbackLink = !string.IsNullOrWhiteSpace(v.Link)
+            ? v.Link
+            : $"{_siteUrl}/{kind}/download/{resourceId}/{slug}/{v.Version}";
+
+        if (v.Builds is { Count: > 0 })
+        {
+            bool singleBuild = v.Builds.Count == 1;
+            foreach (var b in v.Builds)
+            {
+                yield return new ForgeModVersion(
+                    b.Id > 0 ? b.Id : v.Id,
+                    v.Version ?? string.Empty,
+                    !string.IsNullOrWhiteSpace(b.Link) ? b.Link : fallbackLink,
+                    b.ContentLength ?? v.ContentLength ?? 0,
+                    !string.IsNullOrWhiteSpace(b.SptVersionConstraint) ? b.SptVersionConstraint : parentConstraint,
+                    v.FikaCompatibility ?? string.Empty,
+                    singleBuild ? (v.SptVersions ?? []) : [],
+                    v.PublishedAt ?? string.Empty);
+            }
+
+            yield break;
+        }
+
+        yield return new ForgeModVersion(
+            v.Id,
+            v.Version ?? string.Empty,
+            fallbackLink,
+            v.ContentLength ?? 0,
+            parentConstraint,
+            v.FikaCompatibility ?? string.Empty,
+            v.SptVersions ?? [],
+            v.PublishedAt ?? string.Empty);
     }
 
     public async Task<Dictionary<string, ForgeUpdateStatus>> CheckUpdatesAsync(
@@ -580,7 +598,7 @@ public sealed class ForgeClient : IDisposable
             try
             {
                 var addon = await GetAddonAsync(group.Key, cancellationToken);
-                var latest = addon.Versions.FirstOrDefault();
+                var latest = SelectBestVersion(addon.Versions, sptVersion);
                 if (latest is null)
                 {
                     continue;
@@ -902,6 +920,132 @@ public sealed class ForgeClient : IDisposable
         return "mod-archive.zip";
     }
 
+    /// <summary>
+    /// Selects the best Forge release for the running SPT server version, preferring SPT-compatible
+    /// releases (exact match, then same major.minor) before falling back to newest version/date/ID.
+    /// </summary>
+    public static ForgeModVersion? SelectBestVersion(
+        IReadOnlyList<ForgeModVersion> versions,
+        string? serverSptVersion,
+        string? preferredVersion = null)
+    {
+        if (versions.Count == 0)
+        {
+            return null;
+        }
+
+        var ranked = versions
+            .Select(v => (Version: v, Score: ScoreSptCompatibility(v, serverSptVersion)))
+            .OrderByDescending(x => x.Score)
+            .ThenByDescending(x => x.Version.Version, VersionComparer.Instance)
+            .ThenByDescending(x => x.Version.PublishedAt, StringComparer.Ordinal)
+            .ThenByDescending(x => x.Version.Id)
+            .ToList();
+
+        if (!string.IsNullOrWhiteSpace(preferredVersion))
+        {
+            var compatibleExact = ranked.FirstOrDefault(x =>
+                x.Score >= 2 && x.Version.Version.Equals(preferredVersion, StringComparison.OrdinalIgnoreCase));
+            if (compatibleExact.Version is not null)
+            {
+                return compatibleExact.Version;
+            }
+
+            var compatibleBest = ranked.FirstOrDefault(x => x.Score >= 2);
+            if (compatibleBest.Version is not null)
+            {
+                return compatibleBest.Version;
+            }
+
+            var anyExact = ranked.FirstOrDefault(x =>
+                x.Version.Version.Equals(preferredVersion, StringComparison.OrdinalIgnoreCase));
+            if (anyExact.Version is not null)
+            {
+                return anyExact.Version;
+            }
+        }
+
+        return ranked[0].Version;
+    }
+
+    internal static int ScoreSptCompatibility(ForgeModVersion v, string? serverSptVersion)
+    {
+        if (string.IsNullOrWhiteSpace(serverSptVersion) ||
+            !TryParseMajorMinor(serverSptVersion, out int srvMajor, out int srvMinor))
+        {
+            return 0;
+        }
+
+        string normalizedServer = NormalizeCoreVersion(serverSptVersion);
+        string majorMinorPrefix = $"{srvMajor}.{srvMinor}.";
+        string majorMinorExact = $"{srvMajor}.{srvMinor}";
+        string majorPrefix = $"{srvMajor}.";
+
+        int best = 0;
+        foreach (string raw in v.SptVersions)
+        {
+            string s = NormalizeCoreVersion(raw);
+            if (s.Length == 0) continue;
+
+            if (s.Equals(normalizedServer, StringComparison.Ordinal))
+            {
+                return 3;
+            }
+
+            if (s.StartsWith(majorMinorPrefix, StringComparison.Ordinal) ||
+                s.Equals(majorMinorExact, StringComparison.Ordinal))
+            {
+                best = Math.Max(best, 2);
+            }
+            else if (s.StartsWith(majorPrefix, StringComparison.Ordinal))
+            {
+                best = Math.Max(best, 1);
+            }
+        }
+
+        if (best < 2 && !string.IsNullOrWhiteSpace(v.SptVersionConstraint) &&
+            !v.SptVersionConstraint.StartsWith("Mod ", StringComparison.OrdinalIgnoreCase))
+        {
+            string constraint = v.SptVersionConstraint;
+            if (ContainsVersionToken(constraint, normalizedServer))
+            {
+                best = Math.Max(best, 3);
+            }
+            else if (ContainsVersionToken(constraint, majorMinorPrefix) || ContainsVersionToken(constraint, majorMinorExact))
+            {
+                best = Math.Max(best, 2);
+            }
+        }
+
+        return best;
+    }
+
+    private static string NormalizeCoreVersion(string raw)
+    {
+        string s = raw.Trim().TrimStart('v', 'V');
+        int cut = s.IndexOfAny(['-', '+']);
+        return cut >= 0 ? s[..cut] : s;
+    }
+
+    private static bool ContainsVersionToken(string text, string token)
+    {
+        int idx = 0;
+        while ((idx = text.IndexOf(token, idx, StringComparison.Ordinal)) >= 0)
+        {
+            bool validLeft = idx == 0 || (!char.IsAsciiDigit(text[idx - 1]) && text[idx - 1] != '.' && text[idx - 1] != '<');
+            int end = idx + token.Length;
+            bool validRight = token.EndsWith('.') || end == text.Length || (!char.IsAsciiDigit(text[end]) && text[end] != '.');
+            if (validLeft && validRight)
+            {
+                return true;
+            }
+
+            idx++;
+        }
+
+        return false;
+    }
+
     private static bool TryParseMajorMinor(string version, out int major, out int minor)
     {
         major = minor = 0;
@@ -1069,6 +1213,15 @@ public sealed class ForgeClient : IDisposable
         [JsonPropertyName("fika_compatibility")] public string? FikaCompatibility { get; set; }
         [JsonPropertyName("spt_versions")] public List<string>? SptVersions { get; set; }
         [JsonPropertyName("published_at")] public string? PublishedAt { get; set; }
+        public List<RawModBuild>? Builds { get; set; }
+    }
+
+    private sealed class RawModBuild
+    {
+        public int Id { get; set; }
+        public string? Link { get; set; }
+        [JsonPropertyName("content_length")] public long? ContentLength { get; set; }
+        [JsonPropertyName("spt_version_constraint")] public string? SptVersionConstraint { get; set; }
     }
 
     private sealed class RawDependency
