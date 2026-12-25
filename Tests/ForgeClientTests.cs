@@ -25,6 +25,111 @@ public sealed class ForgeClientTests
     }
 
     [Fact]
+    public void SelectBestVersion_PrefersMatchingSptReleaseWhenVersionStringsCollide()
+    {
+        // Reproduces mods like I'm Not Festive (3244) with two distinct 1.1.0 releases (4.1.x vs 5.0.0).
+        var v41 = new ForgeModVersion(
+            Id: 1001,
+            Version: "1.1.0",
+            DownloadUrl: "https://example.test/im-not-festive-4.1.zip",
+            ContentLength: 1000,
+            SptVersionConstraint: ">=4.1.0 <5.0.0",
+            FikaCompatibility: "compatible",
+            SptVersions: ["4.1.0", "4.1.6", "4.1.7"],
+            PublishedAt: "2026-09-01T00:00:00Z");
+        var v50 = new ForgeModVersion(
+            Id: 1002,
+            Version: "1.1.0",
+            DownloadUrl: "https://example.test/im-not-festive-5.0.zip",
+            ContentLength: 1000,
+            SptVersionConstraint: "~5.0.0",
+            FikaCompatibility: "compatible",
+            SptVersions: ["5.0.0"],
+            PublishedAt: "2026-12-20T00:00:00Z");
+
+        var versions = new[] { v41, v50 };
+
+        // SPT 5.0.0 server must pick the 5.0.0 release (both default lookup and preferredVersion="1.1.0")
+        Assert.Equal(1002, ForgeClient.SelectBestVersion(versions, "5.0.0")!.Id);
+        Assert.Equal(1002, ForgeClient.SelectBestVersion(versions, "5.0.0", preferredVersion: "1.1.0")!.Id);
+
+        // SPT 4.1.7 server must pick the 4.1.x release
+        Assert.Equal(1001, ForgeClient.SelectBestVersion(versions, "4.1.7")!.Id);
+        Assert.Equal(1001, ForgeClient.SelectBestVersion(versions, "4.1.7", preferredVersion: "1.1.0")!.Id);
+
+        // Backup import from 4.1 with preferredVersion="1.0.0" on SPT 5.0.0 upgrades to compatible 5.0.0 release
+        var v41Old = v41 with { Id = 999, Version = "1.0.0" };
+        Assert.Equal(1002, ForgeClient.SelectBestVersion([v41Old, v41, v50], "5.0.0", preferredVersion: "1.0.0")!.Id);
+
+        // Constraint-only fallback (when SptVersions list is empty) must not confuse "<5.0.0" with SPT 5.0.0
+        var v41ConstraintOnly = v41 with { SptVersions = [] };
+        var v50ConstraintOnly = v50 with { SptVersions = [] };
+        Assert.Equal(1002, ForgeClient.SelectBestVersion([v41ConstraintOnly, v50ConstraintOnly], "5.0.0")!.Id);
+        Assert.Equal(1001, ForgeClient.SelectBestVersion([v41ConstraintOnly, v50ConstraintOnly], "4.1.7")!.Id);
+    }
+
+    [Fact]
+    public async Task GetModAsync_ExpandsMultiBuildVersionsAndSelectsMatchingSptBuildLink()
+    {
+        const string json = """
+        {
+          "success": true,
+          "data": {
+            "id": 3244,
+            "guid": "com.fums.imnotfestive",
+            "name": "I'm Not Festive",
+            "slug": "im-not-festive",
+            "detail_url": "https://sp-mod.com/mod/3244/im-not-festive",
+            "versions": [
+              {
+                "id": 16521,
+                "version": "1.1.0",
+                "link": "https://sp-mod.com/mod/download/3244/im-not-festive/1.1.0",
+                "content_length": 10164,
+                "spt_version_constraint": "~4.1 || ~5.0.0",
+                "fika_compatibility": "compatible",
+                "published_at": "2026-11-07T02:57:00.000000Z",
+                "builds": [
+                  {
+                    "id": 15846,
+                    "link": "https://sp-mod.com/mod/download/3244/im-not-festive/1.1.0/15846",
+                    "content_length": 10164,
+                    "spt_version_constraint": "~4.1"
+                  },
+                  {
+                    "id": 33100,
+                    "link": "https://sp-mod.com/mod/download/3244/im-not-festive/1.1.0/33100",
+                    "content_length": 10066,
+                    "spt_version_constraint": "~5.0.0"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+        """;
+
+        using var http = new HttpClient(new StubHttpHandler(_ => JsonResponse(json)));
+        using var client = new ForgeClient(
+            "https://sp-mod.com/api/v0", "https://sp-mod.com", http, http, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
+
+        var mod = await client.GetModAsync(3244);
+        Assert.Equal(2, mod.Versions.Count);
+
+        var best50 = ForgeClient.SelectBestVersion(mod.Versions, "5.0.0", preferredVersion: "1.1.0");
+        Assert.NotNull(best50);
+        Assert.Equal(33100, best50!.Id);
+        Assert.Equal("https://sp-mod.com/mod/download/3244/im-not-festive/1.1.0/33100", best50.DownloadUrl);
+        Assert.Equal("~5.0.0", best50.SptVersionConstraint);
+
+        var best41 = ForgeClient.SelectBestVersion(mod.Versions, "4.1.7", preferredVersion: "1.1.0");
+        Assert.NotNull(best41);
+        Assert.Equal(15846, best41!.Id);
+        Assert.Equal("https://sp-mod.com/mod/download/3244/im-not-festive/1.1.0/15846", best41.DownloadUrl);
+        Assert.Equal("~4.1", best41.SptVersionConstraint);
+    }
+
+    [Fact]
     public async Task CheckUpdates_HandlesUpdatesCacheFallbackAndRetryAfter()
     {
         int calls = 0;
