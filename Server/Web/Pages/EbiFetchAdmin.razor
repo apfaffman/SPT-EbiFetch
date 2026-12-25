@@ -625,9 +625,10 @@
                                                        Color="Color.Inherit"
                                                        EndIcon="@(isExpanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
                                                        OnClick="@(() => ToggleModFiles(modId))"
-                                                       Style="text-transform:none; text-align:left; padding:2px 6px;">
-                                                <MudText Typo="Typo.caption">
-                                                    @serverCount srv / @clientCount cli<br />
+                                                       Style="text-transform:none; text-align:left; padding:2px 6px; white-space:nowrap;">
+                                                <MudText Typo="Typo.caption" Style="line-height:1.3;">
+                                                    @serverCount srv<br />
+                                                    @clientCount cli<br />
                                                     @FormatBytes(totalBytes)
                                                 </MudText>
                                             </MudButton>
