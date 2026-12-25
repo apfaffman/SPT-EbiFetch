@@ -91,6 +91,7 @@ func DetectLocalSPT(sptRoot string) LocalSptInfo {
 	var info LocalSptInfo
 
 	for _, rel := range []string{
+		filepath.Join("BepInEx", "plugins", "sptushonka", "SPTushonka.Core.dll"),
 		filepath.Join("BepInEx", "plugins", "spt", "spt-core.dll"),
 		filepath.Join("SPT_Runtime", "SPTarkov.Common.dll"),
 	} {
@@ -218,21 +219,27 @@ func EvaluateSptUpdate(local LocalSptInfo, health *ServerHealthResponse, allowed
 	st.ServerVersion = serverVer
 
 	if local.Version == "" {
-		st.Reason = "Could not detect local SPT version (BepInEx/plugins/spt/spt-core.dll missing)."
+		st.Reason = "Could not detect local SPT version (SPT core DLL missing)."
 		return st
 	}
 
-	cmp, ok := compareSemver3(serverVer, local.Version)
-	if !ok {
+	serverSem, okS := parseSemver3(serverVer)
+	localSem, okL := parseSemver3(local.Version)
+	if !okS || !okL {
 		st.Reason = fmt.Sprintf("Cannot compare local SPT %s with server SPT %s.", local.Version, serverVer)
 		return st
 	}
+	cmp, _ := compareSemver3(serverVer, local.Version)
 	if cmp == 0 {
 		st.UpToDate = true
 		return st
 	}
 	if cmp < 0 {
 		st.Reason = fmt.Sprintf("Local SPT (%s) is newer than server (%s); automatic downgrade is disabled.", local.Version, serverVer)
+		return st
+	}
+	if serverSem[0] != localSem[0] {
+		st.Reason = fmt.Sprintf("Major SPT upgrade (%s -> %s) requires a fresh SPT install — do not extract over your existing folder.", local.Version, serverVer)
 		return st
 	}
 
@@ -338,6 +345,7 @@ func (e *SyncEngine) UpdateSPT(ctx context.Context, serverURL string, emit func(
 
 func checkSptFilesWritable(sptRoot string) error {
 	candidates := []string{
+		filepath.Join(sptRoot, "BepInEx", "plugins", "sptushonka", "SPTushonka.Core.dll"),
 		filepath.Join(sptRoot, "BepInEx", "plugins", "spt", "spt-core.dll"),
 		filepath.Join(sptRoot, "winhttp.dll"),
 	}
@@ -658,7 +666,9 @@ func isAllowedSptArchivePath(norm string) (allowed bool, seedIfMissing bool) {
 		"bepinex/patchers/spt-prepatch.dll", "bepinex/patchers/sptushonka-prepatch.dll":
 		return true, false
 	}
-	if strings.HasPrefix(lower, "bepinex/core/") || strings.HasPrefix(lower, "bepinex/plugins/spt/") {
+	if strings.HasPrefix(lower, "bepinex/core/") ||
+		strings.HasPrefix(lower, "bepinex/plugins/spt/") ||
+		strings.HasPrefix(lower, "bepinex/plugins/sptushonka/") {
 		return true, false
 	}
 	if strings.HasPrefix(lower, "bepinex/config/") {

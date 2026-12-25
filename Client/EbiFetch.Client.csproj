@@ -6,7 +6,7 @@
     <AssemblyName>EbiFetch</AssemblyName>
     <Nullable>enable</Nullable>
     <Authors>PFAFFO</Authors>
-    <AssemblyVersion>1.3.4</AssemblyVersion>
+    <AssemblyVersion>2.0.0</AssemblyVersion>
     <FileVersion>$(AssemblyVersion)</FileVersion>
     <Configurations>Debug;Release</Configurations>
     <Version>$(AssemblyVersion)</Version>
