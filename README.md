@@ -37,7 +37,7 @@ https://github.com/user-attachments/assets/c7509a5d-70f6-431d-8cc9-67755e589a03
 ## Installation
 
 ### Server
-1. Extract `EbiFetch-v*.zip` into your SPT server root so server files land in `SPT_Runtime/user/mods/EbiFetch/` (includes bundled `client/EbiFetch.dll`, `client/ebifetch-ui{,.exe}`, and 7-Zip tools).
+1. Extract `EbiFetch-v*.zip` into your SPT server root so server files land in `SPT_Runtime/user/mods/EbiFetch/` (includes bundled `client/ebifetch-ui{,.exe}` and 7-Zip tools) and the client plugin lands in `BepInEx/plugins/EbiFetch.dll`.
 2. Start the SPT server.
 
 ### Players (Two Ways)

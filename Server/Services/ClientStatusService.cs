@@ -118,14 +118,14 @@ public sealed class ClientStatusService(
     public ModFileEntry? GetBundledClientPluginEntry()
     {
         string? candidate = null;
-        if (File.Exists(paths.ClientPluginBundlePath))
+        string primary = Path.Combine(paths.GameRoot, "BepInEx", "plugins", "EbiFetch.dll");
+        if (File.Exists(primary))
+        {
+            candidate = primary;
+        }
+        else if (File.Exists(paths.ClientPluginBundlePath))
         {
             candidate = paths.ClientPluginBundlePath;
-        }
-        else
-        {
-            string fallback = Path.Combine(paths.GameRoot, "BepInEx", "plugins", "EbiFetch.dll");
-            if (File.Exists(fallback)) candidate = fallback;
         }
 
         if (candidate is null) return null;

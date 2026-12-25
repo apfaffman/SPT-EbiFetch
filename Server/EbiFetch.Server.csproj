@@ -98,7 +98,6 @@
     <Copy SourceFiles="@(ServerWwwRootFiles)" DestinationFiles="@(ServerWwwRootFiles->'$(ModPackageDir)\wwwroot\%(RecursiveDir)%(Filename)%(Extension)')" Condition="'@(ServerWwwRootFiles)' != ''" />
 
     <MakeDir Directories="$(ModPackageDir)\client" />
-    <Copy SourceFiles="$(ProjectDir)..\Client\bin\$(Configuration)\net10.0\EbiFetch.dll" DestinationFolder="$(ModPackageDir)\client" />
     <Copy SourceFiles="$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui.exe" DestinationFolder="$(ModPackageDir)\client" Condition="Exists('$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui.exe')" />
     <Copy SourceFiles="$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui" DestinationFolder="$(ModPackageDir)\client" Condition="Exists('$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui')" />
 
