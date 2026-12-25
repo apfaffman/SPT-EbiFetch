@@ -3,7 +3,7 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>EbiFetch.Server</RootNamespace>
-    <AssemblyName>EbiFetch</AssemblyName>
+    <AssemblyName>EbiFetchServer</AssemblyName>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <OutputType>Library</OutputType>
@@ -11,7 +11,7 @@
     <NoDefaultLaunchSettingsFile>true</NoDefaultLaunchSettingsFile>
     <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
-    <OutputPath>bin\$(Configuration)\$(AssemblyName)\</OutputPath>
+    <OutputPath>bin\$(Configuration)\EbiFetch\</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <Deterministic>true</Deterministic>
   </PropertyGroup>
@@ -77,7 +77,7 @@
 
   <Target Name="PackageModForDistribution" AfterTargets="Build" Condition="'$(Configuration)' == 'Release' AND '$(SkipModPackaging)' != 'true'">
     <PropertyGroup>
-      <ModName>$(AssemblyName)</ModName>
+      <ModName>EbiFetch</ModName>
       <ZipFileName>$(ModName)-v$(Version).zip</ZipFileName>
       <TempPackageDir>$([System.IO.Path]::Combine($([System.IO.Path]::GetTempPath()), 'ebifetch-pkg-$([System.Guid]::NewGuid().ToString("N"))'))</TempPackageDir>
       <ModPackageDir>$(TempPackageDir)\SPT_Runtime\user\mods\$(ModName)</ModPackageDir>
@@ -98,12 +98,12 @@
     <Copy SourceFiles="@(ServerWwwRootFiles)" DestinationFiles="@(ServerWwwRootFiles->'$(ModPackageDir)\wwwroot\%(RecursiveDir)%(Filename)%(Extension)')" Condition="'@(ServerWwwRootFiles)' != ''" />
 
     <MakeDir Directories="$(ModPackageDir)\client" />
-    <Copy SourceFiles="$(ProjectDir)..\Client\bin\$(Configuration)\net10.0\$(AssemblyName).dll" DestinationFolder="$(ModPackageDir)\client" />
+    <Copy SourceFiles="$(ProjectDir)..\Client\bin\$(Configuration)\net10.0\EbiFetch.dll" DestinationFolder="$(ModPackageDir)\client" />
     <Copy SourceFiles="$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui.exe" DestinationFolder="$(ModPackageDir)\client" Condition="Exists('$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui.exe')" />
     <Copy SourceFiles="$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui" DestinationFolder="$(ModPackageDir)\client" Condition="Exists('$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui')" />
 
     <MakeDir Directories="$(TempPackageDir)\BepInEx\plugins" />
-    <Copy SourceFiles="$(ProjectDir)..\Client\bin\$(Configuration)\net10.0\$(AssemblyName).dll" DestinationFolder="$(TempPackageDir)\BepInEx\plugins" />
+    <Copy SourceFiles="$(ProjectDir)..\Client\bin\$(Configuration)\net10.0\EbiFetch.dll" DestinationFolder="$(TempPackageDir)\BepInEx\plugins" />
     <ZipDirectory SourceDirectory="$(TempPackageDir)" DestinationFile="$(ProjectDir)..\$(ZipFileName)" Overwrite="true" />
 
     <RemoveDir Directories="$(TempPackageDir)" />
