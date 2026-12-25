@@ -625,10 +625,10 @@ public sealed class EbiFetchHttpListener : IHttpListener
 
     private bool TryGetBundledClientPlugin(out string fullPath, out ModFileEntry entry)
     {
-        string candidate = _paths.ClientPluginBundlePath;
+        string candidate = Path.Combine(_paths.GameRoot, "BepInEx", "plugins", "EbiFetch.dll");
         if (!File.Exists(candidate))
         {
-            string fallback = Path.Combine(_paths.GameRoot, "BepInEx", "plugins", "EbiFetch.dll");
+            string fallback = _paths.ClientPluginBundlePath;
             if (!File.Exists(fallback))
             {
                 fullPath = string.Empty;
