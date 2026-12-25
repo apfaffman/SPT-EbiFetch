@@ -86,6 +86,8 @@
       <ServerBundleFiles Include="$(TargetPath)" />
       <ServerBundleFiles Include="$(TargetDir)SharpCompress.dll" Condition="Exists('$(TargetDir)SharpCompress.dll')" />
       <ServerBundleFiles Include="$(ProjectDir)config.json" />
+      <ServerBundleFiles Include="$(ProjectDir)..\LICENSE" Condition="Exists('$(ProjectDir)..\LICENSE')" />
+      <ServerBundleFiles Include="$(ProjectDir)..\THIRD-PARTY-NOTICES.txt" Condition="Exists('$(ProjectDir)..\THIRD-PARTY-NOTICES.txt')" />
       <ServerToolFiles Include="$(ProjectDir)tools\**\*" />
       <ServerWwwRootFiles Include="$(ProjectDir)wwwroot\**\*" />
     </ItemGroup>
