@@ -301,6 +301,36 @@ public sealed class ManifestStore(
         return updated;
     }
 
+    public async Task<ManifestDocument> SetPinVersionAsync(string modId, bool pinned, CancellationToken cancellationToken = default)
+    {
+        bool prev = false;
+        string? modName = null;
+        string modVersion = string.Empty;
+        var updated = await UpdateAsync(doc =>
+        {
+            if (!doc.Mods.TryGetValue(modId, out var mod))
+            {
+                throw new KeyNotFoundException($"Mod '{modId}' is not in manifest.");
+            }
+
+            prev = mod.PinVersion;
+            modName = mod.Name;
+            modVersion = mod.Version;
+            doc.Mods[modId] = mod with { PinVersion = pinned };
+            return doc;
+        }, cancellationToken);
+
+        if (prev != pinned)
+        {
+            string summary = pinned
+                ? $"Pinned {modName} to v{modVersion} (skipped by Update All)"
+                : $"Unpinned {modName} v{modVersion}";
+            activityLog?.Record(ActivityActions.Config, modId, modName, summary);
+        }
+
+        return updated;
+    }
+
     public async Task<ManifestDocument> SetStrictPruningAsync(bool enabled, CancellationToken cancellationToken = default)
     {
         bool prev = true;

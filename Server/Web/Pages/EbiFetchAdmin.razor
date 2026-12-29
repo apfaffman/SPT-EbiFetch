@@ -171,12 +171,47 @@
                                OnClick="ReloadAll">
                         Refresh
                     </MudButton>
+                    @if (_selfUpdate is not null)
+                    {
+                        @if (_confirmSelfUpdate)
+                        {
+                            <MudStack Row="true" Spacing="1" AlignItems="AlignItems.Center">
+                                <MudText Typo="Typo.caption" Color="Color.Warning">Install EbiFetch v@(_selfUpdate.Version)?</MudText>
+                                <MudButton Variant="Variant.Filled"
+                                           Color="Color.Warning"
+                                           Size="Size.Small"
+                                           StartIcon="@Icons.Material.Filled.Download"
+                                           Disabled="@_isBusy"
+                                           OnClick="ApplySelfUpdateAsync">
+                                    Install
+                                </MudButton>
+                                <MudButton Variant="Variant.Text"
+                                           Size="Size.Small"
+                                           Disabled="@_isBusy"
+                                           OnClick="@(() => _confirmSelfUpdate = false)">
+                                    Cancel
+                                </MudButton>
+                            </MudStack>
+                        }
+                        else
+                        {
+                            <MudTooltip Text="@($"New EbiFetch release v{_selfUpdate.Version} for SPT {_sptVersion} is available on Forge (preserves data/ and config.json; server restart required)")">
+                                <MudButton Variant="Variant.Filled"
+                                           Color="Color.Success"
+                                           StartIcon="@Icons.Material.Filled.Upgrade"
+                                           Disabled="@_isBusy"
+                                           OnClick="@(() => _confirmSelfUpdate = true)">
+                                    Update EbiFetch → v@(_selfUpdate.Version)
+                                </MudButton>
+                            </MudTooltip>
+                        }
+                    }
                     @{
                         var safeUpdateCount = GetSafeAvailableUpdates().Count;
                     }
                     @if (safeUpdateCount >= 2)
                     {
-                        <MudTooltip Text="Sequentially install all non-blocked Forge updates (blocked updates are skipped)">
+                        <MudTooltip Text="Sequentially install all non-blocked, unpinned Forge updates (blocked and pinned mods are skipped)">
                             <MudButton Variant="Variant.Filled"
                                        Color="Color.Warning"
                                        StartIcon="@Icons.Material.Filled.Download"
@@ -189,7 +224,7 @@
                     <MudButton Variant="Variant.Filled"
                                Color="Color.Primary"
                                StartIcon="@Icons.Material.Filled.SystemUpdateAlt"
-                               Disabled="@(_isBusy || _manifest.Mods.Count == 0)"
+                               Disabled="@_isBusy"
                                OnClick="@(() => CheckForgeUpdatesAsync(force: true))">
                         Check Forge Updates
                     </MudButton>
@@ -488,14 +523,31 @@
                                         </MudStack>
                                     </MudTd>
 
+                                    @{
+                                        bool isForgeTracked = IsForgeTrackedMod(modId, mod);
+                                    }
                                     <MudTd DataLabel="Version" Style="white-space:nowrap;">
-                                        <MudText Typo="Typo.body2">@mod.Version</MudText>
+                                        <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="0">
+                                            <MudText Typo="Typo.body2">@mod.Version</MudText>
+                                            @if (isForgeTracked)
+                                            {
+                                                string pinTip = mod.PinVersion
+                                                    ? $"Pinned to {mod.Version} (skipped by Update All — click to unpin)"
+                                                    : $"Pin to {mod.Version} (skip during Update All)";
+                                                <MudTooltip Text="@pinTip">
+                                                    <MudIconButton Icon="@(mod.PinVersion ? Icons.Material.Filled.PushPin : Icons.Material.Outlined.PushPin)"
+                                                                   Color="@(mod.PinVersion ? Color.Warning : Color.Default)"
+                                                                   Size="Size.Small"
+                                                                   Disabled="@_isBusy"
+                                                                   Style="@(mod.PinVersion ? "padding:2px; margin-left:4px;" : "padding:2px; margin-left:4px; opacity:0.45;")"
+                                                                   OnClick="@(() => TogglePinVersionAsync(modId, !mod.PinVersion))"
+                                                                   aria-label="@(mod.PinVersion ? "Unpin mod version" : "Pin mod version")" />
+                                                </MudTooltip>
+                                            }
+                                        </MudStack>
                                     </MudTd>
 
                                     <MudTd DataLabel="Forge Status" Style="white-space:nowrap;">
-                                        @{
-                                            bool isForgeTracked = IsForgeTrackedMod(modId, mod);
-                                        }
                                         @if (!isForgeTracked)
                                         {
                                             <MudText Typo="Typo.caption" Color="Color.Secondary">n/a</MudText>
@@ -508,18 +560,20 @@
                                         }
                                         else if (upd.Status == "update")
                                         {
-                                            string tip = !string.IsNullOrWhiteSpace(upd.FallbackSptTarget)
-                                                ? $"Update to {upd.LatestVersion} (targets SPT {upd.FallbackSptTarget})"
-                                                : (!string.IsNullOrWhiteSpace(upd.Reason)
-                                                    ? $"Update to {upd.LatestVersion}: {upd.Reason}"
-                                                    : $"Click to download and install {upd.LatestVersion}");
+                                            string tip = mod.PinVersion
+                                                ? $"Pinned to {mod.Version} (skipped by Update All) — click to install {upd.LatestVersion} anyway"
+                                                : (!string.IsNullOrWhiteSpace(upd.FallbackSptTarget)
+                                                    ? $"Update to {upd.LatestVersion} (targets SPT {upd.FallbackSptTarget})"
+                                                    : (!string.IsNullOrWhiteSpace(upd.Reason)
+                                                        ? $"Update to {upd.LatestVersion}: {upd.Reason}"
+                                                        : $"Click to download and install {upd.LatestVersion}"));
                                             bool canUpdate = !string.IsNullOrWhiteSpace(upd.DownloadUrl) ||
                                                              (!string.IsNullOrWhiteSpace(upd.LatestVersion) && (upd.ModId > 0 || mod.ForgeId is > 0));
                                             if (canUpdate)
                                             {
                                                 <MudTooltip Text="@tip">
                                                     <MudButton Size="Size.Small"
-                                                               Variant="Variant.Filled"
+                                                               Variant="@(mod.PinVersion ? Variant.Outlined : Variant.Filled)"
                                                                Color="Color.Warning"
                                                                StartIcon="@Icons.Material.Filled.SystemUpdateAlt"
                                                                Disabled="@_isBusy"
@@ -531,7 +585,7 @@
                                             }
                                             else
                                             {
-                                                <MudChip T="string" Size="Size.Small" Color="Color.Warning" Variant="Variant.Filled" Style="margin:0; height:22px;">
+                                                <MudChip T="string" Size="Size.Small" Color="Color.Warning" Variant="@(mod.PinVersion ? Variant.Outlined : Variant.Filled)" Style="margin:0; height:22px;">
                                                     @upd.LatestVersion
                                                 </MudChip>
                                             }
@@ -546,7 +600,11 @@
                                         {
                                             string reasonText = string.IsNullOrWhiteSpace(upd.Reason)
                                                 ? "Forge blocked automatic update (major version, dependency, or SPT constraint)."
-                                                : $"Forge block reason: {upd.Reason}";
+                                                : (upd.Reason.StartsWith("Blocked by ", StringComparison.OrdinalIgnoreCase) ||
+                                                   upd.Reason.StartsWith("Missing dependency", StringComparison.OrdinalIgnoreCase) ||
+                                                   upd.Reason.StartsWith("Dependency ", StringComparison.OrdinalIgnoreCase)
+                                                    ? upd.Reason
+                                                    : $"Forge block reason: {upd.Reason}");
                                             bool canOverride = !string.IsNullOrWhiteSpace(upd.LatestVersion) &&
                                                                (!string.IsNullOrWhiteSpace(upd.DownloadUrl) || upd.ModId > 0 || mod.ForgeId is > 0);
                                             if (_pendingBlockedUpdateModId == modId && canOverride)
@@ -2671,6 +2729,8 @@
     private Dictionary<string, ForgeUpdateStatus> _updates = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, HashSet<string>> _missingDiskFiles = new(StringComparer.OrdinalIgnoreCase);
     private string _ebiFetchVersion = string.Empty;
+    private ForgeModVersion? _selfUpdate;
+    private bool _confirmSelfUpdate;
     private string _sptVersion = string.Empty;
     private TimeZoneInfo _displayTimeZone = TimeZoneInfo.Utc;
     private TimeZoneOption? _selectedTimeZoneOption;
@@ -3242,14 +3302,91 @@
         await RunBusyAsync("Checking Forge for updates...", async () =>
         {
             _pendingBlockedUpdateModId = null;
-            _updates = await ForgeClient.CheckUpdatesAsync(_manifest.Mods, _sptVersion, forceRefresh: force);
+            _confirmSelfUpdate = false;
+            _updates = _manifest.Mods.Count > 0
+                ? await ForgeClient.CheckUpdatesAsync(_manifest.Mods, _sptVersion, forceRefresh: force)
+                : new Dictionary<string, ForgeUpdateStatus>(StringComparer.OrdinalIgnoreCase);
+            _selfUpdate = await CheckSelfUpdateCoreAsync();
             _lastForgeCheckUtc = DateTimeOffset.UtcNow;
             int avail = _updates.Values.Count(u => u.Status == "update");
             int blocked = _updates.Values.Count(u => u.Status == "blocked");
+            string selfNote = _selfUpdate is not null ? $" EbiFetch v{_selfUpdate.Version} available!" : string.Empty;
             string summary = blocked > 0
-                ? $"Checked {_updates.Count} Forge-linked mod(s): {avail} update(s), {blocked} blocked."
-                : $"Checked {_updates.Count} Forge-linked mod(s): {avail} update(s) available.";
+                ? $"Checked {_updates.Count} Forge-linked mod(s): {avail} update(s), {blocked} blocked.{selfNote}"
+                : $"Checked {_updates.Count} Forge-linked mod(s): {avail} update(s) available.{selfNote}";
             Notify(summary, Severity.Info);
+        });
+    }
+
+    private async Task<ForgeModVersion?> CheckSelfUpdateCoreAsync()
+    {
+        try
+        {
+            var info = await ForgeClient.GetModAsync(ForgeClient.EbiFetchForgeModId);
+            var best = ForgeClient.SelectBestVersion(info.Versions, _sptVersion);
+            if (best is not null &&
+                !string.IsNullOrWhiteSpace(best.DownloadUrl) &&
+                ForgeClient.ScoreSptCompatibility(best, _sptVersion) >= 2 &&
+                ForgeClient.VersionComparer.Instance.Compare(best.Version, _ebiFetchVersion) > 0)
+            {
+                return best;
+            }
+        }
+        catch
+        {
+            // Self-update check is best-effort and must not fail regular mod update checks.
+        }
+
+        return null;
+    }
+
+    private async Task ApplySelfUpdateAsync()
+    {
+        if (_selfUpdate is null || string.IsNullOrWhiteSpace(_selfUpdate.DownloadUrl))
+        {
+            return;
+        }
+
+        var target = _selfUpdate;
+        _confirmSelfUpdate = false;
+        await RunBusyAsync($"Updating EbiFetch to v{target.Version}...", async () =>
+        {
+            string archivePath = await ForgeClient.DownloadArchiveAsync(
+                target.DownloadUrl,
+                Paths.StagingRoot,
+                progress: CreateDownloadProgress($"Downloading EbiFetch v{target.Version}..."));
+            string? dlDir = Path.GetDirectoryName(archivePath);
+            try
+            {
+                var res = await Installer.ApplySelfUpdateFromArchiveAsync(
+                    archivePath, target.Version, progress: CreateInstallProgress());
+                _selfUpdate = null;
+                RefreshManifestState();
+                string cfgNote = res.PreservedConfig ? " (config.json preserved)" : string.Empty;
+                Notify(
+                    $"Updated EbiFetch to v{res.Version}: {res.UpdatedFileCount} file(s){cfgNote}. Restart the SPT server to load the new version.",
+                    Severity.Success);
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(dlDir))
+                {
+                    try { Directory.Delete(dlDir, recursive: true); } catch { /* ignore */ }
+                }
+            }
+        });
+    }
+
+    private async Task TogglePinVersionAsync(string modId, bool pinned)
+    {
+        await RunBusyAsync(pinned ? $"Pinning {modId}..." : $"Unpinning {modId}...", async () =>
+        {
+            _manifest = await ManifestStore.SetPinVersionAsync(modId, pinned);
+            _activityEntries = ActivityLog.GetRecent();
+            string name = _manifest.Mods.TryGetValue(modId, out var m) ? $"{m.Name} v{m.Version}" : modId;
+            Notify(
+                pinned ? $"Pinned {name} (skipped by Update All)." : $"Unpinned {name}.",
+                Severity.Info);
         });
     }
 
@@ -3258,6 +3395,7 @@
         var list = new List<(string, ModEntry, ForgeUpdateStatus)>();
         foreach (var (modId, mod) in _manifest.Mods)
         {
+            if (mod.PinVersion) continue;
             if (!_updates.TryGetValue(modId, out var upd) || upd.Status != "update") continue;
             bool canUpdate = !string.IsNullOrWhiteSpace(upd.DownloadUrl) ||
                              (!string.IsNullOrWhiteSpace(upd.LatestVersion) && (upd.ModId > 0 || mod.ForgeId is > 0));
@@ -5059,6 +5197,7 @@
                                 Tier = normTier,
                                 SyncToHeadless = normHeadless,
                                 Version = m.Version,
+                                PinVersion = m.PinVersion,
                                 ForgeId = m.IsAddon ? null : m.ForgeId,
                                 ForgeUrl = m.ForgeUrl,
                                 Description = m.Description,
@@ -5143,6 +5282,7 @@
                             Tier = normTier,
                             SyncToHeadless = normHeadless,
                             Version = matched.Version,
+                            PinVersion = m.PinVersion,
                             ForgeId = isAddon ? null : info.Id,
                             ForgeUrl = string.IsNullOrWhiteSpace(m.ForgeUrl) ? info.DetailUrl : m.ForgeUrl,
                             Description = string.IsNullOrWhiteSpace(m.Description) ? info.Description : m.Description,

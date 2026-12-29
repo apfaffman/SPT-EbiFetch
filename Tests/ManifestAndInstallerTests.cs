@@ -575,6 +575,86 @@ public sealed class ManifestAndInstallerTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_tempRoot, "build-info.json")));
     }
 
+    [Fact]
+    public async Task PinVersion_PersistsAcrossReloadExportAndManualUpdate()
+    {
+        await _store.LoadAsync();
+        string zip1 = CreateZip("pin-v1.zip", new Dictionary<string, string>
+        {
+            ["BepInEx/plugins/PinMod.dll"] = "v1"
+        });
+        await _installer.InstallOrUpdateFromArchiveAsync(zip1, new ModInstallRequest
+        {
+            ModId = "9001",
+            Name = "PinMod",
+            Version = "1.0.0",
+            ForgeId = 9001
+        });
+
+        Assert.False(_store.GetSnapshot().Mods["9001"].PinVersion);
+        await _store.SetPinVersionAsync("9001", true);
+
+        var reloaded = new ManifestStore(_paths, NullLogger<ManifestStore>.Instance);
+        await reloaded.LoadAsync();
+        Assert.True(reloaded.GetSnapshot().Mods["9001"].PinVersion);
+
+        var exported = ServerConfigExport.FromManifest(reloaded.GetSnapshot());
+        Assert.True(exported.Mods.Single(m => m.ModId == "9001").PinVersion);
+
+        // Manual update preserves existing pin unless explicitly cleared.
+        string zip2 = CreateZip("pin-v2.zip", new Dictionary<string, string>
+        {
+            ["BepInEx/plugins/PinMod.dll"] = "v2"
+        });
+        var updated = await _installer.InstallOrUpdateFromArchiveAsync(zip2, new ModInstallRequest
+        {
+            ModId = "9001",
+            Name = "PinMod",
+            Version = "1.1.0",
+            ForgeId = 9001
+        });
+        Assert.True(updated.Entry.PinVersion);
+    }
+
+    [Fact]
+    public async Task ApplySelfUpdateFromArchive_UpdatesSelfPreservesConfigAndRejectsForeignFiles()
+    {
+        await _store.LoadAsync();
+
+        string existingConfig = Path.Combine(_paths.ModFolder, "config.json");
+        string legacyDll = Path.Combine(_paths.ModFolder, "EbiFetch.dll");
+        await File.WriteAllTextAsync(existingConfig, "{\"custom\":true}");
+        await File.WriteAllTextAsync(legacyDll, "legacy-server-dll");
+
+        string selfZip = CreateZip("ebifetch-self-2.0.2.zip", new Dictionary<string, string>
+        {
+            ["SPT_Runtime/user/mods/EbiFetch/EbiFetchServer.dll"] = "server-2.0.2",
+            ["SPT_Runtime/user/mods/EbiFetch/config.json"] = "{\"default\":true}",
+            ["SPT_Runtime/user/mods/EbiFetch/client/ebifetch-ui"] = "ui-2.0.2",
+            ["BepInEx/plugins/EbiFetch.dll"] = "client-2.0.2"
+        });
+
+        var res = await _installer.ApplySelfUpdateFromArchiveAsync(selfZip, "2.0.2");
+        Assert.Equal("2.0.2", res.Version);
+        Assert.True(res.PreservedConfig);
+        Assert.Equal(3, res.UpdatedFileCount);
+        Assert.True(_store.RestartRequired);
+        Assert.Equal("server-2.0.2", await File.ReadAllTextAsync(Path.Combine(_paths.ModFolder, "EbiFetchServer.dll")));
+        Assert.Equal("client-2.0.2", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "BepInEx", "plugins", "EbiFetch.dll")));
+        Assert.Equal("{\"custom\":true}", await File.ReadAllTextAsync(existingConfig));
+        Assert.False(File.Exists(legacyDll));
+
+        // Archive attempting to write outside EbiFetch must be rejected before touching disk.
+        string badZip = CreateZip("ebifetch-bad.zip", new Dictionary<string, string>
+        {
+            ["SPT_Runtime/user/mods/EbiFetch/EbiFetchServer.dll"] = "server",
+            ["BepInEx/plugins/EbiFetch.dll"] = "client",
+            ["BepInEx/plugins/OtherMod.dll"] = "sneaky"
+        });
+        await Assert.ThrowsAsync<InvalidDataException>(() => _installer.ApplySelfUpdateFromArchiveAsync(badZip, "2.0.3"));
+        Assert.False(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "OtherMod.dll")));
+    }
+
     private string CreateZip(string fileName, Dictionary<string, string> entries)
     {
         string path = Path.Combine(_tempRoot, fileName);

@@ -72,7 +72,8 @@ public sealed record ForgeUpdateStatus(
 [Injectable(InjectionType.Singleton)]
 public sealed class ForgeClient : IDisposable
 {
-    private const int BatchSize = 25;
+    public const int EbiFetchForgeModId = 3711;
+    private const int BatchSize = 100;
     private const long MaxDownloadBytes = 8L * 1024 * 1024 * 1024; // 8 GiB
     private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(5);
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -579,7 +580,7 @@ public sealed class ForgeClient : IDisposable
                 Assign(cur.ModId, new ForgeUpdateStatus(
                     "blocked", cur.ModId, cur.Name ?? string.Empty, cur.Version ?? string.Empty,
                     latestVer, dl,
-                    $"{_siteUrl}/mod/{cur.ModId}/{cur.Slug}", b.BlockReason ?? string.Empty));
+                    $"{_siteUrl}/mod/{cur.ModId}/{cur.Slug}", FormatBlockedReason(b)));
             }
 
             foreach (var inc in env.Data.Incompatible ?? [])
@@ -592,6 +593,7 @@ public sealed class ForgeClient : IDisposable
         }
 
         await ResolveSameMinorFallbacksAsync(sptVersion, results, cancellationToken);
+        await EnrichMissingDependencyBlocksAsync(mods, sptVersion, results, cancellationToken);
 
         foreach (var group in addonItems.GroupBy(a => a.AddonId))
         {
@@ -662,7 +664,7 @@ public sealed class ForgeClient : IDisposable
         _logger.LogInformation("EbiFetch: starting Forge download from {Url}", uri);
 
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.0");
+        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.1");
 
         using var resp = await _dlHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         resp.EnsureSuccessStatusCode();
@@ -806,7 +808,7 @@ public sealed class ForgeClient : IDisposable
 
             using var req = new HttpRequestMessage(HttpMethod.Get, _apiBaseUrl + relativePath);
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-            req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.0");
+            req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.1");
 
             using var resp = await _apiHttp.SendAsync(req, cancellationToken);
             NoteRateLimitHeaders(resp.Headers);
@@ -1156,11 +1158,127 @@ public sealed class ForgeClient : IDisposable
         [JsonPropertyName("update_reason")] public string? UpdateReason { get; set; }
     }
 
+    private async Task EnrichMissingDependencyBlocksAsync(
+        IReadOnlyDictionary<string, ModEntry> installedMods,
+        string sptVersion,
+        Dictionary<string, ForgeUpdateStatus> results,
+        CancellationToken cancellationToken)
+    {
+        var candidates = results
+            .Where(kv => kv.Value.Status == "blocked" &&
+                         kv.Value.ModId > 0 &&
+                         !string.IsNullOrWhiteSpace(kv.Value.LatestVersion) &&
+                         string.Equals(kv.Value.Reason, "missing_dependency", StringComparison.OrdinalIgnoreCase))
+            .GroupBy(kv => (kv.Value.ModId, kv.Value.LatestVersion))
+            .ToList();
+
+        if (candidates.Count == 0)
+        {
+            return;
+        }
+
+        var installedForgeIds = new HashSet<int>();
+        foreach (var (key, entry) in installedMods)
+        {
+            if (entry.ForgeId is > 0) installedForgeIds.Add(entry.ForgeId.Value);
+            else if (TryParseModId(entry.ForgeUrl, out int parsedUrlId)) installedForgeIds.Add(parsedUrlId);
+            else if (TryParseModId(key, out int parsedKeyId)) installedForgeIds.Add(parsedKeyId);
+        }
+
+        foreach (var group in candidates)
+        {
+            try
+            {
+                var deps = await GetDependenciesAsync(group.Key.ModId, group.Key.LatestVersion, sptVersion, cancellationToken);
+                if (deps.Count == 0)
+                {
+                    continue;
+                }
+
+                var notInstalled = deps.Where(d => !installedForgeIds.Contains(d.Id)).ToList();
+                var unverifiedOnSpt = deps.Where(d => installedForgeIds.Contains(d.Id) && d.LatestCompatibleVersion is null).ToList();
+
+                string enriched;
+                if (notInstalled.Count > 0)
+                {
+                    string list = string.Join(", ", notInstalled.Select(d => $"{d.Name} (#{d.Id})"));
+                    enriched = $"Missing dependency: {list}";
+                }
+                else if (unverifiedOnSpt.Count > 0)
+                {
+                    string list = string.Join(", ", unverifiedOnSpt.Select(d => $"{d.Name} (#{d.Id})"));
+                    enriched = $"Dependency {list} has no version marked compatible with SPT {sptVersion} on Forge — missing_dependency";
+                }
+                else
+                {
+                    string list = string.Join(", ", deps.Select(d => $"{d.Name} (#{d.Id})"));
+                    enriched = $"Dependency version constraint mismatch on Forge (check {list}) — missing_dependency";
+                }
+
+                foreach (var (modKey, status) in group)
+                {
+                    results[modKey] = status with { Reason = enriched };
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "EbiFetch: dependency detail lookup failed for blocked Forge mod {ModId}.", group.Key.ModId);
+            }
+        }
+    }
+
+    private static string FormatBlockedReason(RawBlocked b)
+    {
+        string rawReason = (b.BlockReason ?? string.Empty).Trim();
+        if (b.BlockingMods is not { Count: > 0 })
+        {
+            return rawReason;
+        }
+
+        var parts = new List<string>(b.BlockingMods.Count);
+        foreach (var bm in b.BlockingMods)
+        {
+            string label = !string.IsNullOrWhiteSpace(bm.ModName)
+                ? bm.ModName.Trim()
+                : (!string.IsNullOrWhiteSpace(bm.ModGuid) ? bm.ModGuid.Trim() : $"Mod #{bm.ModId}");
+            if (!string.IsNullOrWhiteSpace(bm.CurrentVersion))
+            {
+                label += $" {bm.CurrentVersion.Trim()}";
+            }
+
+            var details = new List<string>(2);
+            if (!string.IsNullOrWhiteSpace(bm.Constraint))
+            {
+                details.Add($"requires {bm.Constraint.Trim()}");
+            }
+            if (!string.IsNullOrWhiteSpace(bm.IncompatibleWith))
+            {
+                details.Add($"incompatible with {bm.IncompatibleWith.Trim()}");
+            }
+
+            parts.Add(details.Count > 0 ? $"{label} ({string.Join(", ", details)})" : label);
+        }
+
+        string joined = $"Blocked by {string.Join("; ", parts)}";
+        return string.IsNullOrEmpty(rawReason) ? joined : $"{joined} — {rawReason}";
+    }
+
     private sealed class RawBlocked
     {
         [JsonPropertyName("current_version")] public RawVersionInfo? CurrentVersion { get; set; }
         [JsonPropertyName("latest_version")] public RawVersionInfo? LatestVersion { get; set; }
         [JsonPropertyName("block_reason")] public string? BlockReason { get; set; }
+        [JsonPropertyName("blocking_mods")] public List<RawBlockingMod>? BlockingMods { get; set; }
+    }
+
+    private sealed class RawBlockingMod
+    {
+        [JsonPropertyName("mod_id")] public int ModId { get; set; }
+        [JsonPropertyName("mod_guid")] public string? ModGuid { get; set; }
+        [JsonPropertyName("mod_name")] public string? ModName { get; set; }
+        [JsonPropertyName("current_version")] public string? CurrentVersion { get; set; }
+        public string? Constraint { get; set; }
+        [JsonPropertyName("incompatible_with")] public string? IncompatibleWith { get; set; }
     }
 
     private sealed class RawUpToDate
