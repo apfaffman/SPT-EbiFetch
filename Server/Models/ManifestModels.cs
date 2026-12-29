@@ -70,6 +70,7 @@ public sealed record ModEntry
     public string Tier { get; init; } = ModTiers.Enforced;
     public bool SyncToHeadless { get; init; }
     public string Version { get; init; } = "0.0.0";
+    public bool PinVersion { get; init; }
     public int? ForgeId { get; init; }
     public string? ForgeUrl { get; init; }
     public string Description { get; init; } = string.Empty;
@@ -128,6 +129,7 @@ public sealed record ServerConfigExport
                     ModId = kv.Key,
                     Name = m.Name,
                     Version = m.Version,
+                    PinVersion = m.PinVersion,
                     Tier = m.Tier,
                     SyncToHeadless = m.SyncToHeadless,
                     ConfigPolicy = m.ConfigPolicy,
@@ -170,6 +172,7 @@ public sealed record ExportedModEntry
     public required string ModId { get; init; }
     public required string Name { get; init; }
     public string Version { get; init; } = "0.0.0";
+    public bool PinVersion { get; init; }
     public string Tier { get; init; } = ModTiers.Enforced;
     public bool SyncToHeadless { get; init; }
     public string ConfigPolicy { get; init; } = ConfigPolicies.SeedIfMissing;

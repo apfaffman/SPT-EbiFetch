@@ -14,6 +14,7 @@ internal sealed class SyncOverlay
     private Rect _restartRect = new Rect(0, 0, 580, 380);
     private Vector2 _restartScroll;
     private bool _rectCentered;
+    private GUIStyle? _centeredBannerStyle;
 
     public bool IsSyncing { get; set; }
     public string StatusText { get; set; } = string.Empty;
@@ -51,12 +52,19 @@ internal sealed class SyncOverlay
 
     public void Draw()
     {
+        _centeredBannerStyle ??= new GUIStyle(GUI.skin.label)
+        {
+            alignment = TextAnchor.MiddleCenter,
+            wordWrap = false,
+            clipping = TextClipping.Clip
+        };
+
         if (IsSyncing && !string.IsNullOrEmpty(StatusText))
         {
             float width = Mathf.Min(560f, Screen.width - 40f);
             var banner = new Rect((Screen.width - width) * 0.5f, 18f, width, 44f);
             GUI.Box(banner, string.Empty);
-            GUI.Label(new Rect(banner.x + 12f, banner.y + 12f, banner.width - 24f, 22f), $"EbiFetch: {StatusText}");
+            GUI.Label(new Rect(banner.x + 12f, banner.y, banner.width - 24f, banner.height), $"EbiFetch: {StatusText}", _centeredBannerStyle);
         }
         else
         {
@@ -78,7 +86,7 @@ internal sealed class SyncOverlay
                 GUI.Box(banner, string.Empty);
                 Color prevColor = GUI.contentColor;
                 GUI.contentColor = resultColor;
-                GUI.Label(new Rect(banner.x + 12f, banner.y + 12f, banner.width - 24f, 22f), $"EbiFetch: {resultText}");
+                GUI.Label(new Rect(banner.x + 12f, banner.y, banner.width - 24f, banner.height), $"EbiFetch: {resultText}", _centeredBannerStyle);
                 GUI.contentColor = prevColor;
             }
         }

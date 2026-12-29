@@ -130,6 +130,121 @@ public sealed class ForgeClientTests
     }
 
     [Fact]
+    public async Task CheckUpdates_FormatsBlockingModDetailsForBlockedUpdates()
+    {
+        const string json = """
+        {
+          "success": true,
+          "data": {
+            "updates": [],
+            "up_to_date": [],
+            "incompatible_with_spt": [],
+            "blocked_updates": [
+              {
+                "current_version": { "mod_id": 1342, "name": "UI Fixes", "slug": "ui-fixes", "version": "7.0.0" },
+                "latest_version": { "id": 18713, "version": "7.0.1", "spt_versions": ["5.0.1", "5.0.0"] },
+                "block_reason": "dependency_constraint_violation",
+                "blocking_mods": [
+                  {
+                    "mod_id": 1745,
+                    "mod_guid": "com.tyfon.discarder",
+                    "mod_name": "Discarder",
+                    "current_version": "6.0.0",
+                    "constraint": "~6",
+                    "incompatible_with": "7.0.1"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+        """;
+
+        using var http = new HttpClient(new StubHttpHandler(_ => JsonResponse(json)));
+        using var client = new ForgeClient(
+            "https://sp-mod.com/api/v0", "https://sp-mod.com", http, http, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
+
+        var mods = new Dictionary<string, ModEntry>
+        {
+            ["1342"] = new ModEntry { Name = "UI Fixes", Version = "7.0.0", ForgeId = 1342 }
+        };
+
+        var result = await client.CheckUpdatesAsync(mods, "5.0.1", forceRefresh: true);
+        Assert.True(result.TryGetValue("1342", out var status));
+        Assert.Equal("blocked", status!.Status);
+        Assert.Equal("7.0.1", status.LatestVersion);
+        Assert.Contains("Blocked by Discarder 6.0.0", status.Reason);
+        Assert.Contains("requires ~6", status.Reason);
+        Assert.Contains("incompatible with 7.0.1", status.Reason);
+        Assert.Contains("dependency_constraint_violation", status.Reason);
+    }
+
+    [Fact]
+    public async Task CheckUpdates_EnrichesMissingDependencyReasonWhenInstalledDepLacksSptTag()
+    {
+        var handler = new StubHttpHandler(req =>
+        {
+            string path = req.RequestUri!.PathAndQuery;
+            if (path.StartsWith("/api/v0/mods/updates", StringComparison.Ordinal))
+            {
+                const string updatesJson = """
+                {
+                  "success": true,
+                  "data": {
+                    "updates": [],
+                    "up_to_date": [],
+                    "incompatible_with_spt": [],
+                    "blocked_updates": [
+                      {
+                        "current_version": { "mod_id": 2681, "name": "Manimal's Ammo Loading Animations", "version": "3.0.0" },
+                        "latest_version": { "id": 18398, "version": "3.1.0", "spt_versions": ["4.1.7"] },
+                        "block_reason": "missing_dependency"
+                      }
+                    ]
+                  }
+                }
+                """;
+                return JsonResponse(updatesJson);
+            }
+
+            if (path.StartsWith("/api/v0/mods/dependencies", StringComparison.Ordinal))
+            {
+                const string depsJson = """
+                {
+                  "success": true,
+                  "data": {
+                    "2681:3.1.0": [
+                      { "id": 1426, "name": "UnityToolkit", "slug": "unitytoolkit", "latest_compatible_version": null, "dependencies": [] },
+                      { "id": 2112, "name": "Continuous Load Ammo", "slug": "continuous-load-ammo", "latest_compatible_version": { "id": 14910, "version": "1.2.0", "link": "https://sp-mod.com/dl/2112" }, "dependencies": [] }
+                    ]
+                  }
+                }
+                """;
+                return JsonResponse(depsJson);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        using var client = new ForgeClient(
+            "https://sp-mod.com/api/v0", "https://sp-mod.com", http, http, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
+
+        var mods = new Dictionary<string, ModEntry>
+        {
+            ["2681"] = new ModEntry { Name = "Manimal's Ammo Loading Animations", Version = "3.0.0", ForgeId = 2681 },
+            ["1426"] = new ModEntry { Name = "UnityToolkit", Version = "2.0.3", ForgeId = 1426 },
+            ["2112"] = new ModEntry { Name = "Continuous Load Ammo", Version = "1.2.0", ForgeId = 2112 }
+        };
+
+        var result = await client.CheckUpdatesAsync(mods, "4.1.7", forceRefresh: true);
+        Assert.True(result.TryGetValue("2681", out var status));
+        Assert.Equal("blocked", status!.Status);
+        Assert.Contains("UnityToolkit (#1426)", status.Reason);
+        Assert.Contains("SPT 4.1.7", status.Reason);
+    }
+
+    [Fact]
     public async Task CheckUpdates_HandlesUpdatesCacheFallbackAndRetryAfter()
     {
         int calls = 0;

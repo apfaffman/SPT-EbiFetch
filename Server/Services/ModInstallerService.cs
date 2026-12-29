@@ -16,6 +16,7 @@ public sealed record ModInstallRequest
     public string Tier { get; init; } = ModTiers.Enforced;
     public bool SyncToHeadless { get; init; }
     public string Version { get; init; } = "0.0.0";
+    public bool? PinVersion { get; init; }
     public int? ForgeId { get; init; }
     public string? ForgeUrl { get; init; }
     public string Description { get; init; } = string.Empty;
@@ -350,6 +351,7 @@ public sealed partial class ModInstallerService(
                     Tier = request.Tier,
                     SyncToHeadless = request.Tier == ModTiers.Enforced && request.SyncToHeadless,
                     Version = request.Version.Trim(),
+                    PinVersion = request.PinVersion ?? existing?.PinVersion ?? false,
                     ForgeId = request.ForgeId,
                     ForgeUrl = string.IsNullOrWhiteSpace(request.ForgeUrl) ? null : request.ForgeUrl.Trim(),
                     Description = request.Description.Trim(),
@@ -1398,6 +1400,7 @@ public sealed partial class ModInstallerService(
                 Tier = request.Tier,
                 SyncToHeadless = request.Tier == ModTiers.Enforced && request.SyncToHeadless,
                 Version = request.Version.Trim(),
+                PinVersion = request.PinVersion ?? false,
                 ForgeId = request.ForgeId,
                 ForgeUrl = string.IsNullOrWhiteSpace(request.ForgeUrl) ? null : request.ForgeUrl.Trim(),
                 Description = request.Description.Trim(),
@@ -1854,6 +1857,131 @@ public sealed partial class ModInstallerService(
         if (conflicts.Count > 0)
         {
             throw new ModOwnershipConflictException(conflicts);
+        }
+    }
+
+    public sealed record SelfUpdateResult(string Version, int UpdatedFileCount, bool PreservedConfig);
+
+    /// <summary>
+    /// Applies a verified EbiFetch release archive to EbiFetch's own server folder and client plugin path,
+    /// preserving data/ and any existing config.json, cleaning up legacy EbiFetch.dll, and marking restart required.
+    /// </summary>
+    public async Task<SelfUpdateResult> ApplySelfUpdateFromArchiveAsync(
+        string archivePath,
+        string targetVersion,
+        IProgress<ModInstallProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        string selfPrefix = paths.ModFolderCanonicalRelative.TrimEnd('/') + "/";
+        string selfServerDll = selfPrefix + "EbiFetchServer.dll";
+        string selfConfig = selfPrefix + "config.json";
+        string selfDataPrefix = selfPrefix + "data/";
+        const string clientPluginPath = "BepInEx/plugins/EbiFetch.dll";
+
+        progress?.Report(new ModInstallProgress($"Inspecting EbiFetch v{targetVersion} archive...", 0, 0, string.Empty, 0));
+        var plan = await Task.Run(() =>
+        {
+            var entries = ArchiveNormalizer.ListEntries(archivePath);
+            string? refusal = ArchiveNormalizer.BuildPlan(entries, _ => false, out var built);
+            if (refusal is not null || built is null)
+            {
+                throw new InvalidDataException(refusal ?? "EbiFetch self-update archive validation failed.");
+            }
+            return built;
+        }, cancellationToken);
+
+        bool hasServerDll = false;
+        bool hasClientDll = false;
+        foreach (var f in plan.Files)
+        {
+            if (f.RelativePath.StartsWith(selfDataPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException($"Refusing self-update archive containing runtime data path '{f.RelativePath}'.");
+            }
+
+            bool inSelfFolder = f.RelativePath.StartsWith(selfPrefix, StringComparison.OrdinalIgnoreCase);
+            bool isClientPlugin = f.RelativePath.Equals(clientPluginPath, StringComparison.OrdinalIgnoreCase);
+            if (!inSelfFolder && !isClientPlugin)
+            {
+                throw new InvalidDataException($"Refusing self-update archive touching non-EbiFetch path '{f.RelativePath}'.");
+            }
+
+            if (f.RelativePath.Equals(selfServerDll, StringComparison.OrdinalIgnoreCase)) hasServerDll = true;
+            if (isClientPlugin) hasClientDll = true;
+        }
+
+        if (!hasServerDll || !hasClientDll)
+        {
+            throw new InvalidDataException("Self-update archive is missing EbiFetchServer.dll or BepInEx/plugins/EbiFetch.dll.");
+        }
+
+        string stagingDir = Path.Combine(paths.StagingRoot, "self-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stagingDir);
+        try
+        {
+            var stagedFiles = await ExtractAndHashToStagingAsync(
+                archivePath, plan, stagingDir, "ebifetch-self", progress, cancellationToken);
+
+            await _opGate.WaitAsync(cancellationToken);
+            try
+            {
+                int updatedCount = 0;
+                bool preservedConfig = false;
+
+                foreach (var (entry, stagedPath) in stagedFiles)
+                {
+                    string destFull = paths.ResolveSafeFullPath(entry.RelativePath);
+                    if (entry.RelativePath.Equals(selfConfig, StringComparison.OrdinalIgnoreCase) && File.Exists(destFull))
+                    {
+                        preservedConfig = true;
+                        continue;
+                    }
+
+                    Directory.CreateDirectory(Path.GetDirectoryName(destFull)!);
+                    MoveIntoPlace(stagedPath, destFull);
+                    updatedCount++;
+
+                    if (!OperatingSystem.IsWindows() &&
+                        (entry.RelativePath.EndsWith("/client/ebifetch-ui", StringComparison.OrdinalIgnoreCase) ||
+                         entry.RelativePath.EndsWith("/tools/linux-x64/7zzs", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        try
+                        {
+                            File.SetUnixFileMode(destFull,
+                                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                                UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                                UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                        }
+                        catch { /* best-effort */ }
+                    }
+                }
+
+                // Clean up legacy server DLL name or deprecated duplicate client DLL if left over.
+                RemoveOrStageFile(selfPrefix + "EbiFetch.dll");
+                RemoveOrStageFile(selfPrefix + "client/EbiFetch.dll");
+
+                manifestStore.MarkRestartRequired();
+                activityLog?.Record(
+                    ActivityActions.Update,
+                    ForgeClient.EbiFetchForgeModId.ToString(),
+                    "EbiFetch",
+                    $"Updated EbiFetch → v{targetVersion} (server restart required)",
+                    $"{updatedCount} file(s) updated{(preservedConfig ? " · config.json preserved" : string.Empty)}");
+
+                logger.LogInformation(
+                    "EbiFetch: self-updated to v{Version} ({Count} file(s), configPreserved={Cfg}). Restart required.",
+                    targetVersion, updatedCount, preservedConfig);
+
+                return new SelfUpdateResult(targetVersion, updatedCount, preservedConfig);
+            }
+            finally
+            {
+                _opGate.Release();
+            }
+        }
+        finally
+        {
+            try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true); } catch { /* ignore */ }
         }
     }
 
