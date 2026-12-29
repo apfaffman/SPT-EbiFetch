@@ -67,15 +67,19 @@ public sealed record ForgeUpdateStatus(
 
 /// <summary>
 /// Queries the public sp-mod.com Forge API (v0) for mod lookup, batched update checks,
-/// and streaming archive downloads, with request pacing, Retry-After handling, and 5-minute caching.
+/// and streaming archive downloads, with request pacing, Cache-Control caching, and 429/403 circuit breaking.
 /// </summary>
 [Injectable(InjectionType.Singleton)]
 public sealed class ForgeClient : IDisposable
 {
     public const int EbiFetchForgeModId = 3711;
     private const int BatchSize = 100;
+    private const int MaxResponseCacheEntries = 256;
     private const long MaxDownloadBytes = 8L * 1024 * 1024 * 1024; // 8 GiB
     private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan DefaultResponseCacheTtl = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan MaxResponseCacheTtl = TimeSpan.FromHours(2);
+    private static readonly TimeSpan DefaultBlockDuration = TimeSpan.FromHours(1);
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -92,13 +96,14 @@ public sealed class ForgeClient : IDisposable
 
     private readonly SemaphoreSlim _paceGate = new(1, 1);
     private DateTimeOffset _lastRequestUtc = DateTimeOffset.MinValue;
-    private DateTimeOffset _backoffUntilUtc = DateTimeOffset.MinValue;
-    private bool _lowQuota;
 
     private readonly Lock _cacheLock = new();
+    private DateTimeOffset _blockedUntilUtc = DateTimeOffset.MinValue;
+    private int _blockedStatusCode;
     private string _cacheKey = string.Empty;
     private DateTimeOffset _cachedAtUtc = DateTimeOffset.MinValue;
     private Dictionary<string, ForgeUpdateStatus>? _cachedUpdates;
+    private readonly Dictionary<string, (byte[] Body, DateTimeOffset ExpiresUtc)> _responseCache = new(StringComparer.Ordinal);
 
     public ForgeClient(ServerConfigService configService, ILogger<ForgeClient> logger)
         : this(
@@ -507,6 +512,11 @@ public sealed class ForgeClient : IDisposable
             }
         }
 
+        // Sort deterministically by ForgeId so Cloudflare caches the exact same query URL as a HIT.
+        checkItems.Sort((a, b) => a.ForgeId != b.ForgeId
+            ? a.ForgeId.CompareTo(b.ForgeId)
+            : StringComparer.Ordinal.Compare(a.Version, b.Version));
+
         var keysByForgeId = checkItems
             .GroupBy(i => i.ForgeId)
             .ToDictionary(g => g.Key, g => g.Select(x => x.ModKey).ToList());
@@ -517,7 +527,7 @@ public sealed class ForgeClient : IDisposable
             string modsParam = string.Join(",", batch.Select(b => $"{b.ForgeId}:{b.Version}"));
             string query = $"/mods/updates?mods={Uri.EscapeDataString(modsParam)}&spt_version={Uri.EscapeDataString(sptVersion.Trim())}";
 
-            var env = await GetJsonAsync<ApiEnvelope<UpdatesData>>(query, cancellationToken);
+            var env = await GetJsonAsync<ApiEnvelope<UpdatesData>>(query, cancellationToken, bypassCache: forceRefresh);
             if (env is null || !env.Success || env.Data is null)
             {
                 throw new InvalidOperationException(env?.Message ?? "Forge update check returned an error.");
@@ -597,6 +607,11 @@ public sealed class ForgeClient : IDisposable
 
         foreach (var group in addonItems.GroupBy(a => a.AddonId))
         {
+            if (IsRateLimitBlocked(out _))
+            {
+                break;
+            }
+
             try
             {
                 var addon = await GetAddonAsync(group.Key, cancellationToken);
@@ -664,7 +679,7 @@ public sealed class ForgeClient : IDisposable
         _logger.LogInformation("EbiFetch: starting Forge download from {Url}", uri);
 
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.1");
+        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.2");
 
         using var resp = await _dlHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         resp.EnsureSuccessStatusCode();
@@ -764,6 +779,11 @@ public sealed class ForgeClient : IDisposable
 
         foreach (var group in candidates)
         {
+            if (IsRateLimitBlocked(out _))
+            {
+                break;
+            }
+
             try
             {
                 var info = await GetModAsync(group.Key, cancellationToken);
@@ -799,41 +819,47 @@ public sealed class ForgeClient : IDisposable
         }
     }
 
-    private async Task<T?> GetJsonAsync<T>(string relativePath, CancellationToken cancellationToken)
+    private async Task<T?> GetJsonAsync<T>(string relativePath, CancellationToken cancellationToken, bool bypassCache = false)
     {
-        const int maxAttempts = 4;
-        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        if (!bypassCache && TryGetCachedResponse(relativePath, out byte[] cachedBody))
         {
-            await WaitTurnAsync(cancellationToken);
-
-            using var req = new HttpRequestMessage(HttpMethod.Get, _apiBaseUrl + relativePath);
-            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-            req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.1");
-
-            using var resp = await _apiHttp.SendAsync(req, cancellationToken);
-            NoteRateLimitHeaders(resp.Headers);
-
-            if (resp.StatusCode == HttpStatusCode.TooManyRequests)
-            {
-                var delay = ParseRetryAfter(resp.Headers.RetryAfter, attempt);
-                SetBackoff(delay);
-                if (attempt == maxAttempts - 1)
-                {
-                    throw new HttpRequestException($"Forge rate limit exceeded (HTTP 429); retry in {(int)delay.TotalSeconds}s.");
-                }
-                continue;
-            }
-
-            if (!resp.IsSuccessStatusCode)
-            {
-                throw new HttpRequestException($"Forge API returned HTTP {(int)resp.StatusCode}.");
-            }
-
-            await using var stream = await resp.Content.ReadAsStreamAsync(cancellationToken);
-            return await JsonSerializer.DeserializeAsync<T>(stream, JsonOptions, cancellationToken);
+            return JsonSerializer.Deserialize<T>(cachedBody, JsonOptions);
         }
 
-        throw new HttpRequestException("Forge API request failed after retries.");
+        if (IsRateLimitBlocked(out var blockedEx))
+        {
+            throw blockedEx!;
+        }
+
+        await WaitTurnAsync(cancellationToken);
+
+        using var req = new HttpRequestMessage(HttpMethod.Get, _apiBaseUrl + relativePath);
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.2");
+
+        using var resp = await _apiHttp.SendAsync(req, cancellationToken);
+
+        // sp-mod.com blocks for 1 hour on 429 (>100 req/min) and bans on 403 (>2500 origin req/day); never retry.
+        if (resp.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.Forbidden)
+        {
+            var delay = TripCircuitBreaker(resp.StatusCode, resp.Headers.RetryAfter);
+            throw new HttpRequestException(
+                $"Forge API returned HTTP {(int)resp.StatusCode}; pausing Forge requests for {(int)Math.Ceiling(delay.TotalSeconds)}s.");
+        }
+
+        if (!resp.IsSuccessStatusCode)
+        {
+            throw new HttpRequestException($"Forge API returned HTTP {(int)resp.StatusCode}.");
+        }
+
+        byte[] body = await resp.Content.ReadAsByteArrayAsync(cancellationToken);
+        var ttl = ResolveResponseCacheTtl(resp.Headers.CacheControl);
+        if (ttl > TimeSpan.Zero)
+        {
+            StoreCachedResponse(relativePath, body, ttl);
+        }
+
+        return JsonSerializer.Deserialize<T>(body, JsonOptions);
     }
 
     private async Task WaitTurnAsync(CancellationToken cancellationToken)
@@ -843,16 +869,7 @@ public sealed class ForgeClient : IDisposable
         try
         {
             var now = DateTimeOffset.UtcNow;
-            var interval = _lowQuota && _minInterval < TimeSpan.FromSeconds(1)
-                ? TimeSpan.FromSeconds(1)
-                : _minInterval;
-
-            var next = _lastRequestUtc + interval;
-            if (_backoffUntilUtc > next)
-            {
-                next = _backoffUntilUtc;
-            }
-
+            var next = _lastRequestUtc + _minInterval;
             wait = next > now ? next - now : TimeSpan.Zero;
             _lastRequestUtc = now + wait;
         }
@@ -867,41 +884,132 @@ public sealed class ForgeClient : IDisposable
         }
     }
 
-    private void NoteRateLimitHeaders(HttpResponseHeaders headers)
+    private bool IsRateLimitBlocked(out HttpRequestException? error)
     {
-        if (headers.TryGetValues("X-RateLimit-Remaining", out var vals) &&
-            int.TryParse(vals.FirstOrDefault(), out int remaining))
+        lock (_cacheLock)
         {
-            _lowQuota = remaining < 20;
-        }
-    }
-
-    private void SetBackoff(TimeSpan delay)
-    {
-        var until = DateTimeOffset.UtcNow + delay;
-        if (until > _backoffUntilUtc)
-        {
-            _backoffUntilUtc = until;
-        }
-    }
-
-    private static TimeSpan ParseRetryAfter(RetryConditionHeaderValue? header, int attempt)
-    {
-        if (header?.Delta is { TotalSeconds: > 0 } delta)
-        {
-            return delta > TimeSpan.FromSeconds(60) ? TimeSpan.FromSeconds(60) : delta;
-        }
-
-        if (header?.Date is { } date)
-        {
-            var diff = date - DateTimeOffset.UtcNow;
-            if (diff > TimeSpan.Zero)
+            var remaining = _blockedUntilUtc - DateTimeOffset.UtcNow;
+            if (remaining > TimeSpan.Zero)
             {
-                return diff > TimeSpan.FromSeconds(60) ? TimeSpan.FromSeconds(60) : diff;
+                error = new HttpRequestException(
+                    $"Forge API paused after HTTP {_blockedStatusCode}; retry in {Math.Max(1, (int)Math.Ceiling(remaining.TotalSeconds))}s.");
+                return true;
             }
         }
 
-        return TimeSpan.FromSeconds(Math.Min(2 << attempt, 30));
+        error = null;
+        return false;
+    }
+
+    private TimeSpan TripCircuitBreaker(HttpStatusCode statusCode, RetryConditionHeaderValue? retryAfter)
+    {
+        var delay = ParseBlockDuration(statusCode, retryAfter);
+        var until = DateTimeOffset.UtcNow + delay;
+        lock (_cacheLock)
+        {
+            if (until > _blockedUntilUtc)
+            {
+                _blockedUntilUtc = until;
+                _blockedStatusCode = (int)statusCode;
+            }
+        }
+
+        _logger.LogWarning(
+            "EbiFetch: Forge API returned HTTP {StatusCode}; pausing further Forge API requests for {Seconds}s.",
+            (int)statusCode, (int)Math.Ceiling(delay.TotalSeconds));
+        return delay;
+    }
+
+    private static TimeSpan ParseBlockDuration(HttpStatusCode statusCode, RetryConditionHeaderValue? header)
+    {
+        if (statusCode == HttpStatusCode.TooManyRequests)
+        {
+            if (header?.Delta is { TotalSeconds: > 0 } delta)
+            {
+                return delta > DefaultBlockDuration ? DefaultBlockDuration : delta;
+            }
+
+            if (header?.Date is { } date)
+            {
+                var diff = date - DateTimeOffset.UtcNow;
+                if (diff > TimeSpan.Zero)
+                {
+                    return diff > DefaultBlockDuration ? DefaultBlockDuration : diff;
+                }
+            }
+        }
+
+        return DefaultBlockDuration;
+    }
+
+    private static TimeSpan ResolveResponseCacheTtl(CacheControlHeaderValue? cacheControl)
+    {
+        if (cacheControl is null)
+        {
+            return DefaultResponseCacheTtl;
+        }
+
+        if (cacheControl.NoStore || cacheControl.NoCache)
+        {
+            return TimeSpan.Zero;
+        }
+
+        if (cacheControl.MaxAge is { } maxAge)
+        {
+            if (maxAge <= TimeSpan.Zero)
+            {
+                return TimeSpan.Zero;
+            }
+
+            return maxAge > MaxResponseCacheTtl ? MaxResponseCacheTtl : maxAge;
+        }
+
+        return DefaultResponseCacheTtl;
+    }
+
+    private bool TryGetCachedResponse(string key, out byte[] body)
+    {
+        var now = DateTimeOffset.UtcNow;
+        lock (_cacheLock)
+        {
+            if (_responseCache.TryGetValue(key, out var entry))
+            {
+                if (now < entry.ExpiresUtc)
+                {
+                    body = entry.Body;
+                    return true;
+                }
+
+                _responseCache.Remove(key);
+            }
+        }
+
+        body = [];
+        return false;
+    }
+
+    private void StoreCachedResponse(string key, byte[] body, TimeSpan ttl)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var expires = now + ttl;
+        lock (_cacheLock)
+        {
+            if (!_responseCache.ContainsKey(key) && _responseCache.Count >= MaxResponseCacheEntries)
+            {
+                foreach (var expiredKey in _responseCache.Where(kv => now >= kv.Value.ExpiresUtc).Select(kv => kv.Key).ToList())
+                {
+                    _responseCache.Remove(expiredKey);
+                }
+
+                if (_responseCache.Count >= MaxResponseCacheEntries)
+                {
+                    string oldestKey = _responseCache.OrderBy(kv => kv.Value.ExpiresUtc).First().Key;
+                    _responseCache.Remove(oldestKey);
+                }
+            }
+
+            _responseCache[key] = (body, expires);
+        }
     }
 
     private static string ResolveArchiveFileName(HttpResponseMessage resp)
@@ -1187,6 +1295,11 @@ public sealed class ForgeClient : IDisposable
 
         foreach (var group in candidates)
         {
+            if (IsRateLimitBlocked(out _))
+            {
+                break;
+            }
+
             try
             {
                 var deps = await GetDependenciesAsync(group.Key.ModId, group.Key.LatestVersion, sptVersion, cancellationToken);
