@@ -245,20 +245,13 @@ public sealed class ForgeClientTests
     }
 
     [Fact]
-    public async Task CheckUpdates_HandlesUpdatesCacheFallbackAndRetryAfter()
+    public async Task CheckUpdates_HandlesUpdatesCacheAndSameMinorFallback()
     {
         int calls = 0;
         var handler = new StubHttpHandler(req =>
         {
             calls++;
             string path = req.RequestUri!.PathAndQuery;
-
-            if (calls == 1)
-            {
-                var rateLimited = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
-                rateLimited.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromMilliseconds(1));
-                return rateLimited;
-            }
 
             if (path.StartsWith("/api/v0/mods/updates", StringComparison.Ordinal))
             {
@@ -333,12 +326,103 @@ public sealed class ForgeClientTests
         Assert.Equal("update", result["300"].Status);
         Assert.Equal("1.1.0", result["300"].LatestVersion);
         Assert.Equal("4.1.5", result["300"].FallbackSptTarget);
-        Assert.Equal(3, calls); // 1x 429 + 1x /mods/updates + 1x /mod/300 fallback
+        Assert.Equal(2, calls); // 1x /mods/updates + 1x /mod/300 fallback
 
         // Cached call makes zero extra HTTP requests
         var cached = await client.CheckUpdatesAsync(mods, "4.1.6");
-        Assert.Equal(3, calls);
+        Assert.Equal(2, calls);
         Assert.Equal("1.2.0", cached["100"].LatestVersion);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    public async Task GetJson_StopsImmediatelyAndTripsCircuitBreakerOn429And403(HttpStatusCode statusCode)
+    {
+        int calls = 0;
+        var handler = new StubHttpHandler(_ =>
+        {
+            calls++;
+            var resp = new HttpResponseMessage(statusCode);
+            if (statusCode == HttpStatusCode.TooManyRequests)
+            {
+                resp.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromMinutes(10));
+            }
+            return resp;
+        });
+
+        using var http = new HttpClient(handler);
+        using var client = new ForgeClient(
+            "https://sp-mod.com/api/v0", "https://sp-mod.com", http, http, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
+
+        var ex1 = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetModAsync(100));
+        Assert.Contains(((int)statusCode).ToString(), ex1.Message);
+        Assert.Equal(1, calls); // Never retries
+
+        // Circuit breaker blocks subsequent requests without hitting the network.
+        var ex2 = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetModAsync(200));
+        Assert.Contains("paused", ex2.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task GetModAsync_CachesResponseRespectingCacheControlAndSortsUpdatesQuery()
+    {
+        int modCalls = 0;
+        int noStoreCalls = 0;
+        string? seenUpdatesQuery = null;
+
+        var handler = new StubHttpHandler(req =>
+        {
+            string path = req.RequestUri!.PathAndQuery;
+            if (path.StartsWith("/api/v0/mod/101", StringComparison.Ordinal))
+            {
+                modCalls++;
+                var resp = JsonResponse("""{"success":true,"data":{"id":101,"name":"CachedMod","slug":"cached","versions":[]}}""");
+                resp.Headers.CacheControl = new CacheControlHeaderValue { MaxAge = TimeSpan.FromMinutes(15) };
+                return resp;
+            }
+
+            if (path.StartsWith("/api/v0/mod/102", StringComparison.Ordinal))
+            {
+                noStoreCalls++;
+                var resp = JsonResponse("""{"success":true,"data":{"id":102,"name":"NoStoreMod","slug":"nostore","versions":[]}}""");
+                resp.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+                return resp;
+            }
+
+            if (path.StartsWith("/api/v0/mods/updates", StringComparison.Ordinal))
+            {
+                seenUpdatesQuery = Uri.UnescapeDataString(path);
+                return JsonResponse("""{"success":true,"data":{"updates":[],"up_to_date":[],"blocked_updates":[],"incompatible_with_spt":[]}}""");
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        using var client = new ForgeClient(
+            "https://sp-mod.com/api/v0", "https://sp-mod.com", http, http, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
+
+        var m1 = await client.GetModAsync(101);
+        var m2 = await client.GetModAsync(101);
+        Assert.Equal("CachedMod", m1.Name);
+        Assert.Equal("CachedMod", m2.Name);
+        Assert.Equal(1, modCalls);
+
+        await client.GetModAsync(102);
+        await client.GetModAsync(102);
+        Assert.Equal(2, noStoreCalls);
+
+        var mods = new Dictionary<string, ModEntry>
+        {
+            ["900"] = new() { Name = "Zeta", ForgeId = 900, Version = "1.0.0" },
+            ["100"] = new() { Name = "Alpha", ForgeId = 100, Version = "2.0.0" },
+            ["500"] = new() { Name = "Mid", ForgeId = 500, Version = "1.5.0" }
+        };
+        await client.CheckUpdatesAsync(mods, "5.0.1", forceRefresh: true);
+        Assert.NotNull(seenUpdatesQuery);
+        Assert.Contains("mods=100:2.0.0,500:1.5.0,900:1.0.0", seenUpdatesQuery);
     }
 
     [Fact]
