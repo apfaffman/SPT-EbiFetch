@@ -245,7 +245,7 @@ public sealed class ForgeClientTests
     }
 
     [Fact]
-    public async Task CheckUpdates_HandlesUpdatesCacheAndSameMinorFallback()
+    public async Task CheckUpdates_HandlesUpdatesCacheAndRejectsExcludedPatch()
     {
         int calls = 0;
         var handler = new StubHttpHandler(req =>
@@ -264,6 +264,10 @@ public sealed class ForgeClientTests
                         "current_version": { "mod_id": 100, "name": "Alpha", "slug": "alpha", "version": "1.0.0" },
                         "recommended_version": { "mod_id": 100, "version": "1.2.0", "link": "https://sp-mod.com/mod/download/100/alpha/1.2.0" },
                         "update_reason": "newer"
+                      },
+                      {
+                        "current_version": { "mod_id": 400, "name": "Delta", "slug": "delta", "version": "1.0.0" },
+                        "recommended_version": { "version": "1.1.0", "spt_version_constraint": ">=4.1.7 <4.2.0" }
                       }
                     ],
                     "up_to_date": [
@@ -314,7 +318,8 @@ public sealed class ForgeClientTests
         {
             ["100"] = new() { Name = "Alpha", ForgeId = 100, Version = "1.0.0" },
             ["200"] = new() { Name = "Beta", ForgeId = 200, Version = "2.0.0" },
-            ["300"] = new() { Name = "Gamma", ForgeId = 300, Version = "1.0.0" }
+            ["300"] = new() { Name = "Gamma", ForgeId = 300, Version = "1.0.0" },
+            ["400"] = new() { Name = "Delta", ForgeId = 400, Version = "1.0.0" }
         };
 
         var result = await client.CheckUpdatesAsync(mods, "4.1.6");
@@ -322,10 +327,10 @@ public sealed class ForgeClientTests
         Assert.Equal("update", result["100"].Status);
         Assert.Equal("1.2.0", result["100"].LatestVersion);
         Assert.Equal("up_to_date", result["200"].Status);
-        // Promoted via same-minor 4.1.x fallback!
-        Assert.Equal("update", result["300"].Status);
-        Assert.Equal("1.1.0", result["300"].LatestVersion);
-        Assert.Equal("4.1.5", result["300"].FallbackSptTarget);
+        Assert.Equal("incompatible", result["300"].Status);
+        Assert.Empty(result["300"].FallbackSptTarget);
+        Assert.Equal("incompatible", result["400"].Status);
+        Assert.Empty(result["400"].DownloadUrl);
         Assert.Equal(2, calls); // 1x /mods/updates + 1x /mod/300 fallback
 
         // Cached call makes zero extra HTTP requests
@@ -886,7 +891,7 @@ public sealed class ForgeClientTests
     [InlineData(">=4.1.0 <5.0.0", "5.0.0", SptCompatibility.Incompatible)]
     [InlineData(">=4.1.0 < 5.0.0", "4.1.7", SptCompatibility.CompatibleExact)]
     [InlineData(">=5.0.0 <=5.0.1", "5.0.1", SptCompatibility.CompatibleExact)]
-    [InlineData(">5.0.0 <5.0.2", "5.0.0", SptCompatibility.CompatibleMinor)]
+    [InlineData(">5.0.0 <5.0.2", "5.0.0", SptCompatibility.Incompatible)]
     [InlineData(">5.0.0 <5.0.2", "5.0.1", SptCompatibility.CompatibleExact)]
     [InlineData("~5.0.0", "5.0.1", SptCompatibility.CompatibleExact)]
     [InlineData("^5.0.0", "5.1.0", SptCompatibility.CompatibleExact)]

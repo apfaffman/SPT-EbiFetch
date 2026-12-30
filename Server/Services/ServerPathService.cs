@@ -109,7 +109,9 @@ public sealed class ServerPathService
     {
         string normalized = canonicalRelativePath.Replace('\\', '/').Trim('/');
         string self = ModFolderCanonicalRelative.Trim('/');
-        return normalized.Equals(self, StringComparison.OrdinalIgnoreCase) ||
+        return normalized.StartsWith("BepInEx/config/.ebifetch", StringComparison.OrdinalIgnoreCase) ||
+               normalized.Equals("BepInEx/config/ebifetch-prefs.json", StringComparison.OrdinalIgnoreCase) ||
+               normalized.Equals(self, StringComparison.OrdinalIgnoreCase) ||
                normalized.StartsWith(self + "/", StringComparison.OrdinalIgnoreCase);
     }
 

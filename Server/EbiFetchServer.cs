@@ -16,8 +16,8 @@ public sealed class EbiFetchServer(
 {
     public async Task OnLoadAsync(CancellationToken cancellationToken)
     {
-        installer.SweepStartupDebris();
         await manifestStore.LoadAsync(cancellationToken);
+        installer.SweepStartupDebris();
         await clientStatus.LoadAsync(cancellationToken);
         activityLog.Load();
         string sptVersion = ProgramStatics.SPT_VERSION().ToString();

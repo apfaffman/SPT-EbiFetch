@@ -27,8 +27,10 @@ type ClientPrefs struct {
 
 // ClientLedger matches EbiFetch.Client's .ebifetch-ledger.json schema exactly.
 type ClientLedger struct {
-	SchemaVersion int      `json:"schemaVersion"`
-	ManagedFiles  []string `json:"managedFiles"`
+	SchemaVersion   int               `json:"schemaVersion"`
+	InstalledHashes map[string]string `json:"installedHashes"`
+	OriginalHashes  map[string]string `json:"originalHashes"`
+	ManagedFiles    []string          `json:"managedFiles"`
 }
 
 // StateStore performs thread-safe atomic reads and writes on BepInEx/config state files.
@@ -97,23 +99,20 @@ func (s *StateStore) LoadLedger() (ClientLedger, error) {
 
 	var l ClientLedger
 	if err := json.Unmarshal(raw, &l); err != nil {
-		return ClientLedger{SchemaVersion: 1, ManagedFiles: []string{}}, nil
+		return ClientLedger{}, err
 	}
-	if l.SchemaVersion <= 0 {
-		l.SchemaVersion = 1
+	if l.SchemaVersion < 1 || l.SchemaVersion > 2 {
+		return ClientLedger{}, fmt.Errorf("unsupported ownership ledger version %d", l.SchemaVersion)
 	}
 	l.ManagedFiles = normalizePaths(l.ManagedFiles)
 	return l, nil
 }
 
-func (s *StateStore) SaveLedger(managed []string) error {
+func (s *StateStore) saveOwnership(l ClientLedger, managed []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	l := ClientLedger{
-		SchemaVersion: 1,
-		ManagedFiles:  normalizePaths(managed),
-	}
+	l.SchemaVersion = 2
+	l.ManagedFiles = normalizePaths(managed)
 	return writeJSONAtomically(s.LedgerPath(), l)
 }
 
@@ -142,12 +141,8 @@ func writeJSONAtomically(target string, v any) error {
 		return err
 	}
 	if err := os.Rename(tmpName, target); err != nil {
-		// Windows os.Rename may fail if target exists on older Go/FS combos; remove and retry.
-		_ = os.Remove(target)
-		if err2 := os.Rename(tmpName, target); err2 != nil {
-			_ = os.Remove(tmpName)
-			return fmt.Errorf("committing %s: %w", filepath.Base(target), err2)
-		}
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("committing %s: %w", filepath.Base(target), err)
 	}
 	return nil
 }

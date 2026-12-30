@@ -134,8 +134,8 @@ func TestEvaluateSptUpdate_Matrix(t *testing.T) {
 			health: &ServerHealthResponse{SptVersion: "4.1.7", SptRelease: validRel},
 		},
 		{
-			name:   "major version upgrade blocked",
-			local:  LocalSptInfo{Version: "4.1.7", EftBuild: "48982"},
+			name:  "major version upgrade blocked",
+			local: LocalSptInfo{Version: "4.1.7", EftBuild: "48982"},
 			health: &ServerHealthResponse{
 				SptVersion: "5.0.0",
 				SptRelease: &SptReleaseMetadata{
@@ -231,6 +231,9 @@ func TestIsAllowedSptArchivePath(t *testing.T) {
 }
 
 func TestUpdateSPT_EndToEnd_7zExtractionAndVerification(t *testing.T) {
+	if runtime.GOOS != "darwin" && ((runtime.GOOS != "linux" && runtime.GOOS != "windows") || runtime.GOARCH != "amd64") {
+		t.Skip("fixture creation requires bundled Linux or Windows x64 7-Zip")
+	}
 	sevenZipBin, err := filepath.Abs(filepath.Join("..", "Server", "tools", "linux-x64", "7zzs"))
 	if runtime.GOOS == "windows" {
 		sevenZipBin, err = filepath.Abs(filepath.Join("..", "Server", "tools", "win-x64", "7za.exe"))
@@ -265,6 +268,9 @@ func TestUpdateSPT_EndToEnd_7zExtractionAndVerification(t *testing.T) {
 
 	archivePath := filepath.Join(t.TempDir(), "SPT-4.1.7-40743-2ef1a5a.7z")
 	cmd := exec.Command(sevenZipBin, "a", "-y", archivePath, ".")
+	if runtime.GOOS == "darwin" {
+		cmd = exec.Command("/usr/bin/tar", "--format", "7zip", "-cf", archivePath, "BepInEx", "SPT_Runtime", "LICENSE-BEPINEX.txt")
+	}
 	cmd.Dir = staging
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("failed to create test .7z archive: %v\n%s", err, string(out))

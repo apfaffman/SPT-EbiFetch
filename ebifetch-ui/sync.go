@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	ebifetchUIVersion = "2.0.4"
+	ebifetchUIVersion = "2.1.0-rc1"
 	selfPluginRelPath = "BepInEx/plugins/EbiFetch.dll"
 	oldFileSuffix     = ".ebifetch-old"
 	backupsDirName    = ".ebifetch-backups"
@@ -50,11 +50,11 @@ type ManifestMod struct {
 	Tier           string         `json:"tier"`
 	SyncToHeadless bool           `json:"syncToHeadless"`
 	Version        string         `json:"version"`
-	ForgeId      *int           `json:"forgeId,omitempty"`
-	ForgeUrl     string         `json:"forgeUrl,omitempty"`
-	Description  string         `json:"description"`
-	ConfigPolicy string         `json:"configPolicy"`
-	Files        []ManifestFile `json:"files"`
+	ForgeId        *int           `json:"forgeId,omitempty"`
+	ForgeUrl       string         `json:"forgeUrl,omitempty"`
+	Description    string         `json:"description"`
+	ConfigPolicy   string         `json:"configPolicy"`
+	Files          []ManifestFile `json:"files"`
 }
 
 type ManifestFile struct {
@@ -273,9 +273,17 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 		return SyncResult{}, err
 	}
 
+	if ledger.InstalledHashes == nil {
+		ledger.InstalledHashes = map[string]string{}
+	}
+	if ledger.OriginalHashes == nil {
+		ledger.OriginalHashes = map[string]string{}
+	}
 	prevManaged := make(map[string]string, len(ledger.ManagedFiles))
 	for _, p := range ledger.ManagedFiles {
-		prevManaged[strings.ToLower(p)] = p
+		if ledger.InstalledHashes[strings.ToLower(p)] != "" {
+			prevManaged[strings.ToLower(p)] = p
+		}
 	}
 
 	// Deterministic sorted order for checking.
@@ -305,6 +313,9 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 		}
 
 		_, statErr := os.Stat(fullPath)
+		if statErr != nil && !os.IsNotExist(statErr) {
+			return SyncResult{}, statErr
+		}
 		exists := statErr == nil
 
 		if exists && isSeedIfMissingConfig(entry) {
@@ -318,7 +329,9 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 		if exists {
 			hash, hashErr := hashFileSHA256(fullPath)
 			if hashErr == nil && strings.EqualFold(hash, entry.Sha256) {
-				nextManaged[k] = entry.RelativePath
+				if _, ok := prevManaged[k]; ok {
+					nextManaged[k] = entry.RelativePath
+				}
 				continue
 			}
 		}
@@ -333,6 +346,15 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 		})
 	}
 
+	if err := os.MkdirAll(e.store.configDir, 0755); err != nil {
+		return SyncResult{}, err
+	}
+	stage, err := os.MkdirTemp(e.store.configDir, ".ebifetch-stage-")
+	if err != nil {
+		return SyncResult{}, err
+	}
+	defer os.RemoveAll(stage)
+	staged := func(rel string) string { return filepath.Join(stage, filepath.FromSlash(rel)) }
 	// Bounded concurrent downloads.
 	var (
 		mu       sync.Mutex
@@ -355,7 +377,7 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 				return
 			}
 
-			if err := e.downloadAndVerify(dlCtx, base, prefs.ProfileId, j.file, manifest.SyncServerModsToClients); err != nil {
+			if err := e.downloadAndVerify(dlCtx, base, prefs.ProfileId, j.file, staged(j.file.RelativePath)); err != nil {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err
@@ -387,6 +409,81 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 
 	if firstErr != nil {
 		return SyncResult{}, firstErr
+	}
+
+	if err := ctx.Err(); err != nil {
+		return SyncResult{}, err
+	}
+	originals := filepath.Join(e.store.configDir, ".ebifetch-originals")
+	verifiedOriginal := func(hash string) (string, error) {
+		if _, err := hex.DecodeString(hash); err != nil || len(hash) != 64 {
+			return "", fmt.Errorf("invalid original hash")
+		}
+		filename := filepath.Join(originals, hash)
+		actual, err := hashFileSHA256(filename)
+		if err != nil {
+			return "", err
+		}
+		if actual != hash {
+			return "", fmt.Errorf("original backup is damaged")
+		}
+		return filename, nil
+	}
+	// Persist recovery information before activating any verified downloads.
+	pending := append([]string{}, ledger.ManagedFiles...)
+	for _, job := range jobs {
+		rel := job.file.RelativePath
+		key := strings.ToLower(rel)
+		dest, err := e.resolveSafePath(rel, manifest.SyncServerModsToClients)
+		if err != nil {
+			return SyncResult{}, err
+		}
+		if ledger.OriginalHashes[key] == "" {
+			hash, err := hashFileSHA256(dest)
+			if err != nil && !os.IsNotExist(err) {
+				return SyncResult{}, err
+			}
+			if err == nil && hash != ledger.InstalledHashes[key] {
+				if err := os.MkdirAll(originals, 0700); err != nil {
+					return SyncResult{}, err
+				}
+				backup := filepath.Join(originals, hash)
+				if _, err := os.Stat(backup); os.IsNotExist(err) {
+					temp := filepath.Join(stage, hash)
+					if err := copyFileBestEffort(dest, temp); err != nil {
+						return SyncResult{}, err
+					}
+					if err := os.Rename(temp, backup); err != nil {
+						return SyncResult{}, err
+					}
+				}
+				if _, err := verifiedOriginal(hash); err != nil {
+					return SyncResult{}, err
+				}
+				ledger.OriginalHashes[key] = hash
+			}
+		}
+		hash, err := hashFileSHA256(staged(rel))
+		if err != nil {
+			return SyncResult{}, err
+		}
+		ledger.InstalledHashes[key] = hash
+		pending = append(pending, rel)
+	}
+	if len(jobs) > 0 {
+		if err := e.store.saveOwnership(ledger, pending); err != nil {
+			return SyncResult{}, err
+		}
+	}
+	for _, job := range jobs {
+		rel := job.file.RelativePath
+		dest, err := e.resolveSafePath(rel, manifest.SyncServerModsToClients)
+		if err != nil {
+			return SyncResult{}, err
+		}
+		if err := activateDownload(staged(rel), dest); err != nil {
+			return SyncResult{}, err
+		}
 	}
 
 	// Remove previously managed files no longer desired, plus unmanaged plugins/patchers when strictPruning is on.
@@ -421,6 +518,31 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 		if err != nil {
 			continue
 		}
+		key := strings.ToLower(rel)
+		if installed := ledger.InstalledHashes[key]; installed != "" {
+			current, err := hashFileSHA256(fullPath)
+			if err != nil && !os.IsNotExist(err) {
+				return SyncResult{}, err
+			}
+			if err == nil && current != installed {
+				continue
+			}
+		}
+		if hash := ledger.OriginalHashes[key]; hash != "" {
+			original, err := verifiedOriginal(hash)
+			if err != nil {
+				return SyncResult{}, err
+			}
+			temp := filepath.Join(stage, hash)
+			if err := copyFileBestEffort(original, temp); err != nil {
+				return SyncResult{}, err
+			}
+			if err := activateDownload(temp, fullPath); err != nil {
+				return SyncResult{}, err
+			}
+			result.Removed++
+			continue
+		}
 		removed, failed := e.backupAndRemoveFile(rel, fullPath, &backupRunDir)
 		if failed {
 			// Keep the file in the ledger so a future sync retries cleanup instead of orphaning it.
@@ -451,7 +573,13 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 	for _, rel := range nextManaged {
 		finalManaged = append(finalManaged, rel)
 	}
-	if err := e.store.SaveLedger(finalManaged); err != nil {
+	for key := range ledger.InstalledHashes {
+		if _, ok := nextManaged[key]; !ok {
+			delete(ledger.InstalledHashes, key)
+			delete(ledger.OriginalHashes, key)
+		}
+	}
+	if err := e.store.saveOwnership(ledger, finalManaged); err != nil {
 		return SyncResult{}, err
 	}
 
@@ -718,11 +846,7 @@ func (e *SyncEngine) ReportStatus(ctx context.Context, prefs ClientPrefs, res *S
 	return nil
 }
 
-func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL, profileID string, file DesiredFile, allowServerMods bool) error {
-	destPath, err := e.resolveSafePath(file.RelativePath, allowServerMods)
-	if err != nil {
-		return err
-	}
+func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL, profileID string, file DesiredFile, destPath string) error {
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return err
 	}
@@ -783,16 +907,23 @@ func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL, profileID s
 		return fmt.Errorf("SHA-256 mismatch for %s: expected %s, got %s", file.RelativePath, file.Sha256, actual)
 	}
 
-	if err := os.Rename(partPath, destPath); err != nil {
-		// Windows cannot overwrite an existing or loaded DLL via Rename directly:
-		// try moving the old file aside (swept on next run) before retrying.
-		aside := fmt.Sprintf("%s.%d%s", destPath, time.Now().UnixNano(), oldFileSuffix)
-		if errAside := os.Rename(destPath, aside); errAside != nil {
-			_ = os.Remove(destPath)
+	return os.Rename(partPath, destPath)
+}
+
+func activateDownload(src, dest string) error {
+	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+		return err
+	}
+	if err := os.Rename(src, dest); err != nil {
+		aside := fmt.Sprintf("%s.%d%s", dest, time.Now().UnixNano(), oldFileSuffix)
+		if errAside := os.Rename(dest, aside); errAside != nil {
+			return err
 		}
-		if err2 := os.Rename(partPath, destPath); err2 != nil {
-			_ = os.Remove(partPath)
-			return fmt.Errorf("installing %s: file may be locked by another process (close EscapeFromTarkov.exe / SPT and retry): %w", file.RelativePath, err2)
+		if retry := os.Rename(src, dest); retry != nil {
+			if restore := os.Rename(aside, dest); restore != nil {
+				return fmt.Errorf("restore %s from %s: %w", dest, aside, restore)
+			}
+			return retry
 		}
 	}
 	return nil
@@ -870,18 +1001,18 @@ func (e *SyncEngine) pruneEmptyUnmanagedDirs() {
 
 func (e *SyncEngine) pruneEmptyParents(dir string) {
 	protected := map[string]struct{}{
-		strings.ToLower(e.sptRoot):                                          {},
-		strings.ToLower(filepath.Join(e.sptRoot, "BepInEx")):                {},
-		strings.ToLower(filepath.Join(e.sptRoot, "BepInEx", "plugins")):     {},
-		strings.ToLower(filepath.Join(e.sptRoot, "BepInEx", "config")):           {},
-		strings.ToLower(filepath.Join(e.sptRoot, "BepInEx", "patchers")):                    {},
+		strings.ToLower(e.sptRoot):                                                            {},
+		strings.ToLower(filepath.Join(e.sptRoot, "BepInEx")):                                  {},
+		strings.ToLower(filepath.Join(e.sptRoot, "BepInEx", "plugins")):                       {},
+		strings.ToLower(filepath.Join(e.sptRoot, "BepInEx", "config")):                        {},
+		strings.ToLower(filepath.Join(e.sptRoot, "BepInEx", "patchers")):                      {},
 		strings.ToLower(filepath.Join(e.sptRoot, "EscapeFromTarkov_Data")):                    {},
 		strings.ToLower(filepath.Join(e.sptRoot, "EscapeFromTarkov_Data", "Managed")):         {},
 		strings.ToLower(filepath.Join(e.sptRoot, "EscapeFromTarkov_Data", "StreamingAssets")): {},
 		strings.ToLower(filepath.Join(e.sptRoot, "EscapeFromTarkov_Data", "Plugins")):         {},
 		strings.ToLower(filepath.Join(e.sptRoot, "SPT_Runtime")):                              {},
-		strings.ToLower(filepath.Join(e.sptRoot, "SPT_Runtime", "user")):         {},
-		strings.ToLower(filepath.Join(e.sptRoot, "SPT_Runtime", "user", "mods")): {},
+		strings.ToLower(filepath.Join(e.sptRoot, "SPT_Runtime", "user")):                      {},
+		strings.ToLower(filepath.Join(e.sptRoot, "SPT_Runtime", "user", "mods")):              {},
 	}
 
 	cur := filepath.Clean(dir)
@@ -1019,6 +1150,9 @@ func isAllowedClientRelPath(norm string, allowServerMods bool) bool {
 		return false
 	}
 	lower := strings.ToLower(norm)
+	if strings.HasPrefix(lower, "bepinex/config/.ebifetch") || lower == "bepinex/config/ebifetch-prefs.json" {
+		return false
+	}
 	if strings.HasPrefix(lower, "bepinex/plugins/") ||
 		strings.HasPrefix(lower, "bepinex/config/") ||
 		strings.HasPrefix(lower, "bepinex/patchers/") ||

@@ -9,7 +9,7 @@ public sealed class ArchiveNormalizerTests
     private static bool NeverProtected(string _) => false;
 
     [Fact]
-    public void BuildPlan_NormalizesBackslashesWrappersCasingAndDiscardsClutter()
+    public void BuildPlan_NormalizesBackslashesWrappersCasingAndKeepsTrackedDocs()
     {
         var entries = new List<ArchiveRawEntry>
         {
@@ -29,12 +29,12 @@ public sealed class ArchiveNormalizerTests
             new(@"MyMod-v1.2.3\SPT\user\mods\CoolServer\CHANGELOG.md", 120, 60, false, false),
         };
 
-        string? error = ArchiveNormalizer.BuildPlan(entries, NeverProtected, out var plan);
+        string? error = ArchiveNormalizer.BuildPlan(entries, NeverProtected, true, out var plan, out _, out _);
 
         Assert.Null(error);
         Assert.NotNull(plan);
-        Assert.Equal(5, plan.DiscardedClutter.Count);
-        Assert.Equal(9, plan.Files.Count);
+        Assert.Equal(4, plan.DiscardedClutter.Count);
+        Assert.Equal(10, plan.Files.Count);
 
         Assert.Contains(plan.Files, f => f.RelativePath == "BepInEx/plugins/CoolMod/CoolMod.dll" && f.Side == FileSides.Client);
         Assert.Contains(plan.Files, f => f.RelativePath == "BepInEx/plugins/CoolMod/LICENSE.txt" && f.Side == FileSides.Client);
@@ -48,6 +48,8 @@ public sealed class ArchiveNormalizerTests
     }
 
     [Theory]
+    [InlineData("BepInEx/config/.ebifetch-originals/test")]
+    [InlineData("BepInEx/config/.ebifetch-ledger.json")]
     [InlineData("../evil.dll")]
     [InlineData("BepInEx/plugins/../../evil.dll")]
     [InlineData("/etc/passwd")]
@@ -112,7 +114,7 @@ public sealed class ArchiveNormalizerTests
         Assert.NotNull(errStrict);
         Assert.Null(strictPlan);
         Assert.Equal(1, installable);
-        Assert.Equal(["build-info.json"], untracked);
+        Assert.Equal(["build-info.json", "FORGE-SUBMISSION.md", "README.md"], untracked);
 
         // Opt-in discard installs tracked DLL and counts build-info.json + .md files as discarded
         string? errIgnored = ArchiveNormalizer.BuildPlan(mixed, NeverProtected, true, out var plan, out var remainingUntracked, out int ignoredInstallable);
@@ -133,9 +135,9 @@ public sealed class ArchiveNormalizerTests
     }
 
     [Fact]
-    public void ForEachPlannedFile_ExtractsSolidSevenZipWithClutterSinglePass()
+    public void ForEachPlannedFile_ExtractsSolidSevenZipWithScopeExclusionSinglePass()
     {
-        if (!File.Exists("/usr/bin/7z"))
+        if (!OperatingSystem.IsMacOS() && !File.Exists("/usr/bin/7z"))
         {
             return;
         }
@@ -158,12 +160,17 @@ public sealed class ArchiveNormalizerTests
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
+            if (OperatingSystem.IsMacOS())
+            {
+                psi.FileName = "/usr/bin/tar";
+                psi.Arguments = $"--format 7zip -cf \"{archivePath}\" BepInEx README.md";
+            }
             using var proc = System.Diagnostics.Process.Start(psi)!;
             proc.WaitForExit();
             Assert.Equal(0, proc.ExitCode);
 
             var entries = ArchiveNormalizer.ListEntries(archivePath);
-            string? err = ArchiveNormalizer.BuildPlan(entries, NeverProtected, out var plan);
+            string? err = ArchiveNormalizer.BuildPlan(entries, NeverProtected, true, out var plan, out _, out _);
             Assert.Null(err);
             Assert.NotNull(plan);
             Assert.Equal(3, plan!.Files.Count);
@@ -221,7 +228,7 @@ public sealed class ArchiveNormalizerTests
     }
 
     [Fact]
-    public void Audit_TrackedMarkdownLicense_PreservedWhileReadmeDiscarded()
+    public void Audit_TrackedMarkdownLicense_AndReadmePreserved()
     {
         var entries = new List<ArchiveRawEntry>
         {
@@ -233,7 +240,7 @@ public sealed class ArchiveNormalizerTests
             new("LICENSE.md", 64, 32, false, false)
         };
 
-        string? err = ArchiveNormalizer.BuildPlan(entries, NeverProtected, out var plan);
+        string? err = ArchiveNormalizer.BuildPlan(entries, NeverProtected, true, out var plan, out _, out _);
         Assert.Null(err);
         Assert.NotNull(plan);
 
@@ -242,7 +249,7 @@ public sealed class ArchiveNormalizerTests
         Assert.Contains("BepInEx/plugins/Test/LICENSE.md", paths);
         Assert.Contains("BepInEx/plugins/Test/License.txt", paths);
         Assert.Contains("BepInEx/plugins/Test/LICENSE", paths);
-        Assert.DoesNotContain("BepInEx/plugins/Test/README.md", paths);
+        Assert.Contains("BepInEx/plugins/Test/README.md", paths);
         Assert.DoesNotContain("LICENSE.md", paths);
     }
 }

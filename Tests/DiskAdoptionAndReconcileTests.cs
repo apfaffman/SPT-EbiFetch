@@ -143,7 +143,7 @@ public sealed class DiskAdoptionAndReconcileTests : IDisposable
         WriteFile("BepInEx/config/BepInEx.cfg", "bepinex");
         WriteFile("BepInEx/config/ebifetch-prefs.json", "{}");
 
-        // Unmanaged paired server + client mod + loose plugin + clutter README
+        // Unmanaged paired server + client mod + loose plugin + tracked README
         WriteFile("SPT_Runtime/user/mods/CoolServer/CoolServer.dll", "srv-bin");
         WriteFile("SPT_Runtime/user/mods/CoolServer/README.md", "clutter");
         WriteFile("BepInEx/plugins/CoolClient/CoolClient.dll", "cli-bin");
@@ -151,7 +151,7 @@ public sealed class DiskAdoptionAndReconcileTests : IDisposable
 
         var discovered = _adoption.ScanUnmanaged(_store.GetSnapshot());
         Assert.Equal(3, discovered.Count);
-        Assert.Contains(discovered, d => d.Key == "SPT_Runtime/user/mods/CoolServer" && d.Side == FileSides.Server && d.RelativePaths.Count == 1);
+        Assert.Contains(discovered, d => d.Key == "SPT_Runtime/user/mods/CoolServer" && d.Side == FileSides.Server && d.RelativePaths.Count == 2);
         Assert.Contains(discovered, d => d.Key == "BepInEx/plugins/CoolClient" && d.Side == FileSides.Client && d.RelativePaths.Count == 1);
         Assert.Contains(discovered, d => d.Key == "BepInEx/plugins/LoosePlugin.dll" && d.Side == FileSides.Client);
 
@@ -170,7 +170,7 @@ public sealed class DiskAdoptionAndReconcileTests : IDisposable
             Tier = ModTiers.Enforced
         }, pairedFiles);
 
-        Assert.Equal(2, res.Entry.Files.Count);
+        Assert.Equal(3, res.Entry.Files.Count);
         Assert.False(res.RestartRequired);
 
         // Runtime-generated configs/caches inside already-owned server/client folders must NOT resurface as unmanaged mods,
@@ -217,7 +217,7 @@ public sealed class DiskAdoptionAndReconcileTests : IDisposable
             Tier = ModTiers.Optional
         });
 
-        // Create extra files on disk (a single server config + a client folder containing a DLL and clutter README.md)
+        // Create extra files on disk (a single server config + a client folder containing a DLL and tracked README.md)
         WriteFile("SPT_Runtime/user/mods/ModAServer/Server.dll", "srv-dll-v1");
         WriteFile("BepInEx/plugins/ModAExtra/Helper.dll", "helper-dll");
         WriteFile("BepInEx/plugins/ModAExtra/README.md", "ignored-clutter");
@@ -230,7 +230,7 @@ public sealed class DiskAdoptionAndReconcileTests : IDisposable
         Assert.Contains(suggestions, s => s.RelativePath == "SPT_Runtime/user/mods/ModAServer/Server.dll" && s.Side == FileSides.Server);
         Assert.DoesNotContain(suggestions, s => s.RelativePath.Contains("ModB", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(suggestions, s => s.RelativePath.Contains("EbiFetch.dll", StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(suggestions, s => s.RelativePath.EndsWith("README.md", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(suggestions, s => s.RelativePath.EndsWith("README.md", StringComparison.OrdinalIgnoreCase));
 
         // 1. Update metadata, link Forge mod, add single file + whole directory, and untrack ModA.cfg
         var updated = await _installer.UpdateModAttributesAsync(new ModAttributeUpdateRequest
@@ -250,14 +250,14 @@ public sealed class DiskAdoptionAndReconcileTests : IDisposable
         Assert.Equal(3562, updated.Entry.ForgeId);
         Assert.Equal("https://sp-mod.com/mod/3562/smoker", updated.Entry.ForgeUrl);
         Assert.Equal("Updated description", updated.Entry.Description);
-        Assert.Equal(2, updated.AddedPathCount);
+        Assert.Equal(3, updated.AddedPathCount);
         Assert.Equal(1, updated.RemovedPathCount);
 
-        // Clutter skipped, sides inferred, hashes match disk, untracked file still exists on disk!
-        Assert.Equal(3, updated.Entry.Files.Count);
+        // Documentation retained, sides inferred, hashes match disk, untracked file still exists on disk!
+        Assert.Equal(4, updated.Entry.Files.Count);
         Assert.Contains(updated.Entry.Files, f => f.RelativePath == "SPT_Runtime/user/mods/ModAServer/Server.dll" && f.Side == FileSides.Server && f.Sha256 == Sha("srv-dll-v1"));
         Assert.Contains(updated.Entry.Files, f => f.RelativePath == "BepInEx/plugins/ModAExtra/Helper.dll" && f.Side == FileSides.Client && f.Sha256 == Sha("helper-dll"));
-        Assert.DoesNotContain(updated.Entry.Files, f => f.RelativePath.EndsWith("README.md", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(updated.Entry.Files, f => f.RelativePath.EndsWith("README.md", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(updated.Entry.Files, f => f.RelativePath == "BepInEx/config/ModA.cfg");
         Assert.True(File.Exists(FullPath("BepInEx/config/ModA.cfg")));
 

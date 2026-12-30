@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <OutputType>Library</OutputType>
-    <Version>2.0.4</Version>
+    <Version>2.1.0-rc1</Version>
     <NoDefaultLaunchSettingsFile>true</NoDefaultLaunchSettingsFile>
     <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
@@ -117,6 +117,7 @@
 
     <MakeDir Directories="$(TempPackageDir)\BepInEx\plugins" />
     <Copy SourceFiles="$(ClientPluginSource)" DestinationFolder="$(TempPackageDir)\BepInEx\plugins" />
+    <WriteLinesToFile File="$(ModPackageDir)\ebifetch-release.json" Lines='{"product":"EbiFetch","sptSeries":"5.0","version":"$(Version)"}' Overwrite="true" />
     <ZipDirectory SourceDirectory="$(TempPackageDir)" DestinationFile="$(ProjectDir)..\$(ZipFileName)" Overwrite="true" />
 
     <RemoveDir Directories="$(TempPackageDir)" />

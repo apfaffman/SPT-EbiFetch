@@ -290,13 +290,12 @@ public sealed class DiskAdoptionService(ServerPathService paths)
         paths.IsProtectedSelfPath(canonicalDir) ||
         canonicalDir.Equals("BepInEx/plugins/spt", StringComparison.OrdinalIgnoreCase) ||
         canonicalDir.Equals("BepInEx/plugins/sptushonka", StringComparison.OrdinalIgnoreCase) ||
-        canonicalDir.Equals("BepInEx/config/.ebifetch-backups", StringComparison.OrdinalIgnoreCase);
+        canonicalDir.StartsWith("BepInEx/config/.ebifetch", StringComparison.OrdinalIgnoreCase);
 
     private bool IsExcludedFile(string canonical, HashSet<string> tracked)
     {
         if (tracked.Contains(canonical) ||
             paths.IsProtectedSelfPath(canonical) ||
-            ArchiveNormalizer.IsClutterPath(canonical) ||
             ProtectedConfigFiles.Contains(canonical))
         {
             return true;
@@ -307,7 +306,7 @@ public sealed class DiskAdoptionService(ServerPathService paths)
                canonical.StartsWith("BepInEx/plugins/sptushonka/", StringComparison.OrdinalIgnoreCase) ||
                canonical.Equals("BepInEx/patchers/spt-prepatch.dll", StringComparison.OrdinalIgnoreCase) ||
                canonical.Equals("BepInEx/patchers/sptushonka-prepatch.dll", StringComparison.OrdinalIgnoreCase) ||
-               canonical.StartsWith("BepInEx/config/.ebifetch-backups/", StringComparison.OrdinalIgnoreCase) ||
+               canonical.StartsWith("BepInEx/config/.ebifetch", StringComparison.OrdinalIgnoreCase) ||
                canonical.StartsWith("BepInEx/plugins/Fika/Fika.Headless", StringComparison.OrdinalIgnoreCase) ||
                canonical.StartsWith("BepInEx/plugins/Fika/LICENSE-HEADLESS", StringComparison.OrdinalIgnoreCase) ||
                canonical.EndsWith(".ebifetch-old", StringComparison.OrdinalIgnoreCase) ||

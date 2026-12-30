@@ -110,6 +110,11 @@ public sealed class EbiFetchHttpListener : IHttpListener
 
     public async Task HandleAsync(MongoId sessionId, HttpContext context, CancellationToken cancellationToken = default)
     {
+        if (_manifestStore.InstallPending)
+        {
+            context.Response.StatusCode = 503;
+            return;
+        }
         string path = context.Request.Path.Value ?? string.Empty;
         string method = context.Request.Method;
 
@@ -215,7 +220,14 @@ public sealed class EbiFetchHttpListener : IHttpListener
             return;
         }
 
-        var manifest = await _manifestStore.RehashModifiedFilesAsync(cancellationToken);
+        await _manifestStore.RehashModifiedFilesAsync(cancellationToken);
+        using var read = _manifestStore.TryReadFiles();
+        if (read is null)
+        {
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            return;
+        }
+        var manifest = _manifestStore.GetSnapshot();
 
         // Never leak the server's secret LogUploadToken on the unauthenticated manifest endpoint.
         var publicMods = new Dictionary<string, ModEntry>(manifest.Mods, StringComparer.OrdinalIgnoreCase);
@@ -262,6 +274,12 @@ public sealed class EbiFetchHttpListener : IHttpListener
         string encodedRelativePath,
         CancellationToken cancellationToken)
     {
+        using var read = _manifestStore.TryReadFiles();
+        if (read is null)
+        {
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            return;
+        }
         var snapshot = _manifestStore.GetSnapshot();
         if (!IsSyncRequestAuthorized(context, snapshot))
         {

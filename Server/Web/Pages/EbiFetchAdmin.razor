@@ -1280,7 +1280,7 @@
                                             }
                                         </ul>
                                         <MudText Typo="Typo.caption" Color="Color.Secondary">
-                                            You can discard these untracked files and install the remaining <strong>@_pendingUntracked.InstallableFileCount</strong> valid mod file(s), or cancel the install.
+                                            You can exclude these files and install the remaining <strong>@_pendingUntracked.InstallableFileCount</strong> valid mod file(s), or cancel the install.
                                         </MudText>
                                         <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
                                             <MudButton Variant="Variant.Filled"
@@ -1288,7 +1288,7 @@
                                                        StartIcon="@Icons.Material.Filled.CleaningServices"
                                                        Disabled="@_isBusy"
                                                        OnClick="ConfirmDiscardUntrackedAsync">
-                                                Discard Untracked &amp; Install (@_pendingUntracked.InstallableFileCount file(s))
+                                                Exclude Out-of-Scope Files &amp; Install (@_pendingUntracked.InstallableFileCount file(s))
                                             </MudButton>
                                             <MudButton Variant="Variant.Text"
                                                        Disabled="@_isBusy"
@@ -3412,6 +3412,25 @@
         });
     }
 
+    private async Task<ModInstallResult> InstallWithScopeReviewAsync(string archivePath, ModInstallRequest request,
+        CancellationToken cancellationToken = default, IProgress<ModInstallProgress>? progress = null)
+    {
+        try
+        {
+            return await Installer.InstallOrUpdateFromArchiveAsync(archivePath, request, cancellationToken, progress);
+        }
+        catch (ArchiveUntrackedFilesException ex)
+        {
+            var preview = string.Join("\n", ex.UntrackedFiles.Take(20));
+            var prompt = $"{request.Name} includes {ex.UntrackedFiles.Count} files outside tracked folders.\n{preview}\n" +
+                "OK installs only tracked files. Cancel skips this installation.";
+            if (!await JS.InvokeAsync<bool>("confirm", cancellationToken, prompt))
+                throw new InvalidOperationException("Installation cancelled during file review.");
+            return await Installer.InstallOrUpdateFromArchiveAsync(archivePath,
+                request with { IgnoreUntrackedFiles = true }, cancellationToken, progress);
+        }
+    }
+
     private List<(string ModId, ModEntry Mod, ForgeUpdateStatus Update)> GetSafeAvailableUpdates()
     {
         var list = new List<(string, ModEntry, ForgeUpdateStatus)>();
@@ -3664,7 +3683,7 @@
                 ? await ForgeClient.GetAddonAsync(resourceId)
                 : await ForgeClient.GetModAsync(resourceId);
 
-            var matched = ForgeClient.SelectBestVersion(info.Versions, _sptVersion, existing.Version, requireCompatible: !isAddon);
+            var matched = ForgeClient.SelectRepairVersion(info.Versions, _sptVersion, existing, isAddon);
             bool usedFallbackVersion = matched is not null &&
                 !matched.Version.Equals(existing.Version, StringComparison.OrdinalIgnoreCase);
             if (matched is null || string.IsNullOrWhiteSpace(matched.DownloadUrl))
@@ -3679,7 +3698,7 @@
             string? dlDir = Path.GetDirectoryName(archivePath);
             try
             {
-                var result = await Installer.InstallOrUpdateFromArchiveAsync(archivePath, new ModInstallRequest
+                var result = await InstallWithScopeReviewAsync(archivePath, new ModInstallRequest
                 {
                     ModId = modId,
                     Name = existing.Name,
@@ -3690,8 +3709,7 @@
                     ForgeUrl = string.IsNullOrWhiteSpace(existing.ForgeUrl) ? info.DetailUrl : existing.ForgeUrl,
                     Description = existing.Description,
                     ConfigPolicy = existing.ConfigPolicy,
-                    PreserveExistingConfigs = true,
-                    IgnoreUntrackedFiles = true
+                    PreserveExistingConfigs = true
                 }, progress: CreateInstallProgress());
 
                 ForgeClient.InvalidateUpdateCache();
@@ -3728,32 +3746,32 @@
         string progressPrefix,
         CancellationToken cancellationToken)
     {
-        string downloadUrl = update.DownloadUrl;
+        string downloadUrl;
         string detailUrl = update.DetailUrl;
         bool isAddon = ForgeClient.TryParseAddonId(existing.ForgeUrl, out int addonId) ||
                        ForgeClient.TryParseAddonId(modId, out addonId);
-        if (string.IsNullOrWhiteSpace(downloadUrl))
+        // Revalidate the target build even when the update API supplied a direct link.
+        int resourceId = isAddon ? addonId : (existing.ForgeId ?? update.ModId);
+        if (resourceId <= 0)
         {
-            int resourceId = isAddon ? addonId : (existing.ForgeId ?? update.ModId);
-            if (resourceId <= 0)
-            {
-                throw new InvalidOperationException($"Cannot resolve download URL for '{existing.Name}': missing Forge ID.");
-            }
+            throw new InvalidOperationException($"Cannot resolve download URL for '{existing.Name}': missing Forge ID.");
+        }
 
-            var info = isAddon
-                ? await ForgeClient.GetAddonAsync(resourceId, cancellationToken)
-                : await ForgeClient.GetModAsync(resourceId, cancellationToken);
-            var matched = ForgeClient.SelectBestVersion(info.Versions, _sptVersion, update.LatestVersion, requireCompatible: !isAddon);
-            if (matched is null || string.IsNullOrWhiteSpace(matched.DownloadUrl))
-            {
-                throw new InvalidOperationException($"Forge did not return a download URL for {existing.Name} {update.LatestVersion}.");
-            }
+        var info = isAddon
+            ? await ForgeClient.GetAddonAsync(resourceId, cancellationToken)
+            : await ForgeClient.GetModAsync(resourceId, cancellationToken);
+        var matched = ForgeClient.SelectBestVersion(info.Versions, _sptVersion, update.LatestVersion, requireCompatible: !isAddon);
+        if (matched is null || string.IsNullOrWhiteSpace(matched.DownloadUrl))
+        {
+            throw new InvalidOperationException($"Forge did not return a download URL for {existing.Name} {update.LatestVersion}.");
+        }
 
-            downloadUrl = matched.DownloadUrl;
-            if (string.IsNullOrWhiteSpace(detailUrl))
-            {
-                detailUrl = info.DetailUrl;
-            }
+        if (!matched.Version.Equals(update.LatestVersion, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The selected update is no longer available. Refresh Forge updates.");
+        downloadUrl = matched.DownloadUrl;
+        if (string.IsNullOrWhiteSpace(detailUrl))
+        {
+            detailUrl = info.DetailUrl;
         }
 
         string archivePath = await ForgeClient.DownloadArchiveAsync(
@@ -3764,7 +3782,7 @@
         string? dlDir = Path.GetDirectoryName(archivePath);
         try
         {
-            var result = await Installer.InstallOrUpdateFromArchiveAsync(archivePath, new ModInstallRequest
+            var result = await InstallWithScopeReviewAsync(archivePath, new ModInstallRequest
             {
                 ModId = modId,
                 Name = existing.Name,
@@ -3774,8 +3792,7 @@
                 ForgeId = isAddon ? null : (existing.ForgeId ?? (update.ModId > 0 ? update.ModId : null)),
                 ForgeUrl = existing.ForgeUrl ?? detailUrl,
                 Description = existing.Description,
-                ConfigPolicy = existing.ConfigPolicy,
-                IgnoreUntrackedFiles = true
+                ConfigPolicy = existing.ConfigPolicy
             }, cancellationToken, progress: CreateInstallProgress());
 
             _updates.Remove(modId);
@@ -4198,7 +4215,7 @@
                 ResetForgeForm();
             }
             Notify(
-                $"Installed {item.Name} {selected.Version} ({result.AddedOrUpdatedCount} files, {result.DiscardedClutterCount} clutter discarded).",
+                $"Installed {item.Name} {selected.Version} ({result.AddedOrUpdatedCount} files, {result.DiscardedClutterCount} out-of-scope files excluded).",
                 Severity.Success);
         });
     }
@@ -4344,7 +4361,7 @@
                 RefreshManifestState();
                 ResetGitForm();
                 Notify(
-                    $"Installed {name} {version} from {provider} ({result.AddedOrUpdatedCount} files, {result.DiscardedClutterCount} clutter discarded).",
+                    $"Installed {name} {version} from {provider} ({result.AddedOrUpdatedCount} files, {result.DiscardedClutterCount} out-of-scope files excluded).",
                     Severity.Success);
             }
             catch (ArchiveUntrackedFilesException ex)
@@ -4439,7 +4456,7 @@
                     const replacedNote = Array.isArray(data.replacedModIds) && data.replacedModIds.length > 0
                         ? ', replaced ' + data.replacedModIds.join(', ')
                         : '';
-                    return { ok: true, message: 'Installed ' + data.modId + ' (' + data.addedOrUpdatedCount + ' files, ' + data.discardedClutterCount + ' clutter discarded' + replacedNote + ').' };
+                    return { ok: true, message: 'Installed ' + data.modId + ' (' + data.addedOrUpdatedCount + ' files, ' + data.discardedClutterCount + ' out-of-scope files excluded' + replacedNote + ').' };
                 })()
                 """);
 
@@ -4539,7 +4556,7 @@
                         ResetGitForm();
                     }
                     Notify(
-                        $"Installed {pending.IncomingName} {pending.IncomingVersion} ({result.AddedOrUpdatedCount} files, {result.DiscardedClutterCount} untracked/clutter discarded).",
+                        $"Installed {pending.IncomingName} {pending.IncomingVersion} ({result.AddedOrUpdatedCount} files, {result.DiscardedClutterCount} out-of-scope files excluded).",
                         Severity.Success);
                 }
                 catch (ModOwnershipConflictException ex)
@@ -5320,7 +5337,7 @@
                         dlDir = Path.GetDirectoryName(archivePath);
 
                         string canonicalId = string.IsNullOrWhiteSpace(m.ModId) ? info.CanonicalModId : m.ModId;
-                        var res = await Installer.InstallOrUpdateFromArchiveAsync(archivePath, new ModInstallRequest
+                        var res = await InstallWithScopeReviewAsync(archivePath, new ModInstallRequest
                         {
                             ModId = canonicalId,
                             Name = string.IsNullOrWhiteSpace(m.Name) ? info.Name : m.Name,
@@ -5332,8 +5349,7 @@
                             ForgeUrl = string.IsNullOrWhiteSpace(m.ForgeUrl) ? info.DetailUrl : m.ForgeUrl,
                             Description = string.IsNullOrWhiteSpace(m.Description) ? info.Description : m.Description,
                             ConfigPolicy = normPolicy,
-                            PreserveExistingConfigs = _importPreserveConfigs,
-                            IgnoreUntrackedFiles = true
+                            PreserveExistingConfigs = _importPreserveConfigs
                         }, ct, CreateInstallProgress(stepPrefix));
 
                         _manifest = ManifestStore.GetSnapshot();
