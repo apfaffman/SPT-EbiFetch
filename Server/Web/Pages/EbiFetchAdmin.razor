@@ -532,8 +532,8 @@
                                             @if (isForgeTracked)
                                             {
                                                 string pinTip = mod.PinVersion
-                                                    ? $"Pinned to {mod.Version} (skipped by Update All — click to unpin)"
-                                                    : $"Pin to {mod.Version} (skip during Update All)";
+                                                    ? $"Pinned to {mod.Version} (updates locked — click to unpin)"
+                                                    : $"Pin to {mod.Version} (lock version against updates)";
                                                 <MudTooltip Text="@pinTip">
                                                     <MudIconButton Icon="@(mod.PinVersion ? Icons.Material.Filled.PushPin : Icons.Material.Outlined.PushPin)"
                                                                    Color="@(mod.PinVersion ? Color.Warning : Color.Default)"
@@ -560,34 +560,48 @@
                                         }
                                         else if (upd.Status == "update")
                                         {
-                                            string tip = mod.PinVersion
-                                                ? $"Pinned to {mod.Version} (skipped by Update All) — click to install {upd.LatestVersion} anyway"
-                                                : (!string.IsNullOrWhiteSpace(upd.FallbackSptTarget)
-                                                    ? $"Update to {upd.LatestVersion} (targets SPT {upd.FallbackSptTarget})"
-                                                    : (!string.IsNullOrWhiteSpace(upd.Reason)
-                                                        ? $"Update to {upd.LatestVersion}: {upd.Reason}"
-                                                        : $"Click to download and install {upd.LatestVersion}"));
-                                            bool canUpdate = !string.IsNullOrWhiteSpace(upd.DownloadUrl) ||
-                                                             (!string.IsNullOrWhiteSpace(upd.LatestVersion) && (upd.ModId > 0 || mod.ForgeId is > 0));
-                                            if (canUpdate)
+                                            if (mod.PinVersion)
                                             {
-                                                <MudTooltip Text="@tip">
-                                                    <MudButton Size="Size.Small"
-                                                               Variant="@(mod.PinVersion ? Variant.Outlined : Variant.Filled)"
-                                                               Color="Color.Warning"
-                                                               StartIcon="@Icons.Material.Filled.SystemUpdateAlt"
-                                                               Disabled="@_isBusy"
-                                                               Style="text-transform:none; padding:2px 8px; min-height:24px;"
-                                                               OnClick="@(() => ApplyForgeUpdateAsync(modId, mod, upd))">
+                                                <MudTooltip Text="@($"Pinned to {mod.Version} — unpin to update to {upd.LatestVersion}")">
+                                                    <MudChip T="string"
+                                                             Size="Size.Small"
+                                                             Color="Color.Warning"
+                                                             Variant="Variant.Outlined"
+                                                             Icon="@Icons.Material.Filled.PushPin"
+                                                             Style="margin:0; height:22px; opacity:0.8;">
                                                         @upd.LatestVersion
-                                                    </MudButton>
+                                                    </MudChip>
                                                 </MudTooltip>
                                             }
                                             else
                                             {
-                                                <MudChip T="string" Size="Size.Small" Color="Color.Warning" Variant="@(mod.PinVersion ? Variant.Outlined : Variant.Filled)" Style="margin:0; height:22px;">
-                                                    @upd.LatestVersion
-                                                </MudChip>
+                                                string tip = !string.IsNullOrWhiteSpace(upd.FallbackSptTarget)
+                                                    ? $"Update to {upd.LatestVersion} (targets SPT {upd.FallbackSptTarget})"
+                                                    : (!string.IsNullOrWhiteSpace(upd.Reason)
+                                                        ? $"Update to {upd.LatestVersion}: {upd.Reason}"
+                                                        : $"Click to download and install {upd.LatestVersion}");
+                                                bool canUpdate = !string.IsNullOrWhiteSpace(upd.DownloadUrl) ||
+                                                                 (!string.IsNullOrWhiteSpace(upd.LatestVersion) && (upd.ModId > 0 || mod.ForgeId is > 0));
+                                                if (canUpdate)
+                                                {
+                                                    <MudTooltip Text="@tip">
+                                                        <MudButton Size="Size.Small"
+                                                                   Variant="Variant.Filled"
+                                                                   Color="Color.Warning"
+                                                                   StartIcon="@Icons.Material.Filled.SystemUpdateAlt"
+                                                                   Disabled="@_isBusy"
+                                                                   Style="text-transform:none; padding:2px 8px; min-height:24px;"
+                                                                   OnClick="@(() => ApplyForgeUpdateAsync(modId, mod, upd))">
+                                                            @upd.LatestVersion
+                                                        </MudButton>
+                                                    </MudTooltip>
+                                                }
+                                                else
+                                                {
+                                                    <MudChip T="string" Size="Size.Small" Color="Color.Warning" Variant="Variant.Filled" Style="margin:0; height:22px;">
+                                                        @upd.LatestVersion
+                                                    </MudChip>
+                                                }
                                             }
                                         }
                                         else if (upd.Status == "up_to_date")
@@ -605,7 +619,8 @@
                                                    upd.Reason.StartsWith("Dependency ", StringComparison.OrdinalIgnoreCase)
                                                     ? upd.Reason
                                                     : $"Forge block reason: {upd.Reason}");
-                                            bool canOverride = !string.IsNullOrWhiteSpace(upd.LatestVersion) &&
+                                            bool canOverride = !mod.PinVersion &&
+                                                               !string.IsNullOrWhiteSpace(upd.LatestVersion) &&
                                                                (!string.IsNullOrWhiteSpace(upd.DownloadUrl) || upd.ModId > 0 || mod.ForgeId is > 0);
                                             if (_pendingBlockedUpdateModId == modId && canOverride)
                                             {
@@ -632,9 +647,9 @@
                                             }
                                             else
                                             {
-                                                string blockedTip = canOverride
-                                                    ? $"{reasonText} Click to update anyway."
-                                                    : reasonText;
+                                                string blockedTip = mod.PinVersion
+                                                    ? $"Pinned to {mod.Version} — unpin to override ({reasonText})"
+                                                    : (canOverride ? $"{reasonText} Click to update anyway." : reasonText);
                                                 <MudTooltip Text="@blockedTip">
                                                     <MudChip T="string"
                                                              Size="Size.Small"
@@ -3311,10 +3326,19 @@
             int avail = _updates.Values.Count(u => u.Status == "update");
             int blocked = _updates.Values.Count(u => u.Status == "blocked");
             string selfNote = _selfUpdate is not null ? $" EbiFetch v{_selfUpdate.Version} available!" : string.Empty;
+            string? rateWarn = ForgeClient.ActiveRateLimitWarning;
             string summary = blocked > 0
                 ? $"Checked {_updates.Count} Forge-linked mod(s): {avail} update(s), {blocked} blocked.{selfNote}"
                 : $"Checked {_updates.Count} Forge-linked mod(s): {avail} update(s) available.{selfNote}";
-            Notify(summary, Severity.Info);
+            if (!string.IsNullOrEmpty(rateWarn))
+            {
+                summary = $"{summary} {rateWarn}";
+                Notify(summary, Severity.Warning);
+            }
+            else
+            {
+                Notify(summary, Severity.Info);
+            }
         });
     }
 
@@ -3604,6 +3628,11 @@
 
     private async Task ApplyForgeUpdateAsync(string modId, ModEntry existing, ForgeUpdateStatus update)
     {
+        if (existing.PinVersion)
+        {
+            Notify($"{existing.Name} is pinned to v{existing.Version}. Unpin it before updating.", Severity.Warning);
+            return;
+        }
         _pendingBlockedUpdateModId = null;
         await RunBusyAsync($"Downloading {existing.Name} {update.LatestVersion}...", async () =>
         {

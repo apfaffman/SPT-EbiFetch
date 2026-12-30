@@ -426,6 +426,165 @@ public sealed class ForgeClientTests
     }
 
     [Fact]
+    public async Task CheckUpdates_BatchesFallbackAndMissingDependencyLookups()
+    {
+        int modsBatchCalls = 0;
+        int depsBatchCalls = 0;
+        string? seenModsQuery = null;
+        string? seenDepsQuery = null;
+
+        var handler = new StubHttpHandler(req =>
+        {
+            string path = Uri.UnescapeDataString(req.RequestUri!.PathAndQuery);
+            if (path.StartsWith("/api/v0/mods/updates", StringComparison.Ordinal))
+            {
+                const string updatesJson = """
+                {
+                  "success": true,
+                  "data": {
+                    "updates": [],
+                    "up_to_date": [],
+                    "incompatible_with_spt": [
+                      { "mod_id": 400, "name": "Delta", "slug": "delta", "version": "1.0.0", "reason": "no_version_for_spt" },
+                      { "mod_id": 300, "name": "Gamma", "slug": "gamma", "version": "1.0.0", "reason": "no_version_for_spt" }
+                    ],
+                    "blocked_updates": [
+                      {
+                        "current_version": { "mod_id": 600, "name": "Mod600", "slug": "mod600", "version": "1.0.0" },
+                        "latest_version": { "version": "1.2.0" },
+                        "block_reason": "missing_dependency"
+                      },
+                      {
+                        "current_version": { "mod_id": 500, "name": "Mod500", "slug": "mod500", "version": "1.0.0" },
+                        "latest_version": { "version": "2.0.0" },
+                        "block_reason": "missing_dependency"
+                      }
+                    ]
+                  }
+                }
+                """;
+                return JsonResponse(updatesJson);
+            }
+
+            if (path.StartsWith("/api/v0/mods?filter[id]=", StringComparison.Ordinal))
+            {
+                modsBatchCalls++;
+                seenModsQuery = path;
+                const string modsJson = """
+                {
+                  "success": true,
+                  "data": [
+                    {
+                      "id": 300, "name": "Gamma", "slug": "gamma",
+                      "versions": [{ "id": 1, "version": "1.1.0", "link": "https://sp-mod.com/dl/300/1.1.0", "spt_version_constraint": "~5.0.0" }]
+                    },
+                    {
+                      "id": 400, "name": "Delta", "slug": "delta",
+                      "versions": [{ "id": 2, "version": "1.0.0", "link": "https://sp-mod.com/dl/400/1.0.0", "spt_version_constraint": "~5.0.0" }]
+                    }
+                  ]
+                }
+                """;
+                return JsonResponse(modsJson);
+            }
+
+            if (path.StartsWith("/api/v0/mods/dependencies", StringComparison.Ordinal))
+            {
+                depsBatchCalls++;
+                seenDepsQuery = path;
+                const string depsJson = """
+                {
+                  "success": true,
+                  "data": {
+                    "500:2.0.0": [{ "id": 999, "name": "ReqLib", "slug": "reqlib", "dependencies": [] }],
+                    "600:1.2.0": [{ "id": 998, "name": "OtherLib", "slug": "otherlib", "dependencies": [] }]
+                  }
+                }
+                """;
+                return JsonResponse(depsJson);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        using var client = new ForgeClient(
+            "https://sp-mod.com/api/v0", "https://sp-mod.com", http, http, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
+
+        var mods = new Dictionary<string, ModEntry>
+        {
+            ["300"] = new() { Name = "Gamma", ForgeId = 300, Version = "1.0.0" },
+            ["400"] = new() { Name = "Delta", ForgeId = 400, Version = "1.0.0" },
+            ["500"] = new() { Name = "Mod500", ForgeId = 500, Version = "1.0.0" },
+            ["600"] = new() { Name = "Mod600", ForgeId = 600, Version = "1.0.0" }
+        };
+
+        var result = await client.CheckUpdatesAsync(mods, "5.0.1", forceRefresh: true);
+
+        Assert.Equal(1, modsBatchCalls);
+        Assert.Equal(1, depsBatchCalls);
+        Assert.Contains("filter[id]=300,400", seenModsQuery);
+        Assert.Contains("mods=500:2.0.0,600:1.2.0", seenDepsQuery);
+        Assert.Equal("update", result["300"].Status);
+        Assert.Equal("1.1.0", result["300"].LatestVersion);
+        Assert.Equal("up_to_date", result["400"].Status);
+        Assert.Contains("ReqLib (#999)", result["500"].Reason);
+        Assert.Contains("OtherLib (#998)", result["600"].Reason);
+        Assert.Null(client.ActiveRateLimitWarning);
+    }
+
+    [Fact]
+    public async Task CheckUpdates_ExposesRateLimitWarningOnMidCheck429()
+    {
+        int calls = 0;
+        var handler = new StubHttpHandler(req =>
+        {
+            calls++;
+            string path = req.RequestUri!.PathAndQuery;
+            if (path.StartsWith("/api/v0/mods/updates", StringComparison.Ordinal))
+            {
+                const string updatesJson = """
+                {
+                  "success": true,
+                  "data": {
+                    "updates": [],
+                    "up_to_date": [],
+                    "blocked_updates": [],
+                    "incompatible_with_spt": [
+                      { "mod_id": 300, "name": "Gamma", "slug": "gamma", "version": "1.0.0", "reason": "no_version_for_spt" },
+                      { "mod_id": 400, "name": "Delta", "slug": "delta", "version": "1.0.0", "reason": "no_version_for_spt" }
+                    ]
+                  }
+                }
+                """;
+                return JsonResponse(updatesJson);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+        });
+
+        using var http = new HttpClient(handler);
+        using var client = new ForgeClient(
+            "https://sp-mod.com/api/v0", "https://sp-mod.com", http, http, TimeSpan.Zero, NullLogger<ForgeClient>.Instance);
+
+        var mods = new Dictionary<string, ModEntry>
+        {
+            ["300"] = new() { Name = "Gamma", ForgeId = 300, Version = "1.0.0" },
+            ["400"] = new() { Name = "Delta", ForgeId = 400, Version = "1.0.0" }
+        };
+
+        var result = await client.CheckUpdatesAsync(mods, "5.0.1", forceRefresh: true);
+        Assert.Equal("incompatible", result["300"].Status);
+        Assert.NotNull(client.ActiveRateLimitWarning);
+        Assert.Contains("429", client.ActiveRateLimitWarning);
+        Assert.Equal(2, calls);
+
+        // Forced follow-up hits the circuit breaker immediately without sending any HTTP request.
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.CheckUpdatesAsync(mods, "5.0.1", forceRefresh: true));
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
     public async Task GetModAsync_HandlesNullAndStringContentLength()
     {
         const string modJson = """

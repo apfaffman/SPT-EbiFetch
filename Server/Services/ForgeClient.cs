@@ -74,6 +74,7 @@ public sealed class ForgeClient : IDisposable
 {
     public const int EbiFetchForgeModId = 3711;
     private const int BatchSize = 100;
+    private const int DetailBatchSize = 50;
     private const int MaxResponseCacheEntries = 256;
     private const long MaxDownloadBytes = 8L * 1024 * 1024 * 1024; // 8 GiB
     private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(5);
@@ -111,7 +112,7 @@ public sealed class ForgeClient : IDisposable
             configService.Current.ForgeSiteUrl,
             apiHttp: null,
             dlHttp: null,
-            minInterval: TimeSpan.FromMilliseconds(250),
+            minInterval: TimeSpan.FromMilliseconds(700),
             logger: logger)
     {
     }
@@ -270,6 +271,24 @@ public sealed class ForgeClient : IDisposable
 
         isAddon = false;
         return TryParseModId(input, out id);
+    }
+
+    public string? ActiveRateLimitWarning
+    {
+        get
+        {
+            lock (_cacheLock)
+            {
+                var remaining = _blockedUntilUtc - DateTimeOffset.UtcNow;
+                if (remaining > TimeSpan.Zero)
+                {
+                    int mins = Math.Max(1, (int)Math.Ceiling(remaining.TotalMinutes));
+                    return $"Forge API rate-limited (HTTP {_blockedStatusCode}); remaining lookups paused (~{mins}m).";
+                }
+            }
+
+            return null;
+        }
     }
 
     public async Task<ForgeModInfo> GetModAsync(int modId, CancellationToken cancellationToken = default)
@@ -640,11 +659,14 @@ public sealed class ForgeClient : IDisposable
             }
         }
 
-        lock (_cacheLock)
+        if (!IsRateLimitBlocked(out _))
         {
-            _cacheKey = cacheKey;
-            _cachedAtUtc = DateTimeOffset.UtcNow;
-            _cachedUpdates = new Dictionary<string, ForgeUpdateStatus>(results, StringComparer.OrdinalIgnoreCase);
+            lock (_cacheLock)
+            {
+                _cacheKey = cacheKey;
+                _cachedAtUtc = DateTimeOffset.UtcNow;
+                _cachedUpdates = new Dictionary<string, ForgeUpdateStatus>(results, StringComparer.OrdinalIgnoreCase);
+            }
         }
 
         return results;
@@ -679,7 +701,7 @@ public sealed class ForgeClient : IDisposable
         _logger.LogInformation("EbiFetch: starting Forge download from {Url}", uri);
 
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.2");
+        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.3");
 
         using var resp = await _dlHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         resp.EnsureSuccessStatusCode();
@@ -777,46 +799,106 @@ public sealed class ForgeClient : IDisposable
             .GroupBy(kv => kv.Value.ModId)
             .ToList();
 
+        if (candidates.Count == 0)
+        {
+            return;
+        }
+
+        var fetched = await GetModsBatchAsync(candidates.Select(g => g.Key), cancellationToken);
         foreach (var group in candidates)
+        {
+            if (!fetched.TryGetValue(group.Key, out var info))
+            {
+                continue;
+            }
+
+            var best = info.Versions
+                .Select(v => (Version: v, Target: FindSameMinorTarget(v, minorPrefix, $"{major}.{minor}")))
+                .Where(x => !string.IsNullOrEmpty(x.Target))
+                .OrderByDescending(x => x.Version.Version, VersionComparer.Instance)
+                .FirstOrDefault();
+
+            if (best.Version is null)
+            {
+                continue;
+            }
+
+            foreach (var (key, current) in group)
+            {
+                bool upToDate = VersionComparer.Instance.Compare(current.CurrentVersion, best.Version.Version) >= 0;
+                results[key] = current with
+                {
+                    Status = upToDate ? "up_to_date" : "update",
+                    LatestVersion = best.Version.Version,
+                    DownloadUrl = upToDate ? string.Empty : best.Version.DownloadUrl,
+                    DetailUrl = string.IsNullOrEmpty(current.DetailUrl) ? info.DetailUrl : current.DetailUrl,
+                    Reason = string.Empty,
+                    FallbackSptTarget = best.Target
+                };
+            }
+        }
+    }
+
+    private async Task<Dictionary<int, ForgeModInfo>> GetModsBatchAsync(
+        IEnumerable<int> modIds,
+        CancellationToken cancellationToken)
+    {
+        var result = new Dictionary<int, ForgeModInfo>();
+        var ids = modIds.Where(id => id > 0).Distinct().OrderBy(id => id).ToList();
+        if (ids.Count == 0)
+        {
+            return result;
+        }
+
+        if (ids.Count == 1)
+        {
+            try
+            {
+                var single = await GetModAsync(ids[0], cancellationToken);
+                result[single.Id] = single;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "EbiFetch: minor-series fallback lookup failed for Forge mod {ModId}.", ids[0]);
+            }
+
+            return result;
+        }
+
+        for (int start = 0; start < ids.Count; start += DetailBatchSize)
         {
             if (IsRateLimitBlocked(out _))
             {
                 break;
             }
 
+            var batch = ids.Skip(start).Take(DetailBatchSize).ToList();
             try
             {
-                var info = await GetModAsync(group.Key, cancellationToken);
-                var best = info.Versions
-                    .Select(v => (Version: v, Target: FindSameMinorTarget(v, minorPrefix, $"{major}.{minor}")))
-                    .Where(x => !string.IsNullOrEmpty(x.Target))
-                    .OrderByDescending(x => x.Version.Version, VersionComparer.Instance)
-                    .FirstOrDefault();
-
-                if (best.Version is null)
+                string idList = string.Join(",", batch);
+                var env = await GetJsonAsync<ApiEnvelope<List<RawMod>>>(
+                    $"/mods?filter%5Bid%5D={Uri.EscapeDataString(idList)}&include=versions&per_page={DetailBatchSize}",
+                    cancellationToken);
+                if (env is not { Success: true, Data: not null })
                 {
                     continue;
                 }
 
-                foreach (var (key, current) in group)
+                foreach (var raw in env.Data)
                 {
-                    bool upToDate = VersionComparer.Instance.Compare(current.CurrentVersion, best.Version.Version) >= 0;
-                    results[key] = current with
+                    if (raw.Id > 0)
                     {
-                        Status = upToDate ? "up_to_date" : "update",
-                        LatestVersion = best.Version.Version,
-                        DownloadUrl = upToDate ? string.Empty : best.Version.DownloadUrl,
-                        DetailUrl = string.IsNullOrEmpty(current.DetailUrl) ? info.DetailUrl : current.DetailUrl,
-                        Reason = string.Empty,
-                        FallbackSptTarget = best.Target
-                    };
+                        result[raw.Id] = MapRawMod(raw, isAddon: false);
+                    }
                 }
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "EbiFetch: minor-series fallback lookup failed for Forge mod {ModId}.", group.Key);
+                _logger.LogDebug(ex, "EbiFetch: batched fallback lookup failed for {Count} Forge mod(s).", batch.Count);
             }
         }
+
+        return result;
     }
 
     private async Task<T?> GetJsonAsync<T>(string relativePath, CancellationToken cancellationToken, bool bypassCache = false)
@@ -835,7 +917,7 @@ public sealed class ForgeClient : IDisposable
 
         using var req = new HttpRequestMessage(HttpMethod.Get, _apiBaseUrl + relativePath);
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.2");
+        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.3");
 
         using var resp = await _apiHttp.SendAsync(req, cancellationToken);
 
@@ -1293,51 +1375,104 @@ public sealed class ForgeClient : IDisposable
             else if (TryParseModId(key, out int parsedKeyId)) installedForgeIds.Add(parsedKeyId);
         }
 
+        var depsByTarget = await GetDependenciesBatchAsync(
+            candidates.Select(g => (g.Key.ModId, g.Key.LatestVersion)),
+            sptVersion,
+            cancellationToken);
+
         foreach (var group in candidates)
+        {
+            string targetKey = $"{group.Key.ModId}:{group.Key.LatestVersion.Trim()}";
+            if (!depsByTarget.TryGetValue(targetKey, out var deps) || deps.Count == 0)
+            {
+                continue;
+            }
+
+            var notInstalled = deps.Where(d => !installedForgeIds.Contains(d.Id)).ToList();
+            var unverifiedOnSpt = deps.Where(d => installedForgeIds.Contains(d.Id) && d.LatestCompatibleVersion is null).ToList();
+
+            string enriched;
+            if (notInstalled.Count > 0)
+            {
+                string list = string.Join(", ", notInstalled.Select(d => $"{d.Name} (#{d.Id})"));
+                enriched = $"Missing dependency: {list}";
+            }
+            else if (unverifiedOnSpt.Count > 0)
+            {
+                string list = string.Join(", ", unverifiedOnSpt.Select(d => $"{d.Name} (#{d.Id})"));
+                enriched = $"Dependency {list} has no version marked compatible with SPT {sptVersion} on Forge — missing_dependency";
+            }
+            else
+            {
+                string list = string.Join(", ", deps.Select(d => $"{d.Name} (#{d.Id})"));
+                enriched = $"Dependency version constraint mismatch on Forge (check {list}) — missing_dependency";
+            }
+
+            foreach (var (modKey, status) in group)
+            {
+                results[modKey] = status with { Reason = enriched };
+            }
+        }
+    }
+
+    private async Task<Dictionary<string, IReadOnlyList<ForgeDependencyInfo>>> GetDependenciesBatchAsync(
+        IEnumerable<(int ModId, string Version)> targets,
+        string sptVersion,
+        CancellationToken cancellationToken)
+    {
+        var result = new Dictionary<string, IReadOnlyList<ForgeDependencyInfo>>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(sptVersion))
+        {
+            return result;
+        }
+
+        var items = targets
+            .Where(t => t.ModId > 0 && !string.IsNullOrWhiteSpace(t.Version))
+            .Select(t => (t.ModId, Version: t.Version.Trim()))
+            .Distinct()
+            .OrderBy(t => t.ModId)
+            .ThenBy(t => t.Version, StringComparer.Ordinal)
+            .ToList();
+
+        for (int start = 0; start < items.Count; start += DetailBatchSize)
         {
             if (IsRateLimitBlocked(out _))
             {
                 break;
             }
 
+            var batch = items.Skip(start).Take(DetailBatchSize).ToList();
             try
             {
-                var deps = await GetDependenciesAsync(group.Key.ModId, group.Key.LatestVersion, sptVersion, cancellationToken);
-                if (deps.Count == 0)
+                string modsParam = string.Join(",", batch.Select(b => $"{b.ModId}:{b.Version}"));
+                string query = $"/mods/dependencies?mods={Uri.EscapeDataString(modsParam)}&spt_version={Uri.EscapeDataString(sptVersion.Trim())}";
+                var env = await GetJsonAsync<ApiEnvelope<Dictionary<string, List<RawDependency>>>>(query, cancellationToken);
+                if (env is not { Success: true, Data: not null })
                 {
                     continue;
                 }
 
-                var notInstalled = deps.Where(d => !installedForgeIds.Contains(d.Id)).ToList();
-                var unverifiedOnSpt = deps.Where(d => installedForgeIds.Contains(d.Id) && d.LatestCompatibleVersion is null).ToList();
+                foreach (var (modId, version) in batch)
+                {
+                    string key = $"{modId}:{version}";
+                    if (!env.Data.TryGetValue(key, out var rawList) || rawList is null || rawList.Count == 0)
+                    {
+                        continue;
+                    }
 
-                string enriched;
-                if (notInstalled.Count > 0)
-                {
-                    string list = string.Join(", ", notInstalled.Select(d => $"{d.Name} (#{d.Id})"));
-                    enriched = $"Missing dependency: {list}";
-                }
-                else if (unverifiedOnSpt.Count > 0)
-                {
-                    string list = string.Join(", ", unverifiedOnSpt.Select(d => $"{d.Name} (#{d.Id})"));
-                    enriched = $"Dependency {list} has no version marked compatible with SPT {sptVersion} on Forge — missing_dependency";
-                }
-                else
-                {
-                    string list = string.Join(", ", deps.Select(d => $"{d.Name} (#{d.Id})"));
-                    enriched = $"Dependency version constraint mismatch on Forge (check {list}) — missing_dependency";
-                }
-
-                foreach (var (modKey, status) in group)
-                {
-                    results[modKey] = status with { Reason = enriched };
+                    var flattened = new List<ForgeDependencyInfo>();
+                    var visited = new HashSet<int> { modId };
+                    FlattenDependencies(rawList, visited, flattened, sptVersion);
+                    result[key] = flattened;
                 }
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "EbiFetch: dependency detail lookup failed for blocked Forge mod {ModId}.", group.Key.ModId);
+                _logger.LogDebug(ex, "EbiFetch: batched dependency lookup failed for {Count} blocked Forge mod(s).", batch.Count);
             }
         }
+
+        return result;
     }
 
     private static string FormatBlockedReason(RawBlocked b)
