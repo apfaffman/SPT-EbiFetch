@@ -944,7 +944,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
     }
 
     [Theory]
-    [InlineData("4.1", "2.1.0-rc1")]
+    [InlineData("4.1", "2.1.0-rc2")]
     [InlineData("5.0", "2.0.4")]
     [InlineData(null, null)]
     public async Task RejectWrongReleaseBeforePlacement(string? series, string? version)
@@ -959,7 +959,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
             files["SPT_Runtime/user/mods/EbiFetch/ebifetch-release.json"] =
                 System.Text.Json.JsonSerializer.Serialize(new { product = "EbiFetch", sptSeries = series, version });
         await Assert.ThrowsAsync<InvalidDataException>(() =>
-            _installer.ApplySelfUpdateFromArchiveAsync(CreateZip("wrong.zip", files), "2.1.0-rc1"));
+            _installer.ApplySelfUpdateFromArchiveAsync(CreateZip("wrong.zip", files), "2.1.0-rc2"));
         Assert.False(File.Exists(Path.Combine(_paths.ModFolder, "EbiFetchServer.dll")));
         Assert.False(_store.RestartRequired);
     }
@@ -1024,7 +1024,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
             await Assert.ThrowsAsync<InvalidDataException>(() => _installer.ApplySelfUpdateFromArchiveAsync(
                 Path.Combine(dir, $"EbiFetch-v2.0.4-spt{target}.zip"), "2.0.4"));
         Assert.False(_store.RestartRequired);
-        await _installer.ApplySelfUpdateFromArchiveAsync(Path.Combine(dir, "EbiFetch-v2.1.0-rc1-spt5.0.zip"), "2.1.0-rc1");
+        await _installer.ApplySelfUpdateFromArchiveAsync(Path.Combine(dir, "EbiFetch-v2.1.0-rc2-spt5.0.zip"), "2.1.0-rc2");
         Assert.Equal("keep", File.ReadAllText(cfg));
         Assert.True(File.Exists(Path.Combine(_paths.ModFolder, "EbiFetchServer.dll")));
         Assert.True(_store.RestartRequired);
@@ -1134,5 +1134,38 @@ public sealed class ManifestAndInstallerTests : IDisposable
         Assert.True(File.Exists(file));
         await _installer.DeleteModAsync("addon-2");
         Assert.False(File.Exists(file));
+    }
+
+    [Fact]
+    public async Task FailedPrepareCleansUpRollbackPreparingDirectory()
+    {
+        await _store.LoadAsync();
+        const string blocked = "BepInEx/plugins/OccupiedDir.dll";
+        Directory.CreateDirectory(_paths.ResolveSafeFullPath(blocked));
+        await Assert.ThrowsAsync<IOException>(() => _store.BeginInstallAsync([blocked], default));
+        Assert.Empty(Directory.EnumerateDirectories(_paths.DataDir, "rollback-preparing*"));
+        Assert.False(_store.InstallPending);
+    }
+
+    [Fact]
+    public async Task SelfUpdateMatchesReleaseDescriptorCaseInsensitively()
+    {
+        string lowerModFolder = Path.Combine(_tempRoot, "SPT_Runtime", "user", "mods", "ebifetch");
+        Directory.CreateDirectory(lowerModFolder);
+        var lowerPaths = new ServerPathService(_tempRoot, "SPT_Runtime", lowerModFolder);
+        var lowerStore = new ManifestStore(lowerPaths, NullLogger<ManifestStore>.Instance);
+        await lowerStore.LoadAsync();
+        var lowerInstaller = new ModInstallerService(lowerPaths, lowerStore, NullLogger<ModInstallerService>.Instance);
+
+        string zip = CreateZip("self-case.zip", new Dictionary<string, string>
+        {
+            ["SPT_Runtime/user/mods/EbiFetch/ebifetch-release.json"] = """{"product":"EbiFetch","sptSeries":"5.0","version":"2.1.0-rc2"}""",
+            ["SPT_Runtime/user/mods/EbiFetch/EbiFetchServer.dll"] = "server-bin",
+            ["BepInEx/plugins/EbiFetch.dll"] = "client-bin"
+        });
+
+        var res = await lowerInstaller.ApplySelfUpdateFromArchiveAsync(zip, "2.1.0-rc2");
+        Assert.Equal("2.1.0-rc2", res.Version);
+        Assert.True(lowerStore.RestartRequired);
     }
 }

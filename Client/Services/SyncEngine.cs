@@ -353,9 +353,13 @@ public sealed class SyncEngine : IDisposable
                                    !p.Equals(SelfPluginRelativePath, StringComparison.OrdinalIgnoreCase)),
             StringComparer.OrdinalIgnoreCase);
 
+        HashSet<string>? strictExtras = null;
         if (manifest.StrictPruning)
         {
-            foreach (string extra in FindUnmanagedRemovals(manifest, desired, headlessMode))
+            strictExtras = new HashSet<string>(
+                FindUnmanagedRemovals(manifest, desired, headlessMode),
+                StringComparer.OrdinalIgnoreCase);
+            foreach (string extra in strictExtras)
             {
                 removeSet.Add(extra);
             }
@@ -379,14 +383,16 @@ public sealed class SyncEngine : IDisposable
 
         using var staging = new DownloadStage(_prefsStore.ConfigDir);
         string Staged(string rel) => Path.Combine(staging.FullName, rel.Replace('/', Path.DirectorySeparatorChar));
+        var stagedHashes = new Dictionary<string, string>(toDownload.Count, StringComparer.OrdinalIgnoreCase);
         var tasks = toDownload.Select(async item =>
         {
             await sem.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                await DownloadAndVerifyFileAsync(baseUrl, item.File, Staged(item.File.RelativePath), cancellationToken, prefs.ProfileId).ConfigureAwait(false);
+                string verifiedHash = await DownloadAndVerifyFileAsync(baseUrl, item.File, Staged(item.File.RelativePath), cancellationToken, prefs.ProfileId).ConfigureAwait(false);
                 lock (dlLock)
                 {
+                    stagedHashes[item.File.RelativePath.ToLowerInvariant()] = verifiedHash;
                     nextManaged.Add(item.File.RelativePath);
                     if (item.Existed) result.Updated++;
                     else result.Added++;
@@ -425,7 +431,9 @@ public sealed class SyncEngine : IDisposable
             return path;
         }
 
-        // Persist recovery information before activating any verified downloads.
+        // Persist newly captured originals before moving any staged files,
+        // and advance installedHashes/managedFiles only after each live move succeeds.
+        bool capturedOriginal = false;
         foreach (var item in toDownload)
         {
             string rel = item.File.RelativePath;
@@ -446,18 +454,37 @@ public sealed class SyncEngine : IDisposable
                     }
                     VerifiedOriginal(hash);
                     prevLedger.OriginalHashes[key] = hash;
+                    capturedOriginal = true;
                 }
             }
-            prevLedger.InstalledHashes[key] = ComputeFileSha256(Staged(rel));
         }
-        if (toDownload.Count > 0)
-            _prefsStore.SaveLedger(prevLedger, prevManaged.Union(nextManaged, StringComparer.OrdinalIgnoreCase));
-        foreach (var item in toDownload)
+        if (capturedOriginal)
+            _prefsStore.SaveLedger(prevLedger, prevLedger.ManagedFiles);
+
+        var activatedManaged = new HashSet<string>(prevManaged, StringComparer.OrdinalIgnoreCase);
+        bool activatedAny = false;
+        try
         {
-            string path = ResolveSafeClientPath(item.File.RelativePath, manifest.SyncServerModsToClients);
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            MoveIntoPlace(Staged(item.File.RelativePath), path);
+            foreach (var item in toDownload)
+            {
+                string rel = item.File.RelativePath;
+                string key = rel.ToLowerInvariant();
+                string path = ResolveSafeClientPath(rel, manifest.SyncServerModsToClients);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                MoveIntoPlace(Staged(rel), path);
+                prevLedger.InstalledHashes[key] = stagedHashes[key];
+                activatedManaged.Add(rel);
+                activatedAny = true;
+            }
         }
+        catch
+        {
+            if (activatedAny)
+                _prefsStore.SaveLedger(prevLedger, activatedManaged);
+            throw;
+        }
+        if (activatedAny)
+            _prefsStore.SaveLedger(prevLedger, activatedManaged);
 
         // Remove previously managed files (and unmanaged files in strict mode) that are no longer desired,
         // moving each removed file into a rolling 5-run backup folder under BepInEx/config/.ebifetch-backups/.
@@ -468,14 +495,20 @@ public sealed class SyncEngine : IDisposable
             string fullPath = ResolveSafeClientPath(rel, allowServerMods: true);
             string key = rel.ToLowerInvariant();
             bool exists = File.Exists(fullPath);
-            if (exists && prevLedger.InstalledHashes.TryGetValue(key, out var installed) &&
-                installed != ComputeFileSha256(fullPath)) continue;
-            if (prevLedger.OriginalHashes.TryGetValue(key, out var original))
+            bool strictPruneTarget = strictExtras?.Contains(rel) == true;
+            if (!strictPruneTarget)
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
-                string temp = Path.Combine(staging.FullName, Guid.NewGuid().ToString("N"));
-                File.Copy(VerifiedOriginal(original), temp);
-                MoveIntoPlace(temp, fullPath);
+                if (exists && prevLedger.InstalledHashes.TryGetValue(key, out var installed) &&
+                    installed != ComputeFileSha256(fullPath)) continue;
+                if (prevLedger.OriginalHashes.TryGetValue(key, out var original))
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+                    string temp = Path.Combine(staging.FullName, Guid.NewGuid().ToString("N"));
+                    File.Copy(VerifiedOriginal(original), temp);
+                    MoveIntoPlace(temp, fullPath);
+                }
+                else if (exists) BackupAndRemoveFile(rel, fullPath, ref backupRunDir);
+                else continue;
             }
             else if (exists) BackupAndRemoveFile(rel, fullPath, ref backupRunDir);
             else continue;
@@ -509,6 +542,9 @@ public sealed class SyncEngine : IDisposable
         foreach (string key in prevLedger.InstalledHashes.Keys.Where(k => !nextManaged.Contains(k)).ToArray())
         {
             prevLedger.InstalledHashes.Remove(key);
+        }
+        foreach (string key in prevLedger.OriginalHashes.Keys.Where(k => !nextManaged.Contains(k)).ToArray())
+        {
             prevLedger.OriginalHashes.Remove(key);
         }
         _prefsStore.SaveLedger(prevLedger, nextManaged);
@@ -882,7 +918,7 @@ public sealed class SyncEngine : IDisposable
         }
     }
 
-    private async Task DownloadAndVerifyFileAsync(
+    private async Task<string> DownloadAndVerifyFileAsync(
         string baseUrl,
         DesiredClientFile file,
         string destPath,
@@ -926,6 +962,7 @@ public sealed class SyncEngine : IDisposable
             }
 
             MoveIntoPlace(partPath, destPath);
+            return actualHash;
         }
         catch
         {

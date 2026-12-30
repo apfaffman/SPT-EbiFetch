@@ -182,3 +182,135 @@ func TestLegacyLedgerPreservesFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFailedActivationPreservesPriorInstalledHashAndRestoresOriginal(t *testing.T) {
+	root := t.TempDir()
+	const blocked = "BepInEx/plugins/AaaBlocked.dll"
+	const local = "BepInEx/plugins/Local.dll"
+	localPath := filepath.Join(root, local)
+	if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localPath, []byte("orig"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	v1 := []byte("v1")
+	v2 := []byte("v2")
+	currentManifest := ManifestDocument{
+		SchemaVersion: 1,
+		Mods: map[string]ManifestMod{
+			"x": {Tier: "optional", Files: []ManifestFile{{RelativePath: local, Side: "client", Sha256: sha256Hex(v1), Size: int64(len(v1))}}},
+		},
+	}
+	payloads := map[string][]byte{"/ebifetch/api/files/" + local: v1}
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ebifetch/api/manifest" {
+			json.NewEncoder(w).Encode(currentManifest)
+			return
+		}
+		w.Write(payloads[r.URL.Path])
+	}))
+	defer ts.Close()
+
+	store := NewStateStore(root)
+	engine := NewSyncEngine(root, store, ts.Client())
+	if _, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL, EnabledOptionalMods: []string{"x"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(localPath); err != nil || string(b) != "v1" {
+		t.Fatalf("expected v1, got %q %v", b, err)
+	}
+
+	// Block activation of the first file in the v2 batch with a directory at the destination path.
+	if err := os.MkdirAll(filepath.Join(root, blocked), 0755); err != nil {
+		t.Fatal(err)
+	}
+	currentManifest = ManifestDocument{
+		SchemaVersion: 1,
+		Mods: map[string]ManifestMod{
+			"x": {
+				Tier: "optional",
+				Files: []ManifestFile{
+					{RelativePath: blocked, Side: "client", Sha256: sha256Hex(v2), Size: int64(len(v2))},
+					{RelativePath: local, Side: "client", Sha256: sha256Hex(v2), Size: int64(len(v2))},
+				},
+			},
+		},
+	}
+	payloads["/ebifetch/api/files/"+blocked] = v2
+	payloads["/ebifetch/api/files/"+local] = v2
+	if _, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL, EnabledOptionalMods: []string{"x"}}, nil); err == nil {
+		t.Fatal("expected activation failure")
+	}
+
+	// Opting out must still recognize v1 on disk as ours and restore "orig".
+	if _, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL, EnabledOptionalMods: nil}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(localPath); err != nil || string(b) != "orig" {
+		t.Fatalf("expected orig restored after failed update + opt-out, got %q %v", b, err)
+	}
+}
+
+func TestStrictPruningRemovesEditedManagedDllOnFirstRun(t *testing.T) {
+	root := t.TempDir()
+	const rel = "BepInEx/plugins/Edited.dll"
+	path := filepath.Join(root, rel)
+	data := []byte("v1")
+	manifest := ManifestDocument{
+		SchemaVersion: 1,
+		StrictPruning: true,
+		Mods: map[string]ManifestMod{
+			"x": {Tier: "optional", Files: []ManifestFile{{RelativePath: rel, Side: "client", Sha256: sha256Hex(data), Size: int64(len(data))}}},
+		},
+	}
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ebifetch/api/manifest" {
+			json.NewEncoder(w).Encode(manifest)
+			return
+		}
+		w.Write(data)
+	}))
+	defer ts.Close()
+
+	store := NewStateStore(root)
+	engine := NewSyncEngine(root, store, ts.Client())
+	if _, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL, EnabledOptionalMods: []string{"x"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("tampered"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := engine.Sync(context.Background(), ClientPrefs{ServerUrl: ts.URL, EnabledOptionalMods: nil}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected edited DLL to be pruned on first run under strictPruning, stat err=%v", err)
+	}
+	if res.UnmanagedCount != 0 {
+		t.Fatalf("expected 0 unmanaged, got %d", res.UnmanagedCount)
+	}
+}
+
+func TestSaveOwnershipInitializesNilMaps(t *testing.T) {
+	store := NewStateStore(t.TempDir())
+	if err := store.saveOwnership(ClientLedger{}, []string{"BepInEx/plugins/a.dll"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(store.LedgerPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := doc["installedHashes"].(map[string]any); !ok {
+		t.Fatalf("installedHashes must serialize as object, got %#v", doc["installedHashes"])
+	}
+	if _, ok := doc["originalHashes"].(map[string]any); !ok {
+		t.Fatalf("originalHashes must serialize as object, got %#v", doc["originalHashes"])
+	}
+}

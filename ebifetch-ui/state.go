@@ -112,6 +112,12 @@ func (s *StateStore) saveOwnership(l ClientLedger, managed []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	l.SchemaVersion = 2
+	if l.InstalledHashes == nil {
+		l.InstalledHashes = map[string]string{}
+	}
+	if l.OriginalHashes == nil {
+		l.OriginalHashes = map[string]string{}
+	}
 	l.ManagedFiles = normalizePaths(managed)
 	return writeJSONAtomically(s.LedgerPath(), l)
 }

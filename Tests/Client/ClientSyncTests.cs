@@ -971,4 +971,82 @@ public sealed class ClientSyncTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_tempRoot, b)));
         Assert.False(File.Exists(_prefsStore.LedgerPath));
     }
+
+    [Fact]
+    public async Task FailedActivationUpdatePreservesPriorInstalledHashAndRestoresOriginalOnOptOut()
+    {
+        const string blocked = "BepInEx/plugins/AaaBlocked.dll";
+        const string local = "BepInEx/plugins/Local.dll";
+        string localPath = Path.Combine(_tempRoot, local);
+        File.WriteAllText(localPath, "orig");
+
+        var v1 = Encoding.UTF8.GetBytes("v1");
+        var v2 = Encoding.UTF8.GetBytes("v2");
+        var m1 = new ManifestDto
+        {
+            SchemaVersion = 1,
+            Mods = new() { ["x"] = new() { Tier = "optional", Files = [MakeFile(local, v1, "client")] } }
+        };
+        var prefs = new ClientPrefs { ServerUrl = "https://127.0.0.1:6969", EnabledOptionalMods = ["x"] };
+        using (var http1 = new HttpClient(new StubHandler(m1, new() { [local] = v1 })))
+        using (var engine1 = new SyncEngine(_tempRoot, _prefsStore, http1))
+        {
+            await engine1.SyncAsync(prefs);
+        }
+        Assert.Equal("v1", File.ReadAllText(localPath));
+
+        // Block activation of the first file in the v2 batch with a directory at the destination path.
+        Directory.CreateDirectory(Path.Combine(_tempRoot, blocked));
+        var m2 = new ManifestDto
+        {
+            SchemaVersion = 1,
+            Mods = new()
+            {
+                ["x"] = new()
+                {
+                    Tier = "optional",
+                    Files = [MakeFile(blocked, v2, "client"), MakeFile(local, v2, "client")]
+                }
+            }
+        };
+        using (var http2 = new HttpClient(new StubHandler(m2, new() { [blocked] = v2, [local] = v2 })))
+        using (var engine2 = new SyncEngine(_tempRoot, _prefsStore, http2))
+        {
+            await Assert.ThrowsAnyAsync<Exception>(() => engine2.SyncAsync(prefs));
+        }
+
+        // Local.dll was never moved to v2; opting out must still recognize v1 as ours and restore "orig".
+        prefs.EnabledOptionalMods = [];
+        using (var http3 = new HttpClient(new StubHandler(m2, new())))
+        using (var engine3 = new SyncEngine(_tempRoot, _prefsStore, http3))
+        {
+            await engine3.SyncAsync(prefs);
+        }
+        Assert.Equal("orig", File.ReadAllText(localPath));
+        Assert.Empty(_prefsStore.LoadLedger().ManagedFiles);
+    }
+
+    [Fact]
+    public async Task StrictPruningRemovesLocallyEditedPreviouslyManagedDllOnFirstRun()
+    {
+        const string rel = "BepInEx/plugins/Edited.dll";
+        string path = Path.Combine(_tempRoot, rel);
+        var data = Encoding.UTF8.GetBytes("v1");
+        var manifest = new ManifestDto
+        {
+            SchemaVersion = 1,
+            StrictPruning = true,
+            Mods = new() { ["x"] = new() { Tier = "optional", Files = [MakeFile(rel, data, "client")] } }
+        };
+        using var http = new HttpClient(new StubHandler(manifest, new() { [rel] = data }));
+        using var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+        var prefs = new ClientPrefs { ServerUrl = "https://127.0.0.1:6969", EnabledOptionalMods = ["x"] };
+        await engine.SyncAsync(prefs);
+
+        File.WriteAllText(path, "tampered");
+        prefs.EnabledOptionalMods = [];
+        var res = await engine.SyncAsync(prefs);
+        Assert.False(File.Exists(path));
+        Assert.Equal(0, res.UnmanagedCount);
+    }
 }

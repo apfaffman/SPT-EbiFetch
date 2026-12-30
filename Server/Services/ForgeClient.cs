@@ -58,8 +58,7 @@ public enum SptCompatibility
 {
     Incompatible = 0,
     Unknown = 1,
-    CompatibleMinor = 2,
-    CompatibleExact = 3
+    CompatibleExact = 2
 }
 
 public sealed record ForgeUpdateStatus(
@@ -70,8 +69,7 @@ public sealed record ForgeUpdateStatus(
     string LatestVersion,
     string DownloadUrl,
     string DetailUrl,
-    string Reason = "",
-    string FallbackSptTarget = "");
+    string Reason = "");
 
 /// <summary>
 /// Queries the public sp-mod.com Forge API (v0) for mod lookup, batched update checks,
@@ -724,7 +722,7 @@ public sealed class ForgeClient : IDisposable
         _logger.LogInformation("EbiFetch: starting Forge download from {Url}", uri);
 
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-        req.Headers.UserAgent.ParseAdd("EbiFetch/2.1.0-rc1");
+        req.Headers.UserAgent.ParseAdd("EbiFetch/2.1.0-rc2");
 
         using var resp = await _dlHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         resp.EnsureSuccessStatusCode();
@@ -935,7 +933,7 @@ public sealed class ForgeClient : IDisposable
 
         using var req = new HttpRequestMessage(HttpMethod.Get, _apiBaseUrl + relativePath);
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        req.Headers.UserAgent.ParseAdd("EbiFetch/2.1.0-rc1");
+        req.Headers.UserAgent.ParseAdd("EbiFetch/2.1.0-rc2");
 
         using var resp = await _apiHttp.SendAsync(req, cancellationToken);
 
@@ -1230,7 +1228,6 @@ public sealed class ForgeClient : IDisposable
         }
 
         bool hasExplicitVersions = false;
-        var explicitBest = SptCompatibility.Incompatible;
         foreach (string raw in v.SptVersions)
         {
             if (!TryParseCoreVersion(raw, out int m, out int n, out int p))
@@ -1243,16 +1240,11 @@ public sealed class ForgeClient : IDisposable
             {
                 return SptCompatibility.CompatibleExact;
             }
-
-            if (m == srvMajor && n == srvMinor)
-            {
-                explicitBest = SptCompatibility.CompatibleMinor;
-            }
         }
 
         if (hasExplicitVersions)
         {
-            return explicitBest;
+            return SptCompatibility.Incompatible;
         }
 
         if (string.IsNullOrWhiteSpace(v.SptVersionConstraint) ||
@@ -1274,9 +1266,6 @@ public sealed class ForgeClient : IDisposable
 
         return SptCompatibility.Incompatible;
     }
-
-    internal static int ScoreSptCompatibility(ForgeModVersion v, string? serverSptVersion) =>
-        (int)EvaluateSptCompatibility(v, serverSptVersion);
 
     private static bool TryParseSemverRange(string rawConstraint, out SemanticVersioning.Range? range)
     {

@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	ebifetchUIVersion = "2.1.0-rc1"
+	ebifetchUIVersion = "2.1.0-rc2"
 	selfPluginRelPath = "BepInEx/plugins/EbiFetch.dll"
 	oldFileSuffix     = ".ebifetch-old"
 	backupsDirName    = ".ebifetch-backups"
@@ -362,6 +362,7 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 		firstErr error
 		doneCnt  int
 	)
+	stagedHashes := make(map[string]string, len(jobs))
 	sem := make(chan struct{}, maxSyncWorkers)
 	dlCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -377,7 +378,8 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 				return
 			}
 
-			if err := e.downloadAndVerify(dlCtx, base, prefs.ProfileId, j.file, staged(j.file.RelativePath)); err != nil {
+			verifiedHash, err := e.downloadAndVerify(dlCtx, base, prefs.ProfileId, j.file, staged(j.file.RelativePath))
+			if err != nil {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err
@@ -388,7 +390,9 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 			}
 
 			mu.Lock()
-			nextManaged[strings.ToLower(j.file.RelativePath)] = j.file.RelativePath
+			lowerKey := strings.ToLower(j.file.RelativePath)
+			stagedHashes[lowerKey] = verifiedHash
+			nextManaged[lowerKey] = j.file.RelativePath
 			if j.existed {
 				result.Updated++
 			} else {
@@ -429,8 +433,9 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 		}
 		return filename, nil
 	}
-	// Persist recovery information before activating any verified downloads.
-	pending := append([]string{}, ledger.ManagedFiles...)
+	// Persist newly captured originals before moving any staged files,
+	// and advance InstalledHashes/ManagedFiles only after each live move succeeds.
+	capturedOriginal := false
 	for _, job := range jobs {
 		rel := job.file.RelativePath
 		key := strings.ToLower(rel)
@@ -461,27 +466,49 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 					return SyncResult{}, err
 				}
 				ledger.OriginalHashes[key] = hash
+				capturedOriginal = true
 			}
 		}
-		hash, err := hashFileSHA256(staged(rel))
-		if err != nil {
-			return SyncResult{}, err
-		}
-		ledger.InstalledHashes[key] = hash
-		pending = append(pending, rel)
 	}
-	if len(jobs) > 0 {
-		if err := e.store.saveOwnership(ledger, pending); err != nil {
+	if capturedOriginal {
+		if err := e.store.saveOwnership(ledger, ledger.ManagedFiles); err != nil {
 			return SyncResult{}, err
 		}
+	}
+	activatedManaged := make(map[string]string, len(prevManaged)+len(jobs))
+	for k, v := range prevManaged {
+		activatedManaged[k] = v
+	}
+	activatedAny := false
+	saveActivated := func() error {
+		list := make([]string, 0, len(activatedManaged))
+		for _, v := range activatedManaged {
+			list = append(list, v)
+		}
+		return e.store.saveOwnership(ledger, list)
 	}
 	for _, job := range jobs {
 		rel := job.file.RelativePath
+		key := strings.ToLower(rel)
 		dest, err := e.resolveSafePath(rel, manifest.SyncServerModsToClients)
 		if err != nil {
+			if activatedAny {
+				_ = saveActivated()
+			}
 			return SyncResult{}, err
 		}
 		if err := activateDownload(staged(rel), dest); err != nil {
+			if activatedAny {
+				_ = saveActivated()
+			}
+			return SyncResult{}, err
+		}
+		ledger.InstalledHashes[key] = stagedHashes[key]
+		activatedManaged[key] = rel
+		activatedAny = true
+	}
+	if activatedAny {
+		if err := saveActivated(); err != nil {
 			return SyncResult{}, err
 		}
 	}
@@ -501,9 +528,13 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 		}
 		removeMap[lower] = orig
 	}
+	var strictExtras map[string]struct{}
 	if manifest.StrictPruning {
+		strictExtras = make(map[string]struct{})
 		for _, extra := range e.findUnmanagedRemovals(manifest, desired) {
-			removeMap[strings.ToLower(extra)] = extra
+			lower := strings.ToLower(extra)
+			strictExtras[lower] = struct{}{}
+			removeMap[lower] = extra
 		}
 	}
 	toRemove := make([]string, 0, len(removeMap))
@@ -519,29 +550,32 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 			continue
 		}
 		key := strings.ToLower(rel)
-		if installed := ledger.InstalledHashes[key]; installed != "" {
-			current, err := hashFileSHA256(fullPath)
-			if err != nil && !os.IsNotExist(err) {
-				return SyncResult{}, err
+		_, strictPruneTarget := strictExtras[key]
+		if !strictPruneTarget {
+			if installed := ledger.InstalledHashes[key]; installed != "" {
+				current, err := hashFileSHA256(fullPath)
+				if err != nil && !os.IsNotExist(err) {
+					return SyncResult{}, err
+				}
+				if err == nil && current != installed {
+					continue
+				}
 			}
-			if err == nil && current != installed {
+			if hash := ledger.OriginalHashes[key]; hash != "" {
+				original, err := verifiedOriginal(hash)
+				if err != nil {
+					return SyncResult{}, err
+				}
+				temp := filepath.Join(stage, hash)
+				if err := copyFileBestEffort(original, temp); err != nil {
+					return SyncResult{}, err
+				}
+				if err := activateDownload(temp, fullPath); err != nil {
+					return SyncResult{}, err
+				}
+				result.Removed++
 				continue
 			}
-		}
-		if hash := ledger.OriginalHashes[key]; hash != "" {
-			original, err := verifiedOriginal(hash)
-			if err != nil {
-				return SyncResult{}, err
-			}
-			temp := filepath.Join(stage, hash)
-			if err := copyFileBestEffort(original, temp); err != nil {
-				return SyncResult{}, err
-			}
-			if err := activateDownload(temp, fullPath); err != nil {
-				return SyncResult{}, err
-			}
-			result.Removed++
-			continue
 		}
 		removed, failed := e.backupAndRemoveFile(rel, fullPath, &backupRunDir)
 		if failed {
@@ -576,6 +610,10 @@ func (e *SyncEngine) Sync(ctx context.Context, prefs ClientPrefs, emit func(Sync
 	for key := range ledger.InstalledHashes {
 		if _, ok := nextManaged[key]; !ok {
 			delete(ledger.InstalledHashes, key)
+		}
+	}
+	for key := range ledger.OriginalHashes {
+		if _, ok := nextManaged[key]; !ok {
 			delete(ledger.OriginalHashes, key)
 		}
 	}
@@ -846,9 +884,9 @@ func (e *SyncEngine) ReportStatus(ctx context.Context, prefs ClientPrefs, res *S
 	return nil
 }
 
-func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL, profileID string, file DesiredFile, destPath string) error {
+func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL, profileID string, file DesiredFile, destPath string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-		return err
+		return "", err
 	}
 
 	parts := strings.Split(file.RelativePath, "/")
@@ -859,26 +897,26 @@ func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL, profileID s
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	req.Header.Set("Accept-Encoding", "gzip")
 	attachProfileCookie(req, profileID)
 
 	resp, err := e.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("downloading %s: %w", file.RelativePath, err)
+		return "", fmt.Errorf("downloading %s: %w", file.RelativePath, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("downloading %s: HTTP %d", file.RelativePath, resp.StatusCode)
+		return "", fmt.Errorf("downloading %s: HTTP %d", file.RelativePath, resp.StatusCode)
 	}
 
 	var reader io.Reader = resp.Body
 	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
 		gz, gzErr := gzip.NewReader(resp.Body)
 		if gzErr != nil {
-			return fmt.Errorf("decompressing %s: %w", file.RelativePath, gzErr)
+			return "", fmt.Errorf("decompressing %s: %w", file.RelativePath, gzErr)
 		}
 		defer func() { _ = gz.Close() }()
 		reader = gz
@@ -887,7 +925,7 @@ func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL, profileID s
 	partPath := destPath + ".ebifetch.part"
 	out, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	h := sha256.New()
@@ -896,18 +934,21 @@ func (e *SyncEngine) downloadAndVerify(ctx context.Context, baseURL, profileID s
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(partPath)
 		if copyErr != nil {
-			return fmt.Errorf("writing %s: %w", file.RelativePath, copyErr)
+			return "", fmt.Errorf("writing %s: %w", file.RelativePath, copyErr)
 		}
-		return closeErr
+		return "", closeErr
 	}
 
 	actual := hex.EncodeToString(h.Sum(nil))
 	if file.Sha256 != "" && !strings.EqualFold(actual, file.Sha256) {
 		_ = os.Remove(partPath)
-		return fmt.Errorf("SHA-256 mismatch for %s: expected %s, got %s", file.RelativePath, file.Sha256, actual)
+		return "", fmt.Errorf("SHA-256 mismatch for %s: expected %s, got %s", file.RelativePath, file.Sha256, actual)
 	}
 
-	return os.Rename(partPath, destPath)
+	if err := os.Rename(partPath, destPath); err != nil {
+		return "", err
+	}
+	return actual, nil
 }
 
 func activateDownload(src, dest string) error {

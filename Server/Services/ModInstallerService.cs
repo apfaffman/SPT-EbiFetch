@@ -1988,7 +1988,8 @@ public sealed partial class ModInstallerService(
             var stagedFiles = await ExtractAndHashToStagingAsync(
                 archivePath, plan, stagingDir, "ebifetch-self", progress, cancellationToken);
 
-            var descriptor = stagedFiles.SingleOrDefault(f => f.Entry.RelativePath == selfPrefix + "ebifetch-release.json");
+            var descriptor = stagedFiles.SingleOrDefault(f =>
+                f.Entry.RelativePath.Equals(selfPrefix + "ebifetch-release.json", StringComparison.OrdinalIgnoreCase));
             if (descriptor.Entry is null || descriptor.Entry.Size > 4096)
                 throw new InvalidDataException("Missing or oversized EbiFetch release descriptor.");
             try

@@ -575,11 +575,9 @@
                                             }
                                             else
                                             {
-                                                string tip = !string.IsNullOrWhiteSpace(upd.FallbackSptTarget)
-                                                    ? $"Update to {upd.LatestVersion} (targets SPT {upd.FallbackSptTarget})"
-                                                    : (!string.IsNullOrWhiteSpace(upd.Reason)
-                                                        ? $"Update to {upd.LatestVersion}: {upd.Reason}"
-                                                        : $"Click to download and install {upd.LatestVersion}");
+                                                string tip = !string.IsNullOrWhiteSpace(upd.Reason)
+                                                    ? $"Update to {upd.LatestVersion}: {upd.Reason}"
+                                                    : $"Click to download and install {upd.LatestVersion}";
                                                 bool canUpdate = !string.IsNullOrWhiteSpace(upd.DownloadUrl) ||
                                                                  (!string.IsNullOrWhiteSpace(upd.LatestVersion) && (upd.ModId > 0 || mod.ForgeId is > 0));
                                                 if (canUpdate)
@@ -1392,7 +1390,7 @@
 
                                                 @{
                                                     var compatibleForgeVersions = _forgeLookup.Versions
-                                                        .Where(v => ForgeClient.ScoreSptCompatibility(v, _sptVersion) >= 2)
+                                                        .Where(v => ForgeClient.EvaluateSptCompatibility(v, _sptVersion) == SptCompatibility.CompatibleExact)
                                                         .ToList();
                                                     int hiddenIncompatibleCount = compatibleForgeVersions.Count > 0
                                                         ? _forgeLookup.Versions.Count - compatibleForgeVersions.Count
@@ -2741,6 +2739,41 @@
     </MudContainer>
 </div>
 
+@if (_scopeReviewPrompt is { } review)
+{
+    <MudOverlay Visible="true" DarkBackground="true" ZIndex="1400" AutoClose="false">
+        <MudPaper Elevation="8" Class="pa-5" Style="max-width:600px; width:92vw; max-height:80vh; overflow-y:auto;">
+            <MudStack Spacing="3">
+                <MudText Typo="Typo.h6" Color="Color.Warning">Out-of-Scope Archive Files — @review.ModName</MudText>
+                <MudText Typo="Typo.body2">
+                    This archive includes <strong>@review.UntrackedFiles.Count</strong> file(s) outside tracked SPT/BepInEx folders:
+                </MudText>
+                <ul style="margin:0; padding-left:20px; font-size:0.8125rem; font-family:monospace;">
+                    @foreach (var path in review.UntrackedFiles.Take(20))
+                    {
+                        <li>@path</li>
+                    }
+                    @if (review.UntrackedFiles.Count > 20)
+                    {
+                        <li>...and @(review.UntrackedFiles.Count - 20) more</li>
+                    }
+                </ul>
+                <MudText Typo="Typo.caption" Color="Color.Secondary">
+                    You can exclude these files and install only the <strong>@review.InstallableFileCount</strong> tracked file(s), or cancel this installation.
+                </MudText>
+                <MudStack Row="true" Spacing="2" Justify="Justify.FlexEnd">
+                    <MudButton Variant="Variant.Text" OnClick="@(() => CompleteScopeReview(false))">
+                        Cancel
+                    </MudButton>
+                    <MudButton Variant="Variant.Filled" Color="Color.Warning" OnClick="@(() => CompleteScopeReview(true))">
+                        Exclude Out-of-Scope &amp; Install (@review.InstallableFileCount)
+                    </MudButton>
+                </MudStack>
+            </MudStack>
+        </MudPaper>
+    </MudOverlay>
+}
+
 @code {
     private const int MaxPreviewBytes = 256 * 1024; // 256 KiB tail preview to keep SignalR snappy
     private const int MaxVisibleTrackedFiles = 200;
@@ -2955,6 +2988,8 @@
 
     public void Dispose()
     {
+        _scopeReviewPrompt?.Decision.TrySetCanceled();
+        _scopeReviewPrompt = null;
         ClearPendingConflict();
         ClearPendingUntracked();
         _noticeCts?.Cancel();
@@ -3412,6 +3447,18 @@
         });
     }
 
+    private sealed class ScopeReviewCancelledException() : InvalidOperationException("Installation cancelled during file review.");
+    private sealed record ScopeReviewPrompt(string ModName, IReadOnlyList<string> UntrackedFiles, int InstallableFileCount, TaskCompletionSource<bool> Decision);
+    private ScopeReviewPrompt? _scopeReviewPrompt;
+
+    private void CompleteScopeReview(bool approve)
+    {
+        var prompt = _scopeReviewPrompt;
+        _scopeReviewPrompt = null;
+        prompt?.Decision.TrySetResult(approve);
+        StateHasChanged();
+    }
+
     private async Task<ModInstallResult> InstallWithScopeReviewAsync(string archivePath, ModInstallRequest request,
         CancellationToken cancellationToken = default, IProgress<ModInstallProgress>? progress = null)
     {
@@ -3421,11 +3468,25 @@
         }
         catch (ArchiveUntrackedFilesException ex)
         {
-            var preview = string.Join("\n", ex.UntrackedFiles.Take(20));
-            var prompt = $"{request.Name} includes {ex.UntrackedFiles.Count} files outside tracked folders.\n{preview}\n" +
-                "OK installs only tracked files. Cancel skips this installation.";
-            if (!await JS.InvokeAsync<bool>("confirm", cancellationToken, prompt))
-                throw new InvalidOperationException("Installation cancelled during file review.");
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var reg = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
+            _scopeReviewPrompt = new ScopeReviewPrompt(request.Name, ex.UntrackedFiles, ex.InstallableFileCount, tcs);
+            await InvokeAsync(StateHasChanged);
+            bool approved;
+            try
+            {
+                approved = await tcs.Task;
+            }
+            finally
+            {
+                if (ReferenceEquals(_scopeReviewPrompt?.Decision, tcs))
+                {
+                    _scopeReviewPrompt = null;
+                    await InvokeAsync(StateHasChanged);
+                }
+            }
+            if (!approved)
+                throw new ScopeReviewCancelledException();
             return await Installer.InstallOrUpdateFromArchiveAsync(archivePath,
                 request with { IgnoreUntrackedFiles = true }, cancellationToken, progress);
         }
@@ -3463,6 +3524,7 @@
         var ct = _batchUpdateCts.Token;
 
         int succeeded = 0;
+        int skipped = 0;
         int failed = 0;
         bool cancelled = false;
 
@@ -3494,6 +3556,10 @@
                         cancelled = true;
                         break;
                     }
+                    catch (ScopeReviewCancelledException)
+                    {
+                        skipped++;
+                    }
                     catch
                     {
                         failed++;
@@ -3507,12 +3573,13 @@
                     _modQuickFilter = "all";
                 }
 
+                string skippedPart = skipped > 0 ? $", {skipped} skipped" : string.Empty;
                 string msg = cancelled
-                    ? $"Batch update cancelled after {succeeded} succeeded, {failed} failed."
-                    : (failed == 0
+                    ? $"Batch update cancelled after {succeeded} succeeded{skippedPart}, {failed} failed."
+                    : (failed == 0 && skipped == 0
                         ? $"Updated {succeeded} mod(s) from Forge."
-                        : $"Batch update finished: {succeeded} succeeded, {failed} failed.");
-                Notify(msg, failed > 0 || cancelled ? Severity.Warning : Severity.Success);
+                        : $"Batch update finished: {succeeded} succeeded{skippedPart}, {failed} failed.");
+                Notify(msg, failed > 0 || skipped > 0 || cancelled ? Severity.Warning : Severity.Success);
             });
         }
         finally
@@ -3994,7 +4061,7 @@
     {
         _forgeShowIncompatibleVersions = show;
         if (!show && _forgeLookup is not null && SelectedForgeVersion is { } current &&
-            ForgeClient.ScoreSptCompatibility(current, _sptVersion) < 2)
+            ForgeClient.EvaluateSptCompatibility(current, _sptVersion) != SptCompatibility.CompatibleExact)
         {
             var best = ForgeClient.SelectBestVersion(_forgeLookup.Versions, _sptVersion);
             if (best is not null && best.Id != _forgeSelectedVersionId)
@@ -5361,6 +5428,11 @@
                             ? $"Exported v{m.Version} unavailable; installed v{matched.Version} ({res.Entry.Files.Count} files{cfgSuffix})."
                             : $"Installed ({res.Entry.Files.Count} files{cfgSuffix}).";
                         _importResults.Add(new ImportRowResult(canonicalId, m.Name, matched.Version, "Installed", Color.Success, detail));
+                    }
+                    catch (ScopeReviewCancelledException)
+                    {
+                        manual++;
+                        _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Skipped", Color.Warning, "Installation skipped during file review."));
                     }
                     catch (OperationCanceledException)
                     {

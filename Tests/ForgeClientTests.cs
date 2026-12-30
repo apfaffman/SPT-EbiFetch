@@ -328,7 +328,6 @@ public sealed class ForgeClientTests
         Assert.Equal("1.2.0", result["100"].LatestVersion);
         Assert.Equal("up_to_date", result["200"].Status);
         Assert.Equal("incompatible", result["300"].Status);
-        Assert.Empty(result["300"].FallbackSptTarget);
         Assert.Equal("incompatible", result["400"].Status);
         Assert.Empty(result["400"].DownloadUrl);
         Assert.Equal(2, calls); // 1x /mods/updates + 1x /mod/300 fallback

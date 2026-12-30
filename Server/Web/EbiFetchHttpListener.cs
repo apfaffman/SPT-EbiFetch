@@ -220,7 +220,15 @@ public sealed class EbiFetchHttpListener : IHttpListener
             return;
         }
 
-        await _manifestStore.RehashModifiedFilesAsync(cancellationToken);
+        try
+        {
+            await _manifestStore.RehashModifiedFilesAsync(cancellationToken);
+        }
+        catch (IOException) when (_manifestStore.InstallPending)
+        {
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            return;
+        }
         using var read = _manifestStore.TryReadFiles();
         if (read is null)
         {

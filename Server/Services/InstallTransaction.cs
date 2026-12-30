@@ -66,28 +66,47 @@ public sealed partial class ManifestStore
     // both the live files and the manifest, even if cleanup is interrupted.
     internal async Task<InstallTransaction> BeginInstallAsync(IEnumerable<string> files, CancellationToken ct)
     {
-        await _gate.WaitAsync(ct);
+        EnsureReady();
+        Directory.CreateDirectory(paths.DataDir);
+        string prep = Path.Combine(paths.DataDir, "rollback-preparing-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(prep);
+        var backups = new List<Backup>();
         try
         {
-            EnsureReady();
-            ClearInactive();
-            Directory.CreateDirectory(Preparing);
-            var backups = new List<Backup>();
-            foreach (string? rel in files.Distinct(StringComparer.Ordinal).Cast<string?>().Append(null))
+            // Copy mod file backups before acquiring _gate so manifest reads do not stall during large copies.
+            foreach (string rel in files.Distinct(StringComparer.Ordinal))
             {
                 ct.ThrowIfCancellationRequested();
                 string path = BackupTarget(rel);
                 if (Directory.Exists(path)) throw new IOException($"Directory occupies file path {path}");
                 bool exists = File.Exists(path);
-                if (exists) File.Copy(path, Path.Combine(Preparing, backups.Count.ToString()));
+                if (exists) File.Copy(path, Path.Combine(prep, backups.Count.ToString()));
                 backups.Add(new(rel, exists));
             }
-            File.WriteAllText(Path.Combine(Preparing, "journal.json"), JsonSerializer.Serialize(backups));
+            await _gate.WaitAsync(ct);
+        }
+        catch
+        {
+            TryDeleteDir(prep);
+            throw;
+        }
+
+        try
+        {
+            EnsureReady();
+            ClearInactive(exceptDir: prep);
+            ct.ThrowIfCancellationRequested();
+            string manifestPath = BackupTarget(null);
+            if (Directory.Exists(manifestPath)) throw new IOException($"Directory occupies file path {manifestPath}");
+            bool manifestExists = File.Exists(manifestPath);
+            if (manifestExists) File.Copy(manifestPath, Path.Combine(prep, backups.Count.ToString()));
+            backups.Add(new(null, manifestExists));
+            File.WriteAllText(Path.Combine(prep, "journal.json"), JsonSerializer.Serialize(backups));
             ct.ThrowIfCancellationRequested();
             try
             {
                 await PauseReadsAsync(ct);
-                Directory.Move(Preparing, Active);
+                Directory.Move(prep, Active);
             }
             catch
             {
@@ -98,6 +117,7 @@ public sealed partial class ManifestStore
         }
         catch
         {
+            if (!Directory.Exists(Active)) TryDeleteDir(prep);
             _gate.Release();
             throw;
         }
@@ -115,10 +135,23 @@ public sealed partial class ManifestStore
         return full;
     }
 
-    private void ClearInactive()
+    private static void TryDeleteDir(string dir)
+    {
+        try { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private void ClearInactive(string? exceptDir = null)
     {
         foreach (var dir in new[] { Preparing, Done })
             if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        if (!Directory.Exists(paths.DataDir)) return;
+        foreach (var dir in Directory.EnumerateDirectories(paths.DataDir, "rollback-preparing-*"))
+        {
+            if (exceptDir is not null && string.Equals(dir, exceptDir, StringComparison.OrdinalIgnoreCase)) continue;
+            Directory.Delete(dir, true);
+        }
     }
 
     private void RecoverInstall()
