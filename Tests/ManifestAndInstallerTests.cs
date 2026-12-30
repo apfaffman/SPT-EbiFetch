@@ -802,6 +802,80 @@ public sealed class ManifestAndInstallerTests : IDisposable
         Assert.Equal("disk full", err.Reason);
     }
 
+    [Fact]
+    public async Task Install_AllowsParentModAndAddonToCoOwnLicenseFile_AndReferenceCountsDeletion()
+    {
+        await _store.LoadAsync();
+
+        string addonZip = CreateZip("thatslit-fika.zip", new Dictionary<string, string>
+        {
+            ["BepInEx/plugins/ThatsLit/ThatsLit.Sync.dll"] = "sync-dll",
+            ["BepInEx/plugins/ThatsLit/LICENSE"] = "MIT License (addon)"
+        });
+        await _installer.InstallOrUpdateFromArchiveAsync(addonZip, new ModInstallRequest
+        {
+            ModId = "addon-247",
+            Name = "That's Lit_fika",
+            Tier = ModTiers.Enforced,
+            Version = "1.0.0"
+        });
+
+        // Parent mod installs into the same folder with its own DLL and a shared LICENSE path.
+        string parentZip = CreateZip("thatslit-core.zip", new Dictionary<string, string>
+        {
+            ["BepInEx/plugins/ThatsLit/ThatsLit.Core.dll"] = "core-dll",
+            ["BepInEx/plugins/ThatsLit/LICENSE"] = "MIT License (parent)"
+        });
+        await _installer.InstallOrUpdateFromArchiveAsync(parentZip, new ModInstallRequest
+        {
+            ModId = "3450",
+            Name = "That's Lit",
+            Tier = ModTiers.Enforced,
+            Version = "1.500.2"
+        });
+
+        var snap = _store.GetSnapshot();
+        Assert.True(snap.Mods.ContainsKey("addon-247"));
+        Assert.True(snap.Mods.ContainsKey("3450"));
+
+        // Both mods agree on the exact on-disk LICENSE SHA-256 so clients never see a hash conflict.
+        string addonLicSha = snap.Mods["addon-247"].Files.Single(f => f.RelativePath == "BepInEx/plugins/ThatsLit/LICENSE").Sha256;
+        string parentLicSha = snap.Mods["3450"].Files.Single(f => f.RelativePath == "BepInEx/plugins/ThatsLit/LICENSE").Sha256;
+        Assert.Equal(parentLicSha, addonLicSha);
+
+        string licDiskPath = Path.Combine(_tempRoot, "BepInEx", "plugins", "ThatsLit", "LICENSE");
+        string coreDiskPath = Path.Combine(_tempRoot, "BepInEx", "plugins", "ThatsLit", "ThatsLit.Core.dll");
+        string syncDiskPath = Path.Combine(_tempRoot, "BepInEx", "plugins", "ThatsLit", "ThatsLit.Sync.dll");
+        Assert.True(File.Exists(coreDiskPath));
+        Assert.True(File.Exists(syncDiskPath));
+        Assert.True(File.Exists(licDiskPath));
+
+        // Non-LICENSE overlap (e.g. another mod shipping ThatsLit.Core.dll) must STILL be rejected.
+        string clashZip = CreateZip("clash.zip", new Dictionary<string, string>
+        {
+            ["BepInEx/plugins/ThatsLit/ThatsLit.Core.dll"] = "clashing-dll"
+        });
+        await Assert.ThrowsAsync<ModOwnershipConflictException>(() =>
+            _installer.InstallOrUpdateFromArchiveAsync(clashZip, new ModInstallRequest
+            {
+                ModId = "9999",
+                Name = "Clashing Mod",
+                Tier = ModTiers.Enforced,
+                Version = "1.0.0"
+            }));
+
+        // Deleting the addon removes ThatsLit.Sync.dll but preserves LICENSE because 3450 still tracks it.
+        await _installer.DeleteModAsync("addon-247");
+        Assert.False(File.Exists(syncDiskPath));
+        Assert.True(File.Exists(coreDiskPath));
+        Assert.True(File.Exists(licDiskPath));
+
+        // Deleting the last owner (3450) removes both ThatsLit.Core.dll and LICENSE cleanly.
+        await _installer.DeleteModAsync("3450");
+        Assert.False(File.Exists(coreDiskPath));
+        Assert.False(File.Exists(licDiskPath));
+    }
+
     private string CreateZip(string fileName, Dictionary<string, string> entries)
     {
         string path = Path.Combine(_tempRoot, fileName);

@@ -340,8 +340,14 @@ public sealed partial class ModInstallerService(
                 }
 
                 // 2. Delete orphaned files from the previous version and prune empty parent directories.
+                var excludedForOrphans = new HashSet<string>(replaceSet, StringComparer.OrdinalIgnoreCase) { request.ModId };
                 foreach (var orphan in orphans)
                 {
+                    if (IsPathOwnedByOtherMod(snapshot, excludedForOrphans, orphan.RelativePath))
+                    {
+                        continue;
+                    }
+
                     RemoveOrStageFile(orphan.RelativePath);
                 }
 
@@ -369,6 +375,7 @@ public sealed partial class ModInstallerService(
                         doc.Mods.Remove(oldId);
                     }
                     doc.Mods[request.ModId] = newModEntry;
+                    SyncCoOwnedLicenseEntries(doc, request.ModId, newModEntry.Files);
                     return doc;
                 }, CancellationToken.None);
 
@@ -440,8 +447,14 @@ public sealed partial class ModInstallerService(
             int staged = 0;
             bool serverTouched = false;
 
+            var deletingSelf = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { modId };
             foreach (var file in mod.Files)
             {
+                if (IsPathOwnedByOtherMod(snapshot, deletingSelf, file.RelativePath))
+                {
+                    continue;
+                }
+
                 if (file.Side == FileSides.Server)
                 {
                     serverTouched = true;
@@ -526,10 +539,21 @@ public sealed partial class ModInstallerService(
             int staged = 0;
             bool serverTouched = false;
 
+            var deletedSet = new HashSet<string>(targets.Select(t => t.Id), StringComparer.OrdinalIgnoreCase);
+            var handledPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var (_, mod) in targets)
             {
                 foreach (var file in mod.Files)
                 {
+                    if (!handledPaths.Add(file.RelativePath))
+                    {
+                        continue;
+                    }
+                    if (IsPathOwnedByOtherMod(snapshot, deletedSet, file.RelativePath))
+                    {
+                        continue;
+                    }
+
                     if (file.Side == FileSides.Server)
                     {
                         serverTouched = true;
@@ -1812,6 +1836,88 @@ public sealed partial class ModInstallerService(
         return results;
     }
 
+    private static bool IsCoOwnableLicensePath(string relativePath)
+    {
+        int slash = relativePath.LastIndexOf('/');
+        string fileName = slash >= 0 ? relativePath[(slash + 1)..] : relativePath;
+        return fileName.StartsWith("LICENSE", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsPathOwnedByOtherMod(
+        ManifestDocument snapshot,
+        IReadOnlySet<string> excludedModIds,
+        string relativePath)
+    {
+        foreach (var (otherModId, otherMod) in snapshot.Mods)
+        {
+            if (excludedModIds.Contains(otherModId))
+            {
+                continue;
+            }
+
+            foreach (var file in otherMod.Files)
+            {
+                if (file.RelativePath.Equals(relativePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static void SyncCoOwnedLicenseEntries(
+        ManifestDocument doc,
+        string incomingModId,
+        IReadOnlyList<ModFileEntry> incomingFiles)
+    {
+        Dictionary<string, ModFileEntry>? licenseByPath = null;
+        foreach (var file in incomingFiles)
+        {
+            if (IsCoOwnableLicensePath(file.RelativePath))
+            {
+                licenseByPath ??= new Dictionary<string, ModFileEntry>(StringComparer.OrdinalIgnoreCase);
+                licenseByPath[file.RelativePath] = file;
+            }
+        }
+
+        if (licenseByPath is null)
+        {
+            return;
+        }
+
+        foreach (var modId in doc.Mods.Keys.ToList())
+        {
+            if (modId.Equals(incomingModId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var other = doc.Mods[modId];
+            bool changed = false;
+            var updatedFiles = new List<ModFileEntry>(other.Files.Count);
+            foreach (var f in other.Files)
+            {
+                if (licenseByPath.TryGetValue(f.RelativePath, out var diskEntry) &&
+                    (!string.Equals(f.Sha256, diskEntry.Sha256, StringComparison.OrdinalIgnoreCase) || f.Size != diskEntry.Size))
+                {
+                    updatedFiles.Add(f with { Sha256 = diskEntry.Sha256, Size = diskEntry.Size });
+                    changed = true;
+                }
+                else
+                {
+                    updatedFiles.Add(f);
+                }
+            }
+
+            if (changed)
+            {
+                doc.Mods[modId] = other with { Files = updatedFiles };
+            }
+        }
+    }
+
     private static void EnsureNoOwnershipConflict(
         ManifestDocument snapshot,
         string incomingModId,
@@ -1836,7 +1942,7 @@ public sealed partial class ModInstallerService(
             string? sampleFile = null;
             foreach (var file in otherMod.Files)
             {
-                if (incomingSet.Contains(file.RelativePath))
+                if (!IsCoOwnableLicensePath(file.RelativePath) && incomingSet.Contains(file.RelativePath))
                 {
                     overlapCount++;
                     sampleFile ??= file.RelativePath;
