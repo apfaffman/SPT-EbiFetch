@@ -314,3 +314,83 @@ func TestSaveOwnershipInitializesNilMaps(t *testing.T) {
 		t.Fatalf("originalHashes must serialize as object, got %#v", doc["originalHashes"])
 	}
 }
+
+func TestHandleState_DistinguishesInstalledOnDiskFromManagedOwnership(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, content string) []byte {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		b := []byte(content)
+		if err := os.WriteFile(full, b, 0644); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	localBytes := write("BepInEx/plugins/LocalMod.dll", "local-v1")
+	ownedBytes := write("BepInEx/plugins/OwnedMod.dll", "owned-v1")
+	staleBytes := write("BepInEx/plugins/StaleMod.dll", "stale-v1")
+	newerBytes := []byte("stale-v2") // same byte length, different SHA-256
+
+	manifest := ManifestDocument{
+		SchemaVersion: 1,
+		Mods: map[string]ManifestMod{
+			"local":   {Name: "Local", Tier: "enforced", Files: []ManifestFile{{RelativePath: "BepInEx/plugins/LocalMod.dll", Side: "client", Sha256: sha256Hex(localBytes), Size: int64(len(localBytes))}}},
+			"owned":   {Name: "Owned", Tier: "optional", Files: []ManifestFile{{RelativePath: "BepInEx/plugins/OwnedMod.dll", Side: "client", Sha256: sha256Hex(ownedBytes), Size: int64(len(ownedBytes))}}},
+			"stale":   {Name: "Stale", Tier: "optional", Files: []ManifestFile{{RelativePath: "BepInEx/plugins/StaleMod.dll", Side: "client", Sha256: sha256Hex(newerBytes), Size: int64(len(newerBytes))}}},
+			"missing": {Name: "Missing", Tier: "optional", Files: []ManifestFile{{RelativePath: "BepInEx/plugins/Missing.dll", Side: "client", Sha256: sha256Hex([]byte("x")), Size: 1}}},
+		},
+	}
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ebifetch/api/manifest" {
+			json.NewEncoder(w).Encode(manifest)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	store := NewStateStore(root)
+	if err := store.SavePrefs(ClientPrefs{ServerUrl: ts.URL, EnabledOptionalMods: []string{"owned", "stale", "missing"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.saveOwnership(ClientLedger{
+		InstalledHashes: map[string]string{
+			"bepinex/plugins/ownedmod.dll": sha256Hex(ownedBytes),
+			"bepinex/plugins/stalemod.dll": sha256Hex(staleBytes),
+		},
+	}, []string{"BepInEx/plugins/OwnedMod.dll", "BepInEx/plugins/StaleMod.dll"}); err != nil {
+		t.Fatal(err)
+	}
+
+	app := &AppServer{sptRoot: root, store: store, engine: NewSyncEngine(root, store, ts.Client())}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	app.handleState(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d", rec.Code)
+	}
+	var resp StateResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+
+	byID := map[string]ModView{}
+	for _, m := range append(resp.EnforcedMods, resp.OptionalMods...) {
+		byID[m.ID] = m
+	}
+	if !byID["local"].InstalledOnDisk || byID["local"].ManagedOnDisk {
+		t.Fatalf("local mod: got installed=%v managed=%v, want true/false", byID["local"].InstalledOnDisk, byID["local"].ManagedOnDisk)
+	}
+	if !byID["owned"].InstalledOnDisk || !byID["owned"].ManagedOnDisk {
+		t.Fatalf("owned mod: got installed=%v managed=%v, want true/true", byID["owned"].InstalledOnDisk, byID["owned"].ManagedOnDisk)
+	}
+	if byID["stale"].InstalledOnDisk || !byID["stale"].ManagedOnDisk {
+		t.Fatalf("stale mod: got installed=%v managed=%v, want false/true", byID["stale"].InstalledOnDisk, byID["stale"].ManagedOnDisk)
+	}
+	if byID["missing"].InstalledOnDisk || byID["missing"].ManagedOnDisk {
+		t.Fatalf("missing mod: got installed=%v managed=%v, want false/false", byID["missing"].InstalledOnDisk, byID["missing"].ManagedOnDisk)
+	}
+}

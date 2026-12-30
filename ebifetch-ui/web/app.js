@@ -91,7 +91,7 @@ function renderLists() {
     if (isChecked) {
       optSelectedCount++;
       optSelectedBytes += m.clientBytes || 0;
-      if (!m.managedOnDisk) optPendingDownloadBytes += m.clientBytes || 0;
+      if (!m.installedOnDisk) optPendingDownloadBytes += m.clientBytes || 0;
     } else if (m.managedOnDisk) {
       optPendingRemoveCount++;
     }
@@ -105,7 +105,7 @@ function renderLists() {
   let enfPendingBytes = 0;
   for (const m of state.enforcedMods) {
     enfTotalBytes += m.clientBytes || 0;
-    if (!m.managedOnDisk) enfPendingBytes += m.clientBytes || 0;
+    if (!m.installedOnDisk) enfPendingBytes += m.clientBytes || 0;
   }
   els.enforcedSummary.textContent = state.enforcedMods.length === 0
     ? 'Always synced by server policy'
@@ -121,8 +121,12 @@ function renderLists() {
     els.optionalList.innerHTML = filteredOpt.map(m => {
       const checked = state.enabled.has(m.id);
       let pill = '';
-      if (checked && m.managedOnDisk) pill = '<span class="pill pill-ok">Installed</span>';
-      else if (checked && !m.managedOnDisk) pill = '<span class="pill pill-warn">Will Download</span>';
+      if (checked && m.installedOnDisk) {
+        pill = m.managedOnDisk
+          ? '<span class="pill pill-ok">Installed</span>'
+          : '<span class="pill pill-ok" title="Present on disk but not tracked as EbiFetch-owned (will not be removed if unchecked)">Installed (Local)</span>';
+      }
+      else if (checked && !m.installedOnDisk) pill = '<span class="pill pill-warn">Will Download</span>';
       else if (!checked && m.managedOnDisk) pill = '<span class="pill pill-warn">Will Remove</span>';
 
       const href = safeHttpUrl(m.forgeUrl);
@@ -164,7 +168,7 @@ function renderLists() {
       const title = href
         ? `<a href="${escapeHtml(href)}" target="_blank" rel="noreferrer">${escapeHtml(m.name)}</a>`
         : escapeHtml(m.name);
-      const pill = m.managedOnDisk
+      const pill = m.installedOnDisk
         ? '<span class="pill pill-ok">Synced</span>'
         : '<span class="pill pill-warn">Pending Sync</span>';
 
