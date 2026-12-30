@@ -388,7 +388,7 @@ public sealed class ClientStatusService(
         else
         {
             state = ComplianceStates.Compliant;
-            reason = "All tracked files match the current server manifest.";
+            reason = "Last successful sync matched the current server policy.";
         }
 
         return new ClientComplianceView(

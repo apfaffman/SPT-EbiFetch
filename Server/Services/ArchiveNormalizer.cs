@@ -559,6 +559,11 @@ public static partial class ArchiveNormalizer
         }
 
         string fileName = segments[^1];
+        if (fileName.StartsWith("LICENSE", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
         return fileName.Equals(".DS_Store", StringComparison.OrdinalIgnoreCase) ||
                fileName.Equals("Thumbs.db", StringComparison.OrdinalIgnoreCase) ||
                fileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ||

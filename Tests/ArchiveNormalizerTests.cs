@@ -219,4 +219,30 @@ public sealed class ArchiveNormalizerTests
             try { File.Delete(path); } catch { /* ignore */ }
         }
     }
+
+    [Fact]
+    public void Audit_TrackedMarkdownLicense_PreservedWhileReadmeDiscarded()
+    {
+        var entries = new List<ArchiveRawEntry>
+        {
+            new("BepInEx/plugins/Test/Example.dll", 128, 64, false, false),
+            new("BepInEx/plugins/Test/LICENSE.md", 64, 32, false, false),
+            new("BepInEx/plugins/Test/License.txt", 64, 32, false, false),
+            new("BepInEx/plugins/Test/LICENSE", 64, 32, false, false),
+            new("BepInEx/plugins/Test/README.md", 64, 32, false, false),
+            new("LICENSE.md", 64, 32, false, false)
+        };
+
+        string? err = ArchiveNormalizer.BuildPlan(entries, NeverProtected, out var plan);
+        Assert.Null(err);
+        Assert.NotNull(plan);
+
+        var paths = plan!.Files.Select(f => f.RelativePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("BepInEx/plugins/Test/Example.dll", paths);
+        Assert.Contains("BepInEx/plugins/Test/LICENSE.md", paths);
+        Assert.Contains("BepInEx/plugins/Test/License.txt", paths);
+        Assert.Contains("BepInEx/plugins/Test/LICENSE", paths);
+        Assert.DoesNotContain("BepInEx/plugins/Test/README.md", paths);
+        Assert.DoesNotContain("LICENSE.md", paths);
+    }
 }
