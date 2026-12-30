@@ -2099,7 +2099,12 @@
                                         </MudStack>
                                     </MudTd>
                                     <MudTd DataLabel="Status" Style="white-space:nowrap;">
-                                        <MudTooltip Text="@context.Reason">
+                                        @{
+                                            string statusTip = context.LastSeenUtc.HasValue
+                                                ? $"{context.Reason} (Reported {FormatTimestamp(context.LastSeenUtc.Value, "yyyy-MM-dd HH:mm", includeZone: true)})"
+                                                : context.Reason;
+                                        }
+                                        <MudTooltip Text="@statusTip">
                                             <MudChip T="string"
                                                      Size="Size.Small"
                                                      Color="@GetComplianceColor(context.ComplianceState)"
@@ -3347,14 +3352,7 @@
         try
         {
             var info = await ForgeClient.GetModAsync(ForgeClient.EbiFetchForgeModId);
-            var best = ForgeClient.SelectBestVersion(info.Versions, _sptVersion);
-            if (best is not null &&
-                !string.IsNullOrWhiteSpace(best.DownloadUrl) &&
-                ForgeClient.ScoreSptCompatibility(best, _sptVersion) >= 2 &&
-                ForgeClient.VersionComparer.Instance.Compare(best.Version, _ebiFetchVersion) > 0)
-            {
-                return best;
-            }
+            return ForgeClient.SelectSelfUpdateVersion(info.Versions, _sptVersion, _ebiFetchVersion);
         }
         catch
         {
@@ -3666,7 +3664,7 @@
                 ? await ForgeClient.GetAddonAsync(resourceId)
                 : await ForgeClient.GetModAsync(resourceId);
 
-            var matched = ForgeClient.SelectBestVersion(info.Versions, _sptVersion, existing.Version);
+            var matched = ForgeClient.SelectBestVersion(info.Versions, _sptVersion, existing.Version, requireCompatible: !isAddon);
             bool usedFallbackVersion = matched is not null &&
                 !matched.Version.Equals(existing.Version, StringComparison.OrdinalIgnoreCase);
             if (matched is null || string.IsNullOrWhiteSpace(matched.DownloadUrl))
@@ -3745,7 +3743,7 @@
             var info = isAddon
                 ? await ForgeClient.GetAddonAsync(resourceId, cancellationToken)
                 : await ForgeClient.GetModAsync(resourceId, cancellationToken);
-            var matched = ForgeClient.SelectBestVersion(info.Versions, _sptVersion, update.LatestVersion);
+            var matched = ForgeClient.SelectBestVersion(info.Versions, _sptVersion, update.LatestVersion, requireCompatible: !isAddon);
             if (matched is null || string.IsNullOrWhiteSpace(matched.DownloadUrl))
             {
                 throw new InvalidOperationException($"Forge did not return a download URL for {existing.Name} {update.LatestVersion}.");
@@ -5202,12 +5200,20 @@
                         {
                             _manifest = await ManifestStore.SetConfigPolicyAsync(m.ModId, normPolicy, ct);
                         }
+                        bool targetPin = m.ResolveEffectivePinVersion(existing.PinVersion);
+                        if (existing.PinVersion != targetPin)
+                        {
+                            _manifest = await ManifestStore.SetPinVersionAsync(m.ModId, targetPin, ct);
+                        }
 
                         synced++;
                         _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Synced", Color.Info, "Already installed; settings updated."));
                         StateHasChanged();
                         continue;
                     }
+
+                    bool existingPinForMod = _manifest.Mods.TryGetValue(m.ModId, out var prevEntry) && prevEntry.PinVersion;
+                    bool effectivePin = m.ResolveEffectivePinVersion(existingPinForMod);
 
                     // If the export carries file hashes, adopt matching files straight off disk without re-downloading.
                     if (_importAdoptFromDisk && m.Files is { Count: > 0 } && !string.IsNullOrWhiteSpace(m.ModId))
@@ -5226,7 +5232,7 @@
                                 Tier = normTier,
                                 SyncToHeadless = normHeadless,
                                 Version = m.Version,
-                                PinVersion = m.PinVersion,
+                                PinVersion = effectivePin,
                                 ForgeId = m.IsAddon ? null : m.ForgeId,
                                 ForgeUrl = m.ForgeUrl,
                                 Description = m.Description,
@@ -5284,14 +5290,24 @@
                             ? await ForgeClient.GetAddonAsync(resourceId, ct)
                             : await ForgeClient.GetModAsync(resourceId, ct);
 
-                        var matched = ForgeClient.SelectBestVersion(info.Versions, _sptVersion, m.Version);
+                        var matched = ForgeClient.SelectBestVersion(info.Versions, _sptVersion, m.Version, requireCompatible: !isAddon);
                         bool usedFallbackVersion = matched is not null &&
                             !matched.Version.Equals(m.Version, StringComparison.OrdinalIgnoreCase);
 
                         if (matched is null || string.IsNullOrWhiteSpace(matched.DownloadUrl))
                         {
                             failed++;
-                            _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Failed", Color.Error, "No downloadable version found on Forge."));
+                            _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Failed", Color.Error,
+                                $"No SPT {_sptVersion}-compatible downloadable version found on Forge."));
+                            StateHasChanged();
+                            continue;
+                        }
+
+                        if (effectivePin && usedFallbackVersion)
+                        {
+                            manual++;
+                            _importResults.Add(new ImportRowResult(m.ModId, m.Name, m.Version, "Pinned — Review", Color.Warning,
+                                $"Pinned version {m.Version} unavailable for SPT {_sptVersion}; proposed fallback is {matched.Version} (not auto-installed)."));
                             StateHasChanged();
                             continue;
                         }
@@ -5311,7 +5327,7 @@
                             Tier = normTier,
                             SyncToHeadless = normHeadless,
                             Version = matched.Version,
-                            PinVersion = m.PinVersion,
+                            PinVersion = effectivePin,
                             ForgeId = isAddon ? null : info.Id,
                             ForgeUrl = string.IsNullOrWhiteSpace(m.ForgeUrl) ? info.DetailUrl : m.ForgeUrl,
                             Description = string.IsNullOrWhiteSpace(m.Description) ? info.Description : m.Description,

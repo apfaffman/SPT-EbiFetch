@@ -866,6 +866,137 @@ public sealed class ForgeClientTests
         Assert.Equal("2.0.5", deps[1].LatestCompatibleVersion!.Version);
     }
 
+    [Fact]
+    public void Audit_SelectCompatibleBuild_DoesNotSelectSpacedExclusiveUpperBound()
+    {
+        var versions = new List<ForgeModVersion>
+        {
+            new(201, "2.0.0", "https://sp-mod.com/dl/201", 100, ">=4.1.0 < 5.0.0", "compatible", [], "2026-12-20T00:00:00Z"),
+            new(202, "1.5.0", "https://sp-mod.com/dl/202", 100, "~5.0.0", "compatible", [], "2026-12-19T00:00:00Z")
+        };
+
+        var best = ForgeClient.SelectBestVersion(versions, "5.0.0");
+        Assert.NotNull(best);
+        Assert.Equal(202, best!.Id);
+        Assert.Equal("1.5.0", best.Version);
+    }
+
+    [Theory]
+    [InlineData(">=4.1.0 < 5.0.0", "5.0.0", SptCompatibility.Incompatible)]
+    [InlineData(">=4.1.0 <5.0.0", "5.0.0", SptCompatibility.Incompatible)]
+    [InlineData(">=4.1.0 < 5.0.0", "4.1.7", SptCompatibility.CompatibleExact)]
+    [InlineData(">=5.0.0 <=5.0.1", "5.0.1", SptCompatibility.CompatibleExact)]
+    [InlineData(">5.0.0 <5.0.2", "5.0.0", SptCompatibility.CompatibleMinor)]
+    [InlineData(">5.0.0 <5.0.2", "5.0.1", SptCompatibility.CompatibleExact)]
+    [InlineData("~5.0.0", "5.0.1", SptCompatibility.CompatibleExact)]
+    [InlineData("^5.0.0", "5.1.0", SptCompatibility.CompatibleExact)]
+    [InlineData("~4.1.0 || ~5.0.0", "5.0.1", SptCompatibility.CompatibleExact)]
+    [InlineData("~4.1.0 || ~4.2.0", "5.0.0", SptCompatibility.Incompatible)]
+    [InlineData("", "5.0.0", SptCompatibility.Unknown)]
+    [InlineData("Mod ~2.0.0", "5.0.0", SptCompatibility.Unknown)]
+    [InlineData("not-a-valid-range ???", "5.0.0", SptCompatibility.Unknown)]
+    public void EvaluateSptCompatibility_EvaluatesSemverRangesAndUnknowns(string constraint, string sptVersion, SptCompatibility expected)
+    {
+        var v = new ForgeModVersion(1, "1.0.0", "https://sp-mod.com/dl/1", 10, constraint, "compatible", [], "2026-12-20T00:00:00Z");
+        Assert.Equal(expected, ForgeClient.EvaluateSptCompatibility(v, sptVersion));
+    }
+
+    [Fact]
+    public void SelectBestVersion_AndSelfUpdate_EnforcePrecedenceUnknownAndNoCompatibleFallback()
+    {
+        // Explicit SptVersions takes precedence over a conflicting constraint string.
+        var conflicting = new ForgeModVersion(10, "2.0.0", "https://sp-mod.com/dl/10", 10, "~5.0.0", "compatible", ["4.1.7"], "2026-12-20T00:00:00Z");
+        Assert.Equal(SptCompatibility.Incompatible, ForgeClient.EvaluateSptCompatibility(conflicting, "5.0.0"));
+
+        // No compatible candidate returns null (never silently picks an incompatible build).
+        Assert.Null(ForgeClient.SelectBestVersion([conflicting], "5.0.0"));
+
+        // Same version string with different build IDs selects the compatible build (or higher build ID on tie).
+        var build41 = new ForgeModVersion(500, "2.0.3", "https://sp-mod.com/dl/500", 10, "~4.1.0", "compatible", [], "2026-12-20T00:00:00Z");
+        var build50a = new ForgeModVersion(501, "2.0.3", "https://sp-mod.com/dl/501", 10, "~5.0.0", "compatible", [], "2026-12-20T00:00:00Z");
+        var build50b = new ForgeModVersion(502, "2.0.3", "https://sp-mod.com/dl/502", 10, "~5.0.0", "compatible", [], "2026-12-20T00:00:00Z");
+        Assert.Equal(502, ForgeClient.SelectBestVersion([build41, build50a, build50b], "5.0.1", preferredVersion: "2.0.3")!.Id);
+
+        // Self-update NEVER authorizes an unsupported/unknown or incompatible constraint.
+        var unknownNewer = new ForgeModVersion(600, "2.1.0", "https://sp-mod.com/dl/600", 10, "unsupported ???", "compatible", [], "2026-12-25T00:00:00Z");
+        var incompatNewer = new ForgeModVersion(601, "2.1.0", "https://sp-mod.com/dl/601", 10, ">=4.1.0 < 5.0.0", "compatible", [], "2026-12-25T00:00:00Z");
+        Assert.Null(ForgeClient.SelectSelfUpdateVersion([unknownNewer, incompatNewer], "5.0.1", "2.0.3"));
+
+        var compatNewer = new ForgeModVersion(602, "2.0.4", "https://sp-mod.com/dl/602", 10, "~5.0.0", "compatible", [], "2026-12-24T00:00:00Z");
+        Assert.Equal(602, ForgeClient.SelectSelfUpdateVersion([unknownNewer, incompatNewer, compatNewer], "5.0.1", "2.0.3")!.Id);
+        Assert.Null(ForgeClient.SelectSelfUpdateVersion([compatNewer], "5.0.1", "2.0.4"));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    public async Task Audit_AlreadyQueuedRequestsRespectBreaker(HttpStatusCode statusCode)
+    {
+        int outgoingCalls = 0;
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var now = new DateTimeOffset(2026, 12, 29, 12, 0, 0, TimeSpan.Zero);
+
+        var handler = new AsyncStubHttpHandler(async (req, ct) =>
+        {
+            int n = Interlocked.Increment(ref outgoingCalls);
+            if (n == 1)
+            {
+                firstEntered.TrySetResult();
+                await releaseFirst.Task.WaitAsync(ct);
+                var resp = new HttpResponseMessage(statusCode);
+                if (statusCode == HttpStatusCode.TooManyRequests)
+                {
+                    resp.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromMinutes(10));
+                }
+                return resp;
+            }
+
+            return JsonResponse("""{"success":true,"data":{"id":200,"name":"Second","slug":"second","versions":[]}}""");
+        });
+
+        using var http = new HttpClient(handler);
+        using var client = new ForgeClient(
+            "https://sp-mod.com/api/v0",
+            "https://sp-mod.com",
+            http,
+            http,
+            TimeSpan.FromMilliseconds(150),
+            NullLogger<ForgeClient>.Instance,
+            utcNow: () => now);
+
+        var req1 = client.GetModAsync(100);
+        await firstEntered.Task;
+
+        // Queue second request while first is in-flight and pacing forces req2 to wait.
+        var req2 = client.GetModAsync(200);
+        await Task.Delay(25);
+        releaseFirst.TrySetResult();
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => req1);
+        await Assert.ThrowsAsync<HttpRequestException>(() => req2);
+        Assert.Equal(1, outgoingCalls);
+
+        // Forced update refresh also respects the active breaker with zero outgoing calls.
+        var mods = new Dictionary<string, ModEntry>
+        {
+            ["200"] = new() { Name = "Second", ForgeId = 200, Version = "1.0.0" }
+        };
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.CheckUpdatesAsync(mods, "5.0.1", forceRefresh: true));
+        Assert.Equal(1, outgoingCalls);
+
+        // Advancing the controlled clock past cooldown allows requests again.
+        now = now.AddHours(2);
+        var recovered = await client.GetModAsync(200);
+        Assert.Equal("Second", recovered.Name);
+        Assert.Equal(2, outgoingCalls);
+
+        // Cancelling a queued request while paced throws OperationCanceledException without hitting HTTP.
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(20));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.GetModAsync(201, cts.Token));
+        Assert.Equal(2, outgoingCalls);
+    }
+
     private static HttpResponseMessage JsonResponse(string json) => new(HttpStatusCode.OK)
     {
         Content = new StringContent(json, Encoding.UTF8, "application/json")
@@ -875,5 +1006,11 @@ public sealed class ForgeClientTests
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             Task.FromResult(responder(request));
+    }
+
+    private sealed class AsyncStubHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            responder(request, cancellationToken);
     }
 }

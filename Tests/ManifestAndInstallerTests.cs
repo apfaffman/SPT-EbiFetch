@@ -655,6 +655,153 @@ public sealed class ManifestAndInstallerTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "OtherMod.dll")));
     }
 
+    [Fact]
+    public async Task Audit_TrackedMarkdownLicense_PreservedAcrossZipSevenZipAndReconcile()
+    {
+        await _store.LoadAsync();
+
+        string zip = CreateZip("licensed-mod.zip", new Dictionary<string, string>
+        {
+            ["BepInEx/plugins/Test/Example.dll"] = "dll-bytes",
+            ["BepInEx/plugins/Test/LICENSE.md"] = "MIT License",
+            ["BepInEx/plugins/Test/README.md"] = "should-be-discarded"
+        });
+
+        var res = await _installer.InstallOrUpdateFromArchiveAsync(zip, new ModInstallRequest
+        {
+            ModId = "licensed-zip",
+            Name = "Licensed ZIP",
+            Tier = ModTiers.Enforced,
+            Version = "1.0.0"
+        });
+
+        Assert.Contains(res.Entry.Files, f => f.RelativePath == "BepInEx/plugins/Test/Example.dll");
+        Assert.Contains(res.Entry.Files, f => f.RelativePath == "BepInEx/plugins/Test/LICENSE.md");
+        Assert.DoesNotContain(res.Entry.Files, f => f.RelativePath == "BepInEx/plugins/Test/README.md");
+
+        // Later rehash and unmanaged disk scan must retain the tracked LICENSE.md and ignore README.md.
+        var rehashed = await _store.RehashModifiedFilesAsync();
+        Assert.Contains(rehashed.Mods["licensed-zip"].Files, f => f.RelativePath == "BepInEx/plugins/Test/LICENSE.md");
+
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "BepInEx", "plugins", "Test", "README.md"), "disk-readme");
+        await _installer.UnmanageModsAsync(["licensed-zip"]);
+        var scanned = new DiskAdoptionService(_paths).ScanUnmanaged(_store.GetSnapshot());
+        var candidate = Assert.Single(scanned);
+        Assert.Contains("BepInEx/plugins/Test/LICENSE.md", candidate.RelativePaths);
+        Assert.DoesNotContain("BepInEx/plugins/Test/README.md", candidate.RelativePaths);
+
+        // Also verify 7z archive preserves tracked LICENSE.md.
+        string bundled7zzs = Path.Combine(AppContext.BaseDirectory, "tools", "linux-x64", "7zzs");
+        if (OperatingSystem.IsLinux() && File.Exists(bundled7zzs))
+        {
+            string srcDir = Path.Combine(_tempRoot, "7z-lic-src");
+            Directory.CreateDirectory(Path.Combine(srcDir, "BepInEx", "plugins", "Lic7z"));
+            await File.WriteAllTextAsync(Path.Combine(srcDir, "BepInEx", "plugins", "Lic7z", "Plugin.dll"), "7z-dll");
+            await File.WriteAllTextAsync(Path.Combine(srcDir, "BepInEx", "plugins", "Lic7z", "LICENSE.md"), "7z-license");
+            await File.WriteAllTextAsync(Path.Combine(srcDir, "BepInEx", "plugins", "Lic7z", "README.md"), "7z-readme");
+
+            string sevenZipPath = Path.Combine(_tempRoot, "licensed-7z.7z");
+            var psi = new ProcessStartInfo(bundled7zzs) { WorkingDirectory = srcDir, RedirectStandardOutput = true, RedirectStandardError = true };
+            psi.ArgumentList.Add("a");
+            psi.ArgumentList.Add("-y");
+            psi.ArgumentList.Add(sevenZipPath);
+            psi.ArgumentList.Add("BepInEx");
+            using var proc = Process.Start(psi)!;
+            await proc.WaitForExitAsync();
+            Assert.Equal(0, proc.ExitCode);
+
+            var res7z = await _installer.InstallOrUpdateFromArchiveAsync(sevenZipPath, new ModInstallRequest
+            {
+                ModId = "licensed-7z",
+                Name = "Licensed 7z",
+                Tier = ModTiers.Enforced,
+                Version = "1.0.0"
+            });
+            Assert.Contains(res7z.Entry.Files, f => f.RelativePath == "BepInEx/plugins/Lic7z/LICENSE.md");
+            Assert.DoesNotContain(res7z.Entry.Files, f => f.RelativePath == "BepInEx/plugins/Lic7z/README.md");
+        }
+    }
+
+    [Fact]
+    public async Task Audit_PinVersion_RoundTripsExportAndPreservesExistingPinWhenBackupOmitsField()
+    {
+        await _store.LoadAsync();
+
+        string zip = CreateZip("pin-mod.zip", new Dictionary<string, string>
+        {
+            ["BepInEx/plugins/PinMod/PinMod.dll"] = "pin-bytes"
+        });
+        await _installer.InstallOrUpdateFromArchiveAsync(zip, new ModInstallRequest
+        {
+            ModId = "900",
+            Name = "PinMod",
+            Tier = ModTiers.Enforced,
+            Version = "1.0.0"
+        });
+
+        await _store.SetPinVersionAsync("900", true);
+        Assert.True(_store.GetSnapshot().Mods["900"].PinVersion);
+
+        // Export captures explicit pinVersion=true and round-trips through JSON.
+        string json = System.Text.Json.JsonSerializer.Serialize(
+            ServerConfigExport.FromManifest(_store.GetSnapshot()),
+            ManifestDocument.JsonOptions);
+        var parsed = ServerConfigExport.Parse(json);
+        var exported = Assert.Single(parsed.Mods);
+        Assert.True(exported.PinVersion);
+        Assert.True(exported.ResolveEffectivePinVersion(existingPin: false));
+
+        // Explicit false overrides an existing pin.
+        var explicitUnpin = exported with { PinVersion = false };
+        Assert.False(explicitUnpin.ResolveEffectivePinVersion(existingPin: true));
+
+        // Older pre-2.0.1 export JSON missing "pinVersion" deserializes as null and preserves an existing pin.
+        const string legacyJson = """
+        {
+          "schemaVersion": 1,
+          "mods": [
+            { "modId": "900", "name": "PinMod", "version": "1.0.0", "tier": "enforced" }
+          ]
+        }
+        """;
+        var legacy = ServerConfigExport.Parse(legacyJson);
+        var legacyMod = Assert.Single(legacy.Mods);
+        Assert.Null(legacyMod.PinVersion);
+        Assert.True(legacyMod.ResolveEffectivePinVersion(existingPin: true));
+        Assert.False(legacyMod.ResolveEffectivePinVersion(existingPin: false));
+    }
+
+    [Fact]
+    public void Audit_ClientStatusEvaluateRecord_UsesPrecisePolicyWordingAndKeepsStatesDistinct()
+    {
+        var manifest = new ManifestDocument { AutoSyncClientPlugin = false };
+        string expectedFp = ClientStatusService.ComputeExpectedFingerprint(manifest, isHeadless: false, enabledOptionalMods: []);
+        var ts = new DateTimeOffset(2026, 12, 29, 22, 0, 0, TimeSpan.Zero);
+
+        var compliant = ClientStatusService.EvaluateRecord(
+            new ClientStatusRecord { ProfileId = "p1", LastSeenUtc = ts, LastSyncOutcome = SyncOutcomes.Compliant, SyncFingerprint = expectedFp },
+            "Alice", manifest, null);
+        Assert.Equal(ComplianceStates.Compliant, compliant.ComplianceState);
+        Assert.Equal("Last successful sync matched the current server policy.", compliant.Reason);
+        Assert.Equal(ts, compliant.LastSeenUtc);
+
+        var restart = ClientStatusService.EvaluateRecord(
+            new ClientStatusRecord { ProfileId = "p2", LastSeenUtc = ts, LastSyncOutcome = SyncOutcomes.RestartPending, SyncFingerprint = expectedFp },
+            "Bob", manifest, null);
+        Assert.Equal(ComplianceStates.RestartPending, restart.ComplianceState);
+
+        var stale = ClientStatusService.EvaluateRecord(
+            new ClientStatusRecord { ProfileId = "p3", LastSeenUtc = ts, LastSyncOutcome = SyncOutcomes.Compliant, SyncFingerprint = "old-fp" },
+            "Cara", manifest, null);
+        Assert.Equal(ComplianceStates.OutOfDate, stale.ComplianceState);
+
+        var err = ClientStatusService.EvaluateRecord(
+            new ClientStatusRecord { ProfileId = "p4", LastSeenUtc = ts, LastSyncOutcome = SyncOutcomes.Error, SyncFingerprint = expectedFp, ErrorMessage = "disk full" },
+            "Dan", manifest, null);
+        Assert.Equal(ComplianceStates.Error, err.ComplianceState);
+        Assert.Equal("disk full", err.Reason);
+    }
+
     private string CreateZip(string fileName, Dictionary<string, string> entries)
     {
         string path = Path.Combine(_tempRoot, fileName);

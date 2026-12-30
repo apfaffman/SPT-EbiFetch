@@ -54,6 +54,14 @@ public sealed record ForgeDependencyInfo(
         LatestCompatibleVersion is not null ? [LatestCompatibleVersion] : []);
 }
 
+public enum SptCompatibility
+{
+    Incompatible = 0,
+    Unknown = 1,
+    CompatibleMinor = 2,
+    CompatibleExact = 3
+}
+
 public sealed record ForgeUpdateStatus(
     string Status, // "update" | "up_to_date" | "blocked" | "incompatible"
     int ModId,
@@ -93,6 +101,7 @@ public sealed class ForgeClient : IDisposable
     private readonly HttpClient _dlHttp;
     private readonly bool _ownsHttpClients;
     private readonly TimeSpan _minInterval;
+    private readonly Func<DateTimeOffset> _utcNow;
     private readonly ILogger<ForgeClient> _logger;
 
     private readonly SemaphoreSlim _paceGate = new(1, 1);
@@ -123,11 +132,13 @@ public sealed class ForgeClient : IDisposable
         HttpClient? apiHttp,
         HttpClient? dlHttp,
         TimeSpan minInterval,
-        ILogger<ForgeClient> logger)
+        ILogger<ForgeClient> logger,
+        Func<DateTimeOffset>? utcNow = null)
     {
         _apiBaseUrl = apiBaseUrl.TrimEnd('/');
         _siteUrl = siteUrl.TrimEnd('/');
         _minInterval = minInterval;
+        _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
         _logger = logger;
 
         if (apiHttp is null)
@@ -279,7 +290,7 @@ public sealed class ForgeClient : IDisposable
         {
             lock (_cacheLock)
             {
-                var remaining = _blockedUntilUtc - DateTimeOffset.UtcNow;
+                var remaining = _blockedUntilUtc - _utcNow();
                 if (remaining > TimeSpan.Zero)
                 {
                     int mins = Math.Max(1, (int)Math.Ceiling(remaining.TotalMinutes));
@@ -524,7 +535,7 @@ public sealed class ForgeClient : IDisposable
             {
                 if (_cachedUpdates is not null &&
                     _cacheKey == cacheKey &&
-                    DateTimeOffset.UtcNow - _cachedAtUtc < CacheTtl)
+                    _utcNow() - _cachedAtUtc < CacheTtl)
                 {
                     return new Dictionary<string, ForgeUpdateStatus>(_cachedUpdates, StringComparer.OrdinalIgnoreCase);
                 }
@@ -664,7 +675,7 @@ public sealed class ForgeClient : IDisposable
             lock (_cacheLock)
             {
                 _cacheKey = cacheKey;
-                _cachedAtUtc = DateTimeOffset.UtcNow;
+                _cachedAtUtc = _utcNow();
                 _cachedUpdates = new Dictionary<string, ForgeUpdateStatus>(results, StringComparer.OrdinalIgnoreCase);
             }
         }
@@ -915,6 +926,12 @@ public sealed class ForgeClient : IDisposable
 
         await WaitTurnAsync(cancellationToken);
 
+        // Recheck cooldown after pacing so queued calls never dispatch once another request trips the breaker.
+        if (IsRateLimitBlocked(out var blockedAfterWait))
+        {
+            throw blockedAfterWait!;
+        }
+
         using var req = new HttpRequestMessage(HttpMethod.Get, _apiBaseUrl + relativePath);
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.3");
@@ -950,7 +967,7 @@ public sealed class ForgeClient : IDisposable
         await _paceGate.WaitAsync(cancellationToken);
         try
         {
-            var now = DateTimeOffset.UtcNow;
+            var now = _utcNow();
             var next = _lastRequestUtc + _minInterval;
             wait = next > now ? next - now : TimeSpan.Zero;
             _lastRequestUtc = now + wait;
@@ -970,7 +987,7 @@ public sealed class ForgeClient : IDisposable
     {
         lock (_cacheLock)
         {
-            var remaining = _blockedUntilUtc - DateTimeOffset.UtcNow;
+            var remaining = _blockedUntilUtc - _utcNow();
             if (remaining > TimeSpan.Zero)
             {
                 error = new HttpRequestException(
@@ -985,8 +1002,8 @@ public sealed class ForgeClient : IDisposable
 
     private TimeSpan TripCircuitBreaker(HttpStatusCode statusCode, RetryConditionHeaderValue? retryAfter)
     {
-        var delay = ParseBlockDuration(statusCode, retryAfter);
-        var until = DateTimeOffset.UtcNow + delay;
+        var delay = ParseBlockDuration(statusCode, retryAfter, _utcNow());
+        var until = _utcNow() + delay;
         lock (_cacheLock)
         {
             if (until > _blockedUntilUtc)
@@ -1002,7 +1019,7 @@ public sealed class ForgeClient : IDisposable
         return delay;
     }
 
-    private static TimeSpan ParseBlockDuration(HttpStatusCode statusCode, RetryConditionHeaderValue? header)
+    private static TimeSpan ParseBlockDuration(HttpStatusCode statusCode, RetryConditionHeaderValue? header, DateTimeOffset nowUtc)
     {
         if (statusCode == HttpStatusCode.TooManyRequests)
         {
@@ -1013,7 +1030,7 @@ public sealed class ForgeClient : IDisposable
 
             if (header?.Date is { } date)
             {
-                var diff = date - DateTimeOffset.UtcNow;
+                var diff = date - nowUtc;
                 if (diff > TimeSpan.Zero)
                 {
                     return diff > DefaultBlockDuration ? DefaultBlockDuration : diff;
@@ -1051,7 +1068,7 @@ public sealed class ForgeClient : IDisposable
 
     private bool TryGetCachedResponse(string key, out byte[] body)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = _utcNow();
         lock (_cacheLock)
         {
             if (_responseCache.TryGetValue(key, out var entry))
@@ -1072,7 +1089,7 @@ public sealed class ForgeClient : IDisposable
 
     private void StoreCachedResponse(string key, byte[] body, TimeSpan ttl)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = _utcNow();
         var expires = now + ttl;
         lock (_cacheLock)
         {
@@ -1113,43 +1130,53 @@ public sealed class ForgeClient : IDisposable
     }
 
     /// <summary>
-    /// Selects the best Forge release for the running SPT server version, preferring SPT-compatible
-    /// releases (exact match, then same major.minor) before falling back to newest version/date/ID.
+    /// Selects the best Forge release for the running SPT server version, filtering incompatible
+    /// builds out of automatic selection before ranking by compatibility, version, date, and build ID.
+    /// When <paramref name="requireCompatible"/> is true, unknown/unparseable constraints are also excluded.
     /// </summary>
     public static ForgeModVersion? SelectBestVersion(
         IReadOnlyList<ForgeModVersion> versions,
         string? serverSptVersion,
-        string? preferredVersion = null)
+        string? preferredVersion = null,
+        bool requireCompatible = false)
     {
         if (versions.Count == 0)
         {
             return null;
         }
 
-        var ranked = versions
-            .Select(v => (Version: v, Score: ScoreSptCompatibility(v, serverSptVersion)))
-            .OrderByDescending(x => x.Score)
+        var minCompat = requireCompatible ? SptCompatibility.CompatibleMinor : SptCompatibility.Unknown;
+        var eligible = versions
+            .Select(v => (Version: v, Compat: EvaluateSptCompatibility(v, serverSptVersion)))
+            .Where(x => x.Compat >= minCompat)
+            .OrderByDescending(x => x.Compat)
             .ThenByDescending(x => x.Version.Version, VersionComparer.Instance)
             .ThenByDescending(x => x.Version.PublishedAt, StringComparer.Ordinal)
             .ThenByDescending(x => x.Version.Id)
             .ToList();
 
+        if (eligible.Count == 0)
+        {
+            return null;
+        }
+
         if (!string.IsNullOrWhiteSpace(preferredVersion))
         {
-            var compatibleExact = ranked.FirstOrDefault(x =>
-                x.Score >= 2 && x.Version.Version.Equals(preferredVersion, StringComparison.OrdinalIgnoreCase));
+            var compatibleExact = eligible.FirstOrDefault(x =>
+                x.Compat >= SptCompatibility.CompatibleMinor &&
+                x.Version.Version.Equals(preferredVersion, StringComparison.OrdinalIgnoreCase));
             if (compatibleExact.Version is not null)
             {
                 return compatibleExact.Version;
             }
 
-            var compatibleBest = ranked.FirstOrDefault(x => x.Score >= 2);
+            var compatibleBest = eligible.FirstOrDefault(x => x.Compat >= SptCompatibility.CompatibleMinor);
             if (compatibleBest.Version is not null)
             {
                 return compatibleBest.Version;
             }
 
-            var anyExact = ranked.FirstOrDefault(x =>
+            var anyExact = eligible.FirstOrDefault(x =>
                 x.Version.Version.Equals(preferredVersion, StringComparison.OrdinalIgnoreCase));
             if (anyExact.Version is not null)
             {
@@ -1157,59 +1184,142 @@ public sealed class ForgeClient : IDisposable
             }
         }
 
-        return ranked[0].Version;
+        return eligible[0].Version;
     }
 
-    internal static int ScoreSptCompatibility(ForgeModVersion v, string? serverSptVersion)
+    /// <summary>
+    /// Selects a newer EbiFetch self-update release only when it is definitively compatible with
+    /// <paramref name="serverSptVersion"/> (unknown/unparseable constraints never authorize self-update).
+    /// </summary>
+    public static ForgeModVersion? SelectSelfUpdateVersion(
+        IReadOnlyList<ForgeModVersion> versions,
+        string? serverSptVersion,
+        string currentEbiFetchVersion)
+    {
+        var best = SelectBestVersion(versions, serverSptVersion, requireCompatible: true);
+        if (best is null || string.IsNullOrWhiteSpace(best.DownloadUrl))
+        {
+            return null;
+        }
+
+        return VersionComparer.Instance.Compare(best.Version, currentEbiFetchVersion) > 0 ? best : null;
+    }
+
+    /// <summary>
+    /// Evaluates compatibility of a Forge release/build against <paramref name="serverSptVersion"/>.
+    /// Precedence: explicit <see cref="ForgeModVersion.SptVersions"/> takes precedence over
+    /// <see cref="ForgeModVersion.SptVersionConstraint"/> when non-empty. Constraints are evaluated as
+    /// real semver ranges; missing or unparseable constraints yield <see cref="SptCompatibility.Unknown"/>.
+    /// </summary>
+    public static SptCompatibility EvaluateSptCompatibility(ForgeModVersion v, string? serverSptVersion)
     {
         if (string.IsNullOrWhiteSpace(serverSptVersion) ||
-            !TryParseMajorMinor(serverSptVersion, out int srvMajor, out int srvMinor))
+            !TryParseCoreVersion(serverSptVersion, out int srvMajor, out int srvMinor, out int srvPatch))
         {
-            return 0;
+            return SptCompatibility.Unknown;
         }
 
-        string normalizedServer = NormalizeCoreVersion(serverSptVersion);
-        string majorMinorPrefix = $"{srvMajor}.{srvMinor}.";
-        string majorMinorExact = $"{srvMajor}.{srvMinor}";
-        string majorPrefix = $"{srvMajor}.";
-
-        int best = 0;
+        bool hasExplicitVersions = false;
+        var explicitBest = SptCompatibility.Incompatible;
         foreach (string raw in v.SptVersions)
         {
-            string s = NormalizeCoreVersion(raw);
-            if (s.Length == 0) continue;
-
-            if (s.Equals(normalizedServer, StringComparison.Ordinal))
+            if (!TryParseCoreVersion(raw, out int m, out int n, out int p))
             {
-                return 3;
+                continue;
             }
 
-            if (s.StartsWith(majorMinorPrefix, StringComparison.Ordinal) ||
-                s.Equals(majorMinorExact, StringComparison.Ordinal))
+            hasExplicitVersions = true;
+            if (m == srvMajor && n == srvMinor && p == srvPatch)
             {
-                best = Math.Max(best, 2);
+                return SptCompatibility.CompatibleExact;
             }
-            else if (s.StartsWith(majorPrefix, StringComparison.Ordinal))
+
+            if (m == srvMajor && n == srvMinor)
             {
-                best = Math.Max(best, 1);
+                explicitBest = SptCompatibility.CompatibleMinor;
             }
         }
 
-        if (best < 2 && !string.IsNullOrWhiteSpace(v.SptVersionConstraint) &&
-            !v.SptVersionConstraint.StartsWith("Mod ", StringComparison.OrdinalIgnoreCase))
+        if (hasExplicitVersions)
         {
-            string constraint = v.SptVersionConstraint;
-            if (ContainsVersionToken(constraint, normalizedServer))
+            return explicitBest;
+        }
+
+        if (string.IsNullOrWhiteSpace(v.SptVersionConstraint) ||
+            v.SptVersionConstraint.StartsWith("Mod ", StringComparison.OrdinalIgnoreCase))
+        {
+            return SptCompatibility.Unknown;
+        }
+
+        if (!TryParseSemverRange(v.SptVersionConstraint, out var range) || range is null)
+        {
+            return SptCompatibility.Unknown;
+        }
+
+        var serverSemVer = new SemanticVersioning.Version(srvMajor, srvMinor, srvPatch);
+        if (range.IsSatisfied(serverSemVer))
+        {
+            return SptCompatibility.CompatibleExact;
+        }
+
+        // Check whether the range matches another patch within the same major.minor series (e.g. =5.0.0 on 5.0.1).
+        int maxProbePatch = Math.Max(srvPatch + 5, 20);
+        for (int p = 0; p <= maxProbePatch; p++)
+        {
+            if (p == srvPatch) continue;
+            if (range.IsSatisfied(new SemanticVersioning.Version(srvMajor, srvMinor, p)))
             {
-                best = Math.Max(best, 3);
-            }
-            else if (ContainsVersionToken(constraint, majorMinorPrefix) || ContainsVersionToken(constraint, majorMinorExact))
-            {
-                best = Math.Max(best, 2);
+                return SptCompatibility.CompatibleMinor;
             }
         }
 
-        return best;
+        return SptCompatibility.Incompatible;
+    }
+
+    internal static int ScoreSptCompatibility(ForgeModVersion v, string? serverSptVersion) =>
+        (int)EvaluateSptCompatibility(v, serverSptVersion);
+
+    private static bool TryParseSemverRange(string rawConstraint, out SemanticVersioning.Range? range)
+    {
+        range = null;
+        string trimmed = rawConstraint.Trim();
+        if (trimmed.Length == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            range = new SemanticVersioning.Range(trimmed);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryParseCoreVersion(string raw, out int major, out int minor, out int patch)
+    {
+        major = minor = patch = 0;
+        string s = NormalizeCoreVersion(raw);
+        if (s.Length == 0)
+        {
+            return false;
+        }
+
+        var parts = s.Split('.');
+        if (parts.Length < 2 || !int.TryParse(parts[0], out major) || !int.TryParse(parts[1], out minor))
+        {
+            return false;
+        }
+
+        if (parts.Length >= 3 && !int.TryParse(parts[2], out patch))
+        {
+            return false;
+        }
+
+        return major >= 0 && minor >= 0 && patch >= 0;
     }
 
     private static string NormalizeCoreVersion(string raw)
@@ -1219,38 +1329,8 @@ public sealed class ForgeClient : IDisposable
         return cut >= 0 ? s[..cut] : s;
     }
 
-    private static bool ContainsVersionToken(string text, string token)
-    {
-        int idx = 0;
-        while ((idx = text.IndexOf(token, idx, StringComparison.Ordinal)) >= 0)
-        {
-            bool validLeft = idx == 0 || (!char.IsAsciiDigit(text[idx - 1]) && text[idx - 1] != '.' && text[idx - 1] != '<');
-            int end = idx + token.Length;
-            bool validRight = token.EndsWith('.') || end == text.Length || (!char.IsAsciiDigit(text[end]) && text[end] != '.');
-            if (validLeft && validRight)
-            {
-                return true;
-            }
-
-            idx++;
-        }
-
-        return false;
-    }
-
-    private static bool TryParseMajorMinor(string version, out int major, out int minor)
-    {
-        major = minor = 0;
-        string trimmed = version.Trim().TrimStart('v', 'V');
-        int cut = trimmed.IndexOfAny(['-', '+']);
-        if (cut >= 0)
-        {
-            trimmed = trimmed[..cut];
-        }
-
-        var parts = trimmed.Split('.');
-        return parts.Length >= 2 && int.TryParse(parts[0], out major) && int.TryParse(parts[1], out minor);
-    }
+    private static bool TryParseMajorMinor(string version, out int major, out int minor) =>
+        TryParseCoreVersion(version, out major, out minor, out _);
 
     private static string FindSameMinorTarget(ForgeModVersion v, string minorPrefix, string majorMinor)
     {
@@ -1265,8 +1345,7 @@ public sealed class ForgeClient : IDisposable
             return best;
         }
 
-        if (!string.IsNullOrWhiteSpace(v.SptVersionConstraint) &&
-            v.SptVersionConstraint.Contains(majorMinor, StringComparison.Ordinal))
+        if (EvaluateSptCompatibility(v, $"{majorMinor}.0") >= SptCompatibility.CompatibleMinor)
         {
             return v.SptVersionConstraint.Trim();
         }

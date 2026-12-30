@@ -172,7 +172,7 @@ public sealed record ExportedModEntry
     public required string ModId { get; init; }
     public required string Name { get; init; }
     public string Version { get; init; } = "0.0.0";
-    public bool PinVersion { get; init; }
+    public bool? PinVersion { get; init; }
     public string Tier { get; init; } = ModTiers.Enforced;
     public bool SyncToHeadless { get; init; }
     public string ConfigPolicy { get; init; } = ConfigPolicies.SeedIfMissing;
@@ -181,4 +181,10 @@ public sealed record ExportedModEntry
     public string Description { get; init; } = string.Empty;
     public bool IsAddon { get; init; }
     public List<ModFileEntry>? Files { get; init; }
+
+    /// <summary>
+    /// Resolves the pin value to apply during backup import: explicit true/false overrides,
+    /// while a missing (null) field from an older backup preserves any existing pin.
+    /// </summary>
+    public bool ResolveEffectivePinVersion(bool existingPin) => PinVersion ?? existingPin;
 }

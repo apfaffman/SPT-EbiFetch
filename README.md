@@ -12,23 +12,23 @@ https://github.com/user-attachments/assets/c7509a5d-70f6-431d-8cc9-67755e589a03
 
 ### Server (`SPT_Runtime/user/mods/EbiFetch`)
 - **Native `:6969` SIC integration** — manage everything in-browser with your existing SPT admin login
-- **Manifest-based allowlisting** — one atomic `manifest.json`, no fragile exclusion lists
+- **Manifest-based allowlisting** — one `manifest.json` (written atomically via temp-file swap) as the authoritative server registry, with no fragile exclusion lists
 - **Forge, GitHub/GitLab, archive & disk installs** — pull mods/addons from `sp-mod.com` (with automatic required-dependency detection and one-click **Install Mod + Dependencies**), pull release archives from GitHub or GitLab, upload `.zip`/`.7z` (bundled native 7-Zip), interactively discard untracked root files (e.g. `build-info.json`) or cancel, or **Scan Disk** to adopt existing mods
-- **File conflict protection & atomic replace** — blocks accidental file overlaps across mods and offers one-click **Replace Conflicting Mod(s) & Install** (preserving configs and removing orphans atomically)
+- **File conflict protection & replacement** — blocks accidental file overlaps across mods and offers one-click **Replace Conflicting Mod(s) & Install** (preserving configs and removing orphans; note: `manifest.json` is swapped atomically, while full multi-file rollback recovery after a mid-write crash/failure is planned for v2.1.0)
 - **Missing-file detection & Forge repair** — flags tracked manifest files missing on server disk (with alert banner, **Missing Files** quick filter, and per-file badges) and offers one-click **Repair** from Forge while preserving existing server configs
 - **Server-coordinated SPT client updates** — caches official SPT release metadata (SHA-256 + EFT build) via `/ebifetch/api/health` so clients only upgrade to match the server's SPT version
-- **One-click & batch updates** — Forge update checker, **Update All**, automatic orphan cleanup, and inline metadata/path editing
+- **One-click updates, version pins & self-update** — Forge update checker, **Update All**, per-mod version pinning (pinned mods are skipped by **Update All** and locked against individual update clicks until unpinned; backup imports preserve existing pins when older exports omit the field and pause for review if a pinned release is unavailable), one-click **EbiFetch self-update** (preserves `data/` and `config.json`, requires server restart), automatic orphan cleanup, and inline metadata/path editing
 - **Built for big modpacks** — filter/sort by `Server` / `Client` / `Hybrid`, quick filter chips, per-mod config policies (`seed_if_missing` or `overwrite`), row-level **Unmanage**, and checkbox bulk actions (**Set Enforced/Optional**, **Unmanage**, **Delete**)
-- **Live Clients compliance dashboard** — see every player and headless client's compliance status, version, and last sync at a glance
+- **Live Clients compliance dashboard** — see every player and headless client's last reported compliance status against the current server policy, EbiFetch version, and check-in timestamp at a glance
 - **Activity Log & opt-in Client Logs** — audit server changes and browse player logs by `Username (Profile ID)` (rate-limited, optional Upload Token)
-- **Backup & Restore** — export your mod list and options to JSON, with automatic mod installation/reconciliation on import
+- **Backup & Restore** — export your mod list, pins, and options to JSON, with automatic mod installation/reconciliation on import
 
 ### Client (`EbiFetch.dll` + `ebifetch-ui`)
-- **Automatic startup sync** — live file-check progress and status banner, SHA-256 verification, and restart prompt only when `.dll`/patcher files change
+- **Automatic startup sync** — live file-check progress and status banner, SHA-256 verification, and restart prompt when `.dll`, patcher, or `EscapeFromTarkov_Data/` files change
 - **Self-updating client & helper binaries** — keeps `EbiFetch.dll` and `ebifetch-ui` up to date automatically, and auto-fetches `ebifetch-ui` / `ebifetch-ui.exe` on first client sync if neither is present
 - **One-click SPT client updater** — `ebifetch-ui` checks local SPT & EFT versions, verifies the official release SHA-256 and EFT build match, and updates SPT files in-place via Pure-Go `.7z` extraction while preserving `BepInEx/config/` and `SPT_Runtime/user/`
 - **~8.5 MB single-binary Go pre-flight helper (`ebifetch-ui`)** — portable Linux & Windows app with live download sizes, SPT updates, and one-click client bootstrap
-- **Ledger-safe cleanup & rolling backups** — removes opted-out mods without touching unmanaged plugins (optional **Strict Client Pruning**, off by default) and moves removed files into a rolling 5-run backup folder (`BepInEx/config/.ebifetch-backups/`) without touching SPT core files or configs
+- **Ledger-based cleanup & rolling backups** — clients fetch current desired state from the server while persisting synced file paths in `.ebifetch-ledger.json` so unmanaged plugins are left alone when **Strict Client Pruning** is off (default), moving removed files into a rolling 5-run backup folder (`BepInEx/config/.ebifetch-backups/`) without touching SPT core files or configs *(note: if a player pre-installed a file with an identical SHA-256 to an optional mod they later enable and then opt out of, the current ledger cannot yet distinguish prior user ownership — full ownership tracking is planned for v2.1.0)*
 - **In-game `F12` menu** — toggle optional mods or upload logs in-game (shares settings with `ebifetch-ui`)
 - **Fika Headless & Docker aware** — syncs only headless-flagged mods, holds past Docker's 30s crash-park threshold on DLL updates, and guards against restart loops
 

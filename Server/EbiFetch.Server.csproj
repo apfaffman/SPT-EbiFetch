@@ -81,13 +81,27 @@
       <ZipFileName>$(ModName)-v$(Version)-spt5.0.zip</ZipFileName>
       <TempPackageDir>$([System.IO.Path]::Combine($([System.IO.Path]::GetTempPath()), 'ebifetch-pkg-$([System.Guid]::NewGuid().ToString("N"))'))</TempPackageDir>
       <ModPackageDir>$(TempPackageDir)\SPT_Runtime\user\mods\$(ModName)</ModPackageDir>
+      <ClientPluginSource>$(ProjectDir)..\Client\bin\$(Configuration)\net10.0\EbiFetch.dll</ClientPluginSource>
+      <UiLinuxSource>$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui</UiLinuxSource>
+      <UiWindowsSource>$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui.exe</UiWindowsSource>
     </PropertyGroup>
+    <Error Condition="!Exists('$(TargetPath)')" Text="Release packaging failed: missing server assembly '$(TargetPath)'." />
+    <Error Condition="!Exists('$(TargetDir)SharpCompress.dll')" Text="Release packaging failed: missing '$(TargetDir)SharpCompress.dll'." />
+    <Error Condition="!Exists('$(ProjectDir)config.json')" Text="Release packaging failed: missing '$(ProjectDir)config.json'." />
+    <Error Condition="!Exists('$(ProjectDir)..\LICENSE')" Text="Release packaging failed: missing root LICENSE file." />
+    <Error Condition="!Exists('$(ProjectDir)..\THIRD-PARTY-NOTICES.txt')" Text="Release packaging failed: missing THIRD-PARTY-NOTICES.txt." />
+    <Error Condition="!Exists('$(ClientPluginSource)')" Text="Release packaging failed: missing client plugin '$(ClientPluginSource)'." />
+    <Error Condition="!Exists('$(UiLinuxSource)')" Text="Release packaging failed: missing Linux helper '$(UiLinuxSource)'. Build ebifetch-ui first." />
+    <Error Condition="!Exists('$(UiWindowsSource)')" Text="Release packaging failed: missing Windows helper '$(UiWindowsSource)'. Build ebifetch-ui first." />
+    <Error Condition="!Exists('$(ProjectDir)tools\linux-x64\7zzs')" Text="Release packaging failed: missing bundled Linux 7-Zip binary." />
+    <Error Condition="!Exists('$(ProjectDir)tools\win-x64\7za.exe')" Text="Release packaging failed: missing bundled Windows 7-Zip binary." />
+    <Error Condition="!Exists('$(ProjectDir)tools\7zip-License.txt')" Text="Release packaging failed: missing tools/7zip-License.txt." />
     <ItemGroup>
       <ServerBundleFiles Include="$(TargetPath)" />
-      <ServerBundleFiles Include="$(TargetDir)SharpCompress.dll" Condition="Exists('$(TargetDir)SharpCompress.dll')" />
+      <ServerBundleFiles Include="$(TargetDir)SharpCompress.dll" />
       <ServerBundleFiles Include="$(ProjectDir)config.json" />
-      <ServerBundleFiles Include="$(ProjectDir)..\LICENSE" Condition="Exists('$(ProjectDir)..\LICENSE')" />
-      <ServerBundleFiles Include="$(ProjectDir)..\THIRD-PARTY-NOTICES.txt" Condition="Exists('$(ProjectDir)..\THIRD-PARTY-NOTICES.txt')" />
+      <ServerBundleFiles Include="$(ProjectDir)..\LICENSE" />
+      <ServerBundleFiles Include="$(ProjectDir)..\THIRD-PARTY-NOTICES.txt" />
       <ServerToolFiles Include="$(ProjectDir)tools\**\*" />
       <ServerWwwRootFiles Include="$(ProjectDir)wwwroot\**\*" />
     </ItemGroup>
@@ -98,11 +112,11 @@
     <Copy SourceFiles="@(ServerWwwRootFiles)" DestinationFiles="@(ServerWwwRootFiles->'$(ModPackageDir)\wwwroot\%(RecursiveDir)%(Filename)%(Extension)')" Condition="'@(ServerWwwRootFiles)' != ''" />
 
     <MakeDir Directories="$(ModPackageDir)\client" />
-    <Copy SourceFiles="$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui.exe" DestinationFolder="$(ModPackageDir)\client" Condition="Exists('$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui.exe')" />
-    <Copy SourceFiles="$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui" DestinationFolder="$(ModPackageDir)\client" Condition="Exists('$(ProjectDir)..\ebifetch-ui\bin\ebifetch-ui')" />
+    <Copy SourceFiles="$(UiWindowsSource)" DestinationFolder="$(ModPackageDir)\client" />
+    <Copy SourceFiles="$(UiLinuxSource)" DestinationFolder="$(ModPackageDir)\client" />
 
     <MakeDir Directories="$(TempPackageDir)\BepInEx\plugins" />
-    <Copy SourceFiles="$(ProjectDir)..\Client\bin\$(Configuration)\net10.0\EbiFetch.dll" DestinationFolder="$(TempPackageDir)\BepInEx\plugins" />
+    <Copy SourceFiles="$(ClientPluginSource)" DestinationFolder="$(TempPackageDir)\BepInEx\plugins" />
     <ZipDirectory SourceDirectory="$(TempPackageDir)" DestinationFile="$(ProjectDir)..\$(ZipFileName)" Overwrite="true" />
 
     <RemoveDir Directories="$(TempPackageDir)" />
