@@ -876,6 +876,64 @@ public sealed class ManifestAndInstallerTests : IDisposable
         Assert.False(File.Exists(licDiskPath));
     }
 
+    [Fact]
+    public async Task SelfUpdateMovesSharpCompressIntoPrivateEbiLibAndCleansLegacyTopLevelCopy()
+    {
+        await _store.LoadAsync();
+        string legacySharp = Path.Combine(_paths.ModFolder, "SharpCompress.dll");
+        await File.WriteAllTextAsync(legacySharp, "old-top-level-sharpcompress");
+
+        string zip = CreateZip("self-ebilib.zip", new Dictionary<string, string>
+        {
+            ["SPT_Runtime/user/mods/EbiFetch/EbiFetchServer.dll"] = "server-bin",
+            ["SPT_Runtime/user/mods/EbiFetch/ebi-lib/SharpCompress.dll"] = "private-sharpcompress",
+            ["BepInEx/plugins/EbiFetch.dll"] = "client-bin"
+        });
+
+        await _installer.ApplySelfUpdateFromArchiveAsync(zip, "2.0.5");
+
+        Assert.False(File.Exists(legacySharp));
+        string expectedPrivate = Path.Combine(_paths.ModFolder, "ebi-lib", "SharpCompress.dll");
+        Assert.True(File.Exists(expectedPrivate));
+        Assert.Equal(expectedPrivate, EbiFetch.Server.EbiFetchServer.ResolvePrivateDependencyPath(
+            Path.Combine(_paths.ModFolder, "EbiFetchServer.dll"), "SharpCompress"));
+        Assert.Null(EbiFetch.Server.EbiFetchServer.ResolvePrivateDependencyPath(
+            Path.Combine(_paths.ModFolder, "EbiFetchServer.dll"), "SomeOtherAssembly"));
+    }
+
+    [Fact]
+    public async Task DetectAndRemoveLegacyTopLevelSharpCompress_RequiresPrivateCopyAndMarksRestart()
+    {
+        await _store.LoadAsync();
+        Assert.False(_installer.HasLegacyTopLevelSharpCompress());
+
+        var noop = await _installer.RemoveLegacyTopLevelSharpCompressAsync();
+        Assert.False(noop.Removed);
+        Assert.False(_store.RestartRequired);
+
+        string legacy = Path.Combine(_paths.ModFolder, "SharpCompress.dll");
+        await File.WriteAllTextAsync(legacy, "legacy-2.0");
+        Assert.True(_installer.HasLegacyTopLevelSharpCompress());
+
+        // Refuse removal if ebi-lib/SharpCompress.dll is absent so we never break archive extraction.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _installer.RemoveLegacyTopLevelSharpCompressAsync());
+        Assert.True(File.Exists(legacy));
+        Assert.False(_store.RestartRequired);
+
+        // Once ebi-lib/SharpCompress.dll exists, removal deletes the legacy copy and marks restart required.
+        string privateDir = Path.Combine(_paths.ModFolder, "ebi-lib");
+        Directory.CreateDirectory(privateDir);
+        string privateCopy = Path.Combine(privateDir, "SharpCompress.dll");
+        await File.WriteAllTextAsync(privateCopy, "private-2.0.5");
+
+        var removed = await _installer.RemoveLegacyTopLevelSharpCompressAsync();
+        Assert.True(removed.Removed);
+        Assert.False(File.Exists(legacy));
+        Assert.False(_installer.HasLegacyTopLevelSharpCompress());
+        Assert.True(File.Exists(privateCopy));
+        Assert.True(_store.RestartRequired);
+    }
+
     private string CreateZip(string fileName, Dictionary<string, string> entries)
     {
         string path = Path.Combine(_tempRoot, fileName);

@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <OutputType>Library</OutputType>
-    <Version>2.0.4</Version>
+    <Version>2.0.5</Version>
     <NoDefaultLaunchSettingsFile>true</NoDefaultLaunchSettingsFile>
     <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
@@ -98,7 +98,6 @@
     <Error Condition="!Exists('$(ProjectDir)tools\7zip-License.txt')" Text="Release packaging failed: missing tools/7zip-License.txt." />
     <ItemGroup>
       <ServerBundleFiles Include="$(TargetPath)" />
-      <ServerBundleFiles Include="$(TargetDir)SharpCompress.dll" />
       <ServerBundleFiles Include="$(ProjectDir)config.json" />
       <ServerBundleFiles Include="$(ProjectDir)..\LICENSE" />
       <ServerBundleFiles Include="$(ProjectDir)..\THIRD-PARTY-NOTICES.txt" />
@@ -110,6 +109,9 @@
     <Copy SourceFiles="@(ServerBundleFiles)" DestinationFolder="$(ModPackageDir)" />
     <Copy SourceFiles="@(ServerToolFiles)" DestinationFiles="@(ServerToolFiles->'$(ModPackageDir)\tools\%(RecursiveDir)%(Filename)%(Extension)')" />
     <Copy SourceFiles="@(ServerWwwRootFiles)" DestinationFiles="@(ServerWwwRootFiles->'$(ModPackageDir)\wwwroot\%(RecursiveDir)%(Filename)%(Extension)')" Condition="'@(ServerWwwRootFiles)' != ''" />
+
+    <MakeDir Directories="$(ModPackageDir)\ebi-lib" />
+    <Copy SourceFiles="$(TargetDir)SharpCompress.dll" DestinationFolder="$(ModPackageDir)\ebi-lib" />
 
     <MakeDir Directories="$(ModPackageDir)\client" />
     <Copy SourceFiles="$(UiWindowsSource)" DestinationFolder="$(ModPackageDir)\client" />

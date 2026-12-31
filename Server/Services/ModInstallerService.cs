@@ -104,6 +104,10 @@ public sealed record ModDeleteResult(
     int StagedForRestartCount,
     bool RestartRequired);
 
+public sealed record LegacyFileCleanupResult(
+    bool Removed,
+    bool StagedForRestart);
+
 public sealed record BulkModDeleteResult(
     IReadOnlyList<string> DeletedModIds,
     int DeletedFileCount,
@@ -159,6 +163,63 @@ public sealed partial class ModInstallerService(
     {
         SweepDirectory(paths.StagingRoot, "staging");
         SweepDirectory(paths.PendingDeleteRoot, "pending-delete");
+    }
+
+    /// <summary>
+    /// Returns true if a leftover top-level SharpCompress.dll from EbiFetch 2.0.x is still present
+    /// in the mod folder, where SPT's Blazor assembly discovery can collide with other mods.
+    /// </summary>
+    public bool HasLegacyTopLevelSharpCompress() =>
+        File.Exists(Path.Combine(paths.ModFolder, "SharpCompress.dll"));
+
+    /// <summary>
+    /// Removes a leftover top-level SharpCompress.dll (or stages it aside if locked by the running process)
+    /// once the private ebi-lib/SharpCompress.dll copy is confirmed present.
+    /// </summary>
+    public async Task<LegacyFileCleanupResult> RemoveLegacyTopLevelSharpCompressAsync(
+        CancellationToken cancellationToken = default)
+    {
+        string legacyFull = Path.Combine(paths.ModFolder, "SharpCompress.dll");
+        if (!File.Exists(legacyFull))
+        {
+            return new LegacyFileCleanupResult(Removed: false, StagedForRestart: false);
+        }
+
+        string privateCopy = Path.Combine(paths.ModFolder, "ebi-lib", "SharpCompress.dll");
+        if (!File.Exists(privateCopy))
+        {
+            throw new InvalidOperationException(
+                "Cannot remove top-level SharpCompress.dll because ebi-lib/SharpCompress.dll is missing.");
+        }
+
+        await _opGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (!File.Exists(legacyFull))
+            {
+                return new LegacyFileCleanupResult(Removed: false, StagedForRestart: false);
+            }
+
+            string legacyRel = paths.ModFolderCanonicalRelative.TrimEnd('/') + "/SharpCompress.dll";
+            bool staged = RemoveOrStageFile(legacyRel);
+            manifestStore.MarkRestartRequired();
+            activityLog?.Record(
+                ActivityActions.Config,
+                ForgeClient.EbiFetchForgeModId.ToString(),
+                "EbiFetch",
+                "Removed legacy top-level SharpCompress.dll",
+                staged
+                    ? "Staged for deletion on next server restart (file was locked by running process)"
+                    : "Deleted from EbiFetch mod folder (restart server to clear loaded assembly)");
+            logger.LogInformation(
+                "EbiFetch: removed legacy top-level SharpCompress.dll (stagedForRestart={Staged}). Restart server to complete cleanup.",
+                staged);
+            return new LegacyFileCleanupResult(Removed: true, StagedForRestart: staged);
+        }
+        finally
+        {
+            _opGate.Release();
+        }
     }
 
     /// <summary>
@@ -2062,9 +2123,10 @@ public sealed partial class ModInstallerService(
                     }
                 }
 
-                // Clean up legacy server DLL name or deprecated duplicate client DLL if left over.
+                // Clean up legacy server DLL name, deprecated duplicate client DLL, or old top-level SharpCompress.dll.
                 RemoveOrStageFile(selfPrefix + "EbiFetch.dll");
                 RemoveOrStageFile(selfPrefix + "client/EbiFetch.dll");
+                RemoveOrStageFile(selfPrefix + "SharpCompress.dll");
 
                 manifestStore.MarkRestartRequired();
                 activityLog?.Record(

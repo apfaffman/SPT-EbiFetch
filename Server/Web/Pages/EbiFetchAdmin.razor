@@ -239,6 +239,28 @@
                 </MudAlert>
             }
 
+            @if (_hasLegacySharpCompress)
+            {
+                <MudAlert Severity="Severity.Warning" Variant="Variant.Filled" Dense="false" Class="ebi-restart-alert">
+                    <MudStack Row="true" AlignItems="AlignItems.Center" Justify="Justify.SpaceBetween" Wrap="Wrap.Wrap" Spacing="2">
+                        <div>
+                            <strong>Legacy File Detected:</strong> An old copy of <code>SharpCompress.dll</code> is still in the top-level
+                            <code>@(Paths.ActualServerDir)/user/mods/EbiFetch/</code> folder from a previous EbiFetch 2.0.x install.
+                            Leaving it there can cause a startup crash (<code>Assembly already defined</code>) alongside other SIC/Blazor mods (such as ECOTI).
+                        </div>
+                        <MudButton Variant="Variant.Filled"
+                                   Color="Color.Dark"
+                                   Size="Size.Small"
+                                   Style="color:#ffffff !important;"
+                                   StartIcon="@Icons.Material.Filled.DeleteSweep"
+                                   Disabled="@_isBusy"
+                                   OnClick="RemoveLegacySharpCompressAsync">
+                            Remove Legacy File
+                        </MudButton>
+                    </MudStack>
+                </MudAlert>
+            }
+
             @if (_isBusy && !string.IsNullOrEmpty(_busyMessage))
             {
                 <MudPaper Elevation="0" Class="spt-card pa-3">
@@ -2751,6 +2773,7 @@
     private string _ebiFetchVersion = string.Empty;
     private ForgeModVersion? _selfUpdate;
     private bool _confirmSelfUpdate;
+    private bool _hasLegacySharpCompress;
     private string _sptVersion = string.Empty;
     private TimeZoneInfo _displayTimeZone = TimeZoneInfo.Utc;
     private TimeZoneOption? _selectedTimeZoneOption;
@@ -3059,6 +3082,7 @@
     {
         _manifest = ManifestStore.GetSnapshot();
         _missingDiskFiles = Installer.FindMissingFilesOnDisk(_manifest);
+        _hasLegacySharpCompress = Installer.HasLegacyTopLevelSharpCompress();
         if (_modQuickFilter == "missing" && _missingDiskFiles.Count == 0)
         {
             _modQuickFilter = "all";
@@ -3395,6 +3419,32 @@
                 {
                     try { Directory.Delete(dlDir, recursive: true); } catch { /* ignore */ }
                 }
+            }
+        });
+    }
+
+    private async Task RemoveLegacySharpCompressAsync()
+    {
+        await RunBusyAsync("Removing legacy SharpCompress.dll...", async () =>
+        {
+            var res = await Installer.RemoveLegacyTopLevelSharpCompressAsync();
+            RefreshManifestState();
+            _activityEntries = ActivityLog.GetRecent();
+            if (!res.Removed)
+            {
+                Notify("Legacy SharpCompress.dll was already removed.", Severity.Info);
+            }
+            else if (res.StagedForRestart)
+            {
+                Notify(
+                    "Legacy SharpCompress.dll was moved aside for deletion. Restart the SPT server to finish cleanup.",
+                    Severity.Warning);
+            }
+            else
+            {
+                Notify(
+                    "Removed legacy top-level SharpCompress.dll. Restart the SPT server to finish cleanup.",
+                    Severity.Success);
             }
         });
     }
