@@ -38,17 +38,18 @@ type AppServer struct {
 }
 
 type ModView struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Tier          string `json:"tier"`
-	Version       string `json:"version"`
-	ForgeURL      string `json:"forgeUrl,omitempty"`
-	Description   string `json:"description"`
-	ConfigPolicy  string `json:"configPolicy"`
-	ClientFiles   int    `json:"clientFiles"`
-	ClientBytes   int64  `json:"clientBytes"`
-	Enabled       bool   `json:"enabled"`
-	ManagedOnDisk bool   `json:"managedOnDisk"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Tier            string `json:"tier"`
+	Version         string `json:"version"`
+	ForgeURL        string `json:"forgeUrl,omitempty"`
+	Description     string `json:"description"`
+	ConfigPolicy    string `json:"configPolicy"`
+	ClientFiles     int    `json:"clientFiles"`
+	ClientBytes     int64  `json:"clientBytes"`
+	Enabled         bool   `json:"enabled"`
+	ManagedOnDisk   bool   `json:"managedOnDisk"`
+	InstalledOnDisk bool   `json:"installedOnDisk"`
 }
 
 type StateResponse struct {
@@ -227,7 +228,10 @@ func (a *AppServer) handleState(w http.ResponseWriter, r *http.Request) {
 			ledger, _ := a.store.LoadLedger()
 			managedSet := make(map[string]struct{}, len(ledger.ManagedFiles))
 			for _, f := range ledger.ManagedFiles {
-				managedSet[strings.ToLower(f)] = struct{}{}
+				lower := strings.ToLower(f)
+				if ledger.InstalledHashes[lower] != "" {
+					managedSet[lower] = struct{}{}
+				}
 			}
 			enabledSet := make(map[string]struct{}, len(prefs.EnabledOptionalMods))
 			for _, id := range prefs.EnabledOptionalMods {
@@ -245,19 +249,43 @@ func (a *AppServer) handleState(w http.ResponseWriter, r *http.Request) {
 					continue // legacy headless-only mods are ignored by regular clients
 				}
 
+				policy := strings.TrimSpace(mod.ConfigPolicy)
+				if policy == "" {
+					policy = "seed_if_missing"
+				}
 				var clientFiles int
 				var clientBytes int64
 				managed := false
+				allInstalled := true
 				for _, f := range mod.Files {
 					sideAllowed := strings.EqualFold(f.Side, "client") ||
 						(manifest.SyncServerModsToClients && strings.EqualFold(f.Side, "server"))
 					if !sideAllowed {
 						continue
 					}
+					norm := normalizeRelPath(f.RelativePath)
+					if !isAllowedClientRelPath(norm, manifest.SyncServerModsToClients) {
+						continue
+					}
 					clientFiles++
 					clientBytes += f.Size
-					if _, ok := managedSet[strings.ToLower(normalizeRelPath(f.RelativePath))]; ok {
+					lower := strings.ToLower(norm)
+					if _, ok := managedSet[lower]; ok {
 						managed = true
+					}
+					if allInstalled {
+						fullPath, pathErr := a.engine.resolveSafePath(norm, manifest.SyncServerModsToClients)
+						if pathErr != nil {
+							allInstalled = false
+						} else if info, statErr := os.Stat(fullPath); statErr != nil || info.IsDir() {
+							allInstalled = false
+						} else if !isSeedIfMissingConfig(DesiredFile{RelativePath: norm, ConfigPolicy: policy}) {
+							if f.Size > 0 && info.Size() != f.Size {
+								allInstalled = false
+							} else if instHash := ledger.InstalledHashes[lower]; instHash != "" && f.Sha256 != "" && !strings.EqualFold(instHash, strings.TrimSpace(f.Sha256)) {
+								allInstalled = false
+							}
+						}
 					}
 				}
 
@@ -271,17 +299,18 @@ func (a *AppServer) handleState(w http.ResponseWriter, r *http.Request) {
 				}
 
 				view := ModView{
-					ID:            modID,
-					Name:          mod.Name,
-					Tier:          tier,
-					Version:       mod.Version,
-					ForgeURL:      mod.ForgeUrl,
-					Description:   mod.Description,
-					ConfigPolicy:  mod.ConfigPolicy,
-					ClientFiles:   clientFiles,
-					ClientBytes:   clientBytes,
-					Enabled:       isEnabled,
-					ManagedOnDisk: managed,
+					ID:              modID,
+					Name:            mod.Name,
+					Tier:            tier,
+					Version:         mod.Version,
+					ForgeURL:        mod.ForgeUrl,
+					Description:     mod.Description,
+					ConfigPolicy:    mod.ConfigPolicy,
+					ClientFiles:     clientFiles,
+					ClientBytes:     clientBytes,
+					Enabled:         isEnabled,
+					ManagedOnDisk:   managed,
+					InstalledOnDisk: allInstalled,
 				}
 				if tier == "enforced" {
 					resp.EnforcedMods = append(resp.EnforcedMods, view)

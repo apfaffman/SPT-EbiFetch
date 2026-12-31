@@ -58,8 +58,7 @@ public enum SptCompatibility
 {
     Incompatible = 0,
     Unknown = 1,
-    CompatibleMinor = 2,
-    CompatibleExact = 3
+    CompatibleExact = 2
 }
 
 public sealed record ForgeUpdateStatus(
@@ -70,8 +69,7 @@ public sealed record ForgeUpdateStatus(
     string LatestVersion,
     string DownloadUrl,
     string DetailUrl,
-    string Reason = "",
-    string FallbackSptTarget = "");
+    string Reason = "");
 
 /// <summary>
 /// Queries the public sp-mod.com Forge API (v0) for mod lookup, batched update checks,
@@ -465,7 +463,7 @@ public sealed class ForgeClient : IDisposable
                     b.ContentLength ?? v.ContentLength ?? 0,
                     !string.IsNullOrWhiteSpace(b.SptVersionConstraint) ? b.SptVersionConstraint : parentConstraint,
                     v.FikaCompatibility ?? string.Empty,
-                    singleBuild ? (v.SptVersions ?? []) : [],
+                    b.SptVersions is { Count: > 0 } ? b.SptVersions : singleBuild ? (v.SptVersions ?? []) : [],
                     v.PublishedAt ?? string.Empty);
             }
 
@@ -590,6 +588,18 @@ public sealed class ForgeClient : IDisposable
                     : $"{_siteUrl}/mod/download/{cur.ModId}/{cur.Slug}/{rec.Version}";
                 string detail = $"{_siteUrl}/mod/{cur.ModId}/{cur.Slug}";
 
+                if (rec.SptVersions is { Count: > 0 } || !string.IsNullOrWhiteSpace(rec.SptVersionConstraint))
+                {
+                    var advertised = new ForgeModVersion(0, rec.Version ?? "", dl, 0,
+                        rec.SptVersionConstraint ?? "", "", rec.SptVersions ?? [], "");
+                    if (EvaluateSptCompatibility(advertised, sptVersion) != SptCompatibility.CompatibleExact)
+                    {
+                        Assign(cur.ModId, new ForgeUpdateStatus("incompatible", cur.ModId, cur.Name ?? "",
+                            cur.Version ?? "", rec.Version ?? "", "", detail, "Recommended build excludes this SPT patch."));
+                        continue;
+                    }
+                }
+
                 Assign(cur.ModId, new ForgeUpdateStatus(
                     "update", cur.ModId, cur.Name ?? string.Empty, cur.Version ?? string.Empty,
                     rec.Version ?? string.Empty, dl, detail, u.UpdateReason ?? string.Empty));
@@ -632,7 +642,7 @@ public sealed class ForgeClient : IDisposable
             }
         }
 
-        await ResolveSameMinorFallbacksAsync(sptVersion, results, cancellationToken);
+        await ResolveExactAlternativesAsync(sptVersion, results, cancellationToken);
         await EnrichMissingDependencyBlocksAsync(mods, sptVersion, results, cancellationToken);
 
         foreach (var group in addonItems.GroupBy(a => a.AddonId))
@@ -712,7 +722,7 @@ public sealed class ForgeClient : IDisposable
         _logger.LogInformation("EbiFetch: starting Forge download from {Url}", uri);
 
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.4");
+        req.Headers.UserAgent.ParseAdd("EbiFetch/2.1.0-rc2");
 
         using var resp = await _dlHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         resp.EnsureSuccessStatusCode();
@@ -792,17 +802,11 @@ public sealed class ForgeClient : IDisposable
         }
     }
 
-    private async Task ResolveSameMinorFallbacksAsync(
+    private async Task ResolveExactAlternativesAsync(
         string sptVersion,
         Dictionary<string, ForgeUpdateStatus> results,
         CancellationToken cancellationToken)
     {
-        if (!TryParseMajorMinor(sptVersion, out int major, out int minor))
-        {
-            return;
-        }
-
-        string minorPrefix = $"{major}.{minor}.";
         var candidates = results
             .Where(kv => kv.Value.Status == "incompatible" &&
                          kv.Value.ModId > 0 &&
@@ -824,27 +828,22 @@ public sealed class ForgeClient : IDisposable
             }
 
             var best = info.Versions
-                .Select(v => (Version: v, Target: FindSameMinorTarget(v, minorPrefix, $"{major}.{minor}")))
-                .Where(x => !string.IsNullOrEmpty(x.Target))
-                .OrderByDescending(x => x.Version.Version, VersionComparer.Instance)
+                .Where(v => EvaluateSptCompatibility(v, sptVersion) == SptCompatibility.CompatibleExact)
+                .OrderByDescending(v => v.Version, VersionComparer.Instance)
                 .FirstOrDefault();
 
-            if (best.Version is null)
-            {
-                continue;
-            }
+            if (best is null) continue;
 
             foreach (var (key, current) in group)
             {
-                bool upToDate = VersionComparer.Instance.Compare(current.CurrentVersion, best.Version.Version) >= 0;
+                bool upToDate = VersionComparer.Instance.Compare(current.CurrentVersion, best.Version) >= 0;
                 results[key] = current with
                 {
                     Status = upToDate ? "up_to_date" : "update",
-                    LatestVersion = best.Version.Version,
-                    DownloadUrl = upToDate ? string.Empty : best.Version.DownloadUrl,
+                    LatestVersion = best.Version,
+                    DownloadUrl = upToDate ? string.Empty : best.DownloadUrl,
                     DetailUrl = string.IsNullOrEmpty(current.DetailUrl) ? info.DetailUrl : current.DetailUrl,
-                    Reason = string.Empty,
-                    FallbackSptTarget = best.Target
+                    Reason = string.Empty
                 };
             }
         }
@@ -934,7 +933,7 @@ public sealed class ForgeClient : IDisposable
 
         using var req = new HttpRequestMessage(HttpMethod.Get, _apiBaseUrl + relativePath);
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.4");
+        req.Headers.UserAgent.ParseAdd("EbiFetch/2.1.0-rc2");
 
         using var resp = await _apiHttp.SendAsync(req, cancellationToken);
 
@@ -1145,10 +1144,9 @@ public sealed class ForgeClient : IDisposable
             return null;
         }
 
-        var minCompat = requireCompatible ? SptCompatibility.CompatibleMinor : SptCompatibility.Unknown;
         var eligible = versions
             .Select(v => (Version: v, Compat: EvaluateSptCompatibility(v, serverSptVersion)))
-            .Where(x => x.Compat >= minCompat)
+            .Where(x => x.Compat == SptCompatibility.CompatibleExact || (!requireCompatible && x.Compat == SptCompatibility.Unknown))
             .OrderByDescending(x => x.Compat)
             .ThenByDescending(x => x.Version.Version, VersionComparer.Instance)
             .ThenByDescending(x => x.Version.PublishedAt, StringComparer.Ordinal)
@@ -1163,14 +1161,14 @@ public sealed class ForgeClient : IDisposable
         if (!string.IsNullOrWhiteSpace(preferredVersion))
         {
             var compatibleExact = eligible.FirstOrDefault(x =>
-                x.Compat >= SptCompatibility.CompatibleMinor &&
+                x.Compat == SptCompatibility.CompatibleExact &&
                 x.Version.Version.Equals(preferredVersion, StringComparison.OrdinalIgnoreCase));
             if (compatibleExact.Version is not null)
             {
                 return compatibleExact.Version;
             }
 
-            var compatibleBest = eligible.FirstOrDefault(x => x.Compat >= SptCompatibility.CompatibleMinor);
+            var compatibleBest = eligible.FirstOrDefault(x => x.Compat == SptCompatibility.CompatibleExact);
             if (compatibleBest.Version is not null)
             {
                 return compatibleBest.Version;
@@ -1185,6 +1183,16 @@ public sealed class ForgeClient : IDisposable
         }
 
         return eligible[0].Version;
+    }
+
+    internal static ForgeModVersion? SelectRepairVersion(IReadOnlyList<ForgeModVersion> versions,
+        string serverVersion, ModEntry installed, bool isAddon)
+    {
+        var candidate = SelectBestVersion(versions, serverVersion, installed.Version, requireCompatible: !isAddon);
+        if (installed.PinVersion && (candidate is null ||
+            !candidate.Version.Equals(installed.Version, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException($"Pinned version {installed.Version} is unavailable. Repair cancelled.");
+        return candidate;
     }
 
     /// <summary>
@@ -1220,7 +1228,6 @@ public sealed class ForgeClient : IDisposable
         }
 
         bool hasExplicitVersions = false;
-        var explicitBest = SptCompatibility.Incompatible;
         foreach (string raw in v.SptVersions)
         {
             if (!TryParseCoreVersion(raw, out int m, out int n, out int p))
@@ -1233,16 +1240,11 @@ public sealed class ForgeClient : IDisposable
             {
                 return SptCompatibility.CompatibleExact;
             }
-
-            if (m == srvMajor && n == srvMinor)
-            {
-                explicitBest = SptCompatibility.CompatibleMinor;
-            }
         }
 
         if (hasExplicitVersions)
         {
-            return explicitBest;
+            return SptCompatibility.Incompatible;
         }
 
         if (string.IsNullOrWhiteSpace(v.SptVersionConstraint) ||
@@ -1262,22 +1264,8 @@ public sealed class ForgeClient : IDisposable
             return SptCompatibility.CompatibleExact;
         }
 
-        // Check whether the range matches another patch within the same major.minor series (e.g. =5.0.0 on 5.0.1).
-        int maxProbePatch = Math.Max(srvPatch + 5, 20);
-        for (int p = 0; p <= maxProbePatch; p++)
-        {
-            if (p == srvPatch) continue;
-            if (range.IsSatisfied(new SemanticVersioning.Version(srvMajor, srvMinor, p)))
-            {
-                return SptCompatibility.CompatibleMinor;
-            }
-        }
-
         return SptCompatibility.Incompatible;
     }
-
-    internal static int ScoreSptCompatibility(ForgeModVersion v, string? serverSptVersion) =>
-        (int)EvaluateSptCompatibility(v, serverSptVersion);
 
     private static bool TryParseSemverRange(string rawConstraint, out SemanticVersioning.Range? range)
     {
@@ -1327,30 +1315,6 @@ public sealed class ForgeClient : IDisposable
         string s = raw.Trim().TrimStart('v', 'V');
         int cut = s.IndexOfAny(['-', '+']);
         return cut >= 0 ? s[..cut] : s;
-    }
-
-    private static bool TryParseMajorMinor(string version, out int major, out int minor) =>
-        TryParseCoreVersion(version, out major, out minor, out _);
-
-    private static string FindSameMinorTarget(ForgeModVersion v, string minorPrefix, string majorMinor)
-    {
-        string? best = v.SptVersions
-            .Select(s => s.Trim().TrimStart('v', 'V'))
-            .Where(s => s.StartsWith(minorPrefix, StringComparison.Ordinal))
-            .OrderByDescending(s => s, VersionComparer.Instance)
-            .FirstOrDefault();
-
-        if (!string.IsNullOrEmpty(best))
-        {
-            return best;
-        }
-
-        if (EvaluateSptCompatibility(v, $"{majorMinor}.0") >= SptCompatibility.CompatibleMinor)
-        {
-            return v.SptVersionConstraint.Trim();
-        }
-
-        return string.Empty;
     }
 
     internal sealed class VersionComparer : IComparer<string>
@@ -1632,6 +1596,8 @@ public sealed class ForgeClient : IDisposable
         public string? Name { get; set; }
         public string? Slug { get; set; }
         public string? Version { get; set; }
+        [JsonPropertyName("spt_versions")] public List<string>? SptVersions { get; set; }
+        [JsonPropertyName("spt_version_constraint")] public string? SptVersionConstraint { get; set; }
         public string? Link { get; set; }
     }
 
@@ -1664,6 +1630,7 @@ public sealed class ForgeClient : IDisposable
     private sealed class RawModBuild
     {
         public int Id { get; set; }
+        [JsonPropertyName("spt_versions")] public List<string>? SptVersions { get; set; }
         public string? Link { get; set; }
         [JsonPropertyName("content_length")] public long? ContentLength { get; set; }
         [JsonPropertyName("spt_version_constraint")] public string? SptVersionConstraint { get; set; }

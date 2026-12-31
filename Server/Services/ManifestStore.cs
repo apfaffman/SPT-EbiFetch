@@ -11,7 +11,7 @@ namespace EbiFetch.Server.Services;
 /// All reads and atomic writes to data/manifest.json go through this service.
 /// </summary>
 [Injectable(InjectionType.Singleton)]
-public sealed class ManifestStore(
+public sealed partial class ManifestStore(
     ServerPathService paths,
     ILogger<ManifestStore> logger,
     ActivityLogService? activityLog = null)
@@ -31,6 +31,7 @@ public sealed class ManifestStore(
         try
         {
             Directory.CreateDirectory(paths.DataDir);
+            RecoverInstall();
             if (!File.Exists(paths.ManifestPath))
             {
                 _current = new ManifestDocument { UpdatedAt = DateTimeOffset.UtcNow };
@@ -85,7 +86,9 @@ public sealed class ManifestStore(
         await _gate.WaitAsync(cancellationToken);
         try
         {
+            EnsureReady();
             int refreshed = 0;
+            var hashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             DateTime manifestCutoff = _current.UpdatedAt.UtcDateTime.AddSeconds(1);
             Dictionary<string, ModEntry>? updatedMods = null;
 
@@ -117,7 +120,7 @@ public sealed class ManifestStore(
                     bool changed = diskLen != file.Size ||
                                    (hasCached ? diskWrite != prev.LastWriteUtc : diskWrite > manifestCutoff);
 
-                    if (!changed)
+                    if (!changed && !hashes.ContainsKey(file.RelativePath))
                     {
                         if (!hasCached)
                         {
@@ -129,7 +132,9 @@ public sealed class ManifestStore(
                     string actualSha;
                     try
                     {
-                        actualSha = ComputeFileSha256(fullPath);
+                        if (!hashes.TryGetValue(file.RelativePath, out var cachedHash))
+                            hashes[file.RelativePath] = cachedHash = ComputeFileSha256(fullPath);
+                        actualSha = cachedHash;
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
@@ -181,6 +186,7 @@ public sealed class ManifestStore(
         await _gate.WaitAsync(cancellationToken);
         try
         {
+            EnsureReady();
             var next = mutator(Clone(_current)) with { UpdatedAt = DateTimeOffset.UtcNow };
             await WriteAtomicallyLockedAsync(next, cancellationToken);
             _current = next;

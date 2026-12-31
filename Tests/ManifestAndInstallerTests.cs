@@ -51,6 +51,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
 
         var installV1 = await _installer.InstallOrUpdateFromArchiveAsync(v1Zip, new ModInstallRequest
         {
+            IgnoreUntrackedFiles = true,
             ModId = "2441",
             Name = "Mixed Mod",
             Tier = ModTiers.Optional,
@@ -273,7 +274,16 @@ public sealed class ManifestAndInstallerTests : IDisposable
         Assert.NotEqual(hash2, hash3);
     }
 
-    [Fact]
+    private sealed class LinuxX64FactAttribute : FactAttribute
+    {
+        public LinuxX64FactAttribute()
+        {
+            if (!OperatingSystem.IsLinux() || System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64)
+                Skip = "Requires the bundled Linux x64 7zzs executable.";
+        }
+    }
+
+    [LinuxX64Fact]
     public async Task InstallSevenZip_UsesBundledNative7zzsAndParallelHashes()
     {
         await _store.LoadAsync();
@@ -313,6 +323,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
 
         var result = await _installer.InstallOrUpdateFromArchiveAsync(archivePath, new ModInstallRequest
         {
+            IgnoreUntrackedFiles = true,
             ModId = "fast-7z",
             Name = "Fast 7z Mod",
             Tier = ModTiers.Enforced,
@@ -563,7 +574,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
         var ex = await Assert.ThrowsAsync<ArchiveUntrackedFilesException>(() =>
             _installer.InstallOrUpdateFromArchiveAsync(zip, baseReq));
         Assert.Equal(1, ex.InstallableFileCount);
-        Assert.Equal(["build-info.json"], ex.UntrackedFiles);
+        Assert.Equal(["build-info.json", "FORGE-SUBMISSION.md", "README.md"], ex.UntrackedFiles);
         Assert.False(File.Exists(Path.Combine(_tempRoot, "build-info.json")));
         Assert.False(File.Exists(Path.Combine(_tempRoot, "BepInEx", "plugins", "ScopeWheelZoom", "ScopeWheelZoom.dll")));
 
@@ -628,6 +639,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
 
         string selfZip = CreateZip("ebifetch-self-2.0.2.zip", new Dictionary<string, string>
         {
+            ["SPT_Runtime/user/mods/EbiFetch/ebifetch-release.json"] = """{"product":"EbiFetch","version":"2.0.2","sptSeries":"5.0"}""",
             ["SPT_Runtime/user/mods/EbiFetch/EbiFetchServer.dll"] = "server-2.0.2",
             ["SPT_Runtime/user/mods/EbiFetch/config.json"] = "{\"default\":true}",
             ["SPT_Runtime/user/mods/EbiFetch/client/ebifetch-ui"] = "ui-2.0.2",
@@ -637,7 +649,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
         var res = await _installer.ApplySelfUpdateFromArchiveAsync(selfZip, "2.0.2");
         Assert.Equal("2.0.2", res.Version);
         Assert.True(res.PreservedConfig);
-        Assert.Equal(3, res.UpdatedFileCount);
+        Assert.Equal(4, res.UpdatedFileCount);
         Assert.True(_store.RestartRequired);
         Assert.Equal("server-2.0.2", await File.ReadAllTextAsync(Path.Combine(_paths.ModFolder, "EbiFetchServer.dll")));
         Assert.Equal("client-2.0.2", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "BepInEx", "plugins", "EbiFetch.dll")));
@@ -664,7 +676,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
         {
             ["BepInEx/plugins/Test/Example.dll"] = "dll-bytes",
             ["BepInEx/plugins/Test/LICENSE.md"] = "MIT License",
-            ["BepInEx/plugins/Test/README.md"] = "should-be-discarded"
+            ["BepInEx/plugins/Test/README.md"] = "tracked"
         });
 
         var res = await _installer.InstallOrUpdateFromArchiveAsync(zip, new ModInstallRequest
@@ -677,9 +689,9 @@ public sealed class ManifestAndInstallerTests : IDisposable
 
         Assert.Contains(res.Entry.Files, f => f.RelativePath == "BepInEx/plugins/Test/Example.dll");
         Assert.Contains(res.Entry.Files, f => f.RelativePath == "BepInEx/plugins/Test/LICENSE.md");
-        Assert.DoesNotContain(res.Entry.Files, f => f.RelativePath == "BepInEx/plugins/Test/README.md");
+        Assert.Contains(res.Entry.Files, f => f.RelativePath == "BepInEx/plugins/Test/README.md");
 
-        // Later rehash and unmanaged disk scan must retain the tracked LICENSE.md and ignore README.md.
+        // Later rehash and unmanaged disk scan must retain the tracked LICENSE.md and retain README.md.
         var rehashed = await _store.RehashModifiedFilesAsync();
         Assert.Contains(rehashed.Mods["licensed-zip"].Files, f => f.RelativePath == "BepInEx/plugins/Test/LICENSE.md");
 
@@ -688,11 +700,11 @@ public sealed class ManifestAndInstallerTests : IDisposable
         var scanned = new DiskAdoptionService(_paths).ScanUnmanaged(_store.GetSnapshot());
         var candidate = Assert.Single(scanned);
         Assert.Contains("BepInEx/plugins/Test/LICENSE.md", candidate.RelativePaths);
-        Assert.DoesNotContain("BepInEx/plugins/Test/README.md", candidate.RelativePaths);
+        Assert.Contains("BepInEx/plugins/Test/README.md", candidate.RelativePaths);
 
         // Also verify 7z archive preserves tracked LICENSE.md.
         string bundled7zzs = Path.Combine(AppContext.BaseDirectory, "tools", "linux-x64", "7zzs");
-        if (OperatingSystem.IsLinux() && File.Exists(bundled7zzs))
+        if (OperatingSystem.IsMacOS() || (OperatingSystem.IsLinux() && File.Exists(bundled7zzs)))
         {
             string srcDir = Path.Combine(_tempRoot, "7z-lic-src");
             Directory.CreateDirectory(Path.Combine(srcDir, "BepInEx", "plugins", "Lic7z"));
@@ -702,8 +714,18 @@ public sealed class ManifestAndInstallerTests : IDisposable
 
             string sevenZipPath = Path.Combine(_tempRoot, "licensed-7z.7z");
             var psi = new ProcessStartInfo(bundled7zzs) { WorkingDirectory = srcDir, RedirectStandardOutput = true, RedirectStandardError = true };
-            psi.ArgumentList.Add("a");
-            psi.ArgumentList.Add("-y");
+            if (OperatingSystem.IsMacOS())
+            {
+                psi.FileName = "/usr/bin/tar";
+                psi.ArgumentList.Add("--format");
+                psi.ArgumentList.Add("7zip");
+                psi.ArgumentList.Add("-cf");
+            }
+            else
+            {
+                psi.ArgumentList.Add("a");
+                psi.ArgumentList.Add("-y");
+            }
             psi.ArgumentList.Add(sevenZipPath);
             psi.ArgumentList.Add("BepInEx");
             using var proc = Process.Start(psi)!;
@@ -718,7 +740,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
                 Version = "1.0.0"
             });
             Assert.Contains(res7z.Entry.Files, f => f.RelativePath == "BepInEx/plugins/Lic7z/LICENSE.md");
-            Assert.DoesNotContain(res7z.Entry.Files, f => f.RelativePath == "BepInEx/plugins/Lic7z/README.md");
+            Assert.Contains(res7z.Entry.Files, f => f.RelativePath == "BepInEx/plugins/Lic7z/README.md");
         }
     }
 
@@ -810,7 +832,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
         string addonZip = CreateZip("thatslit-fika.zip", new Dictionary<string, string>
         {
             ["BepInEx/plugins/ThatsLit/ThatsLit.Sync.dll"] = "sync-dll",
-            ["BepInEx/plugins/ThatsLit/LICENSE"] = "MIT License (addon)"
+            ["BepInEx/plugins/ThatsLit/LICENSE"] = "MIT License"
         });
         await _installer.InstallOrUpdateFromArchiveAsync(addonZip, new ModInstallRequest
         {
@@ -824,7 +846,7 @@ public sealed class ManifestAndInstallerTests : IDisposable
         string parentZip = CreateZip("thatslit-core.zip", new Dictionary<string, string>
         {
             ["BepInEx/plugins/ThatsLit/ThatsLit.Core.dll"] = "core-dll",
-            ["BepInEx/plugins/ThatsLit/LICENSE"] = "MIT License (parent)"
+            ["BepInEx/plugins/ThatsLit/LICENSE"] = "MIT License"
         });
         await _installer.InstallOrUpdateFromArchiveAsync(parentZip, new ModInstallRequest
         {
@@ -895,5 +917,255 @@ public sealed class ManifestAndInstallerTests : IDisposable
         : IProgress<ModInstallProgress>
     {
         public void Report(ModInstallProgress value) => bag.Add(value);
+    }
+    [Fact]
+    public async Task AuditFailedManifestCommitPreservesOldFiles()
+    {
+        await _store.LoadAsync();
+        const string rel = "BepInEx/plugins/Example.dll";
+        var req = new ModInstallRequest { ModId = "example", Name = "Example", Version = "1.0.0" };
+        await _installer.InstallOrUpdateFromArchiveAsync(CreateZip("v1.zip", new() { [rel] = "old" }), req);
+        string saved = _paths.ManifestPath + ".saved";
+        File.Move(_paths.ManifestPath, saved);
+        Directory.CreateDirectory(_paths.ManifestPath);
+        try
+        {
+            var error = await Record.ExceptionAsync(() => _installer.InstallOrUpdateFromArchiveAsync(
+                CreateZip("v2.zip", new() { [rel] = "new" }), req with { Version = "2.0.0" }));
+            Assert.True(error is IOException or UnauthorizedAccessException, error?.ToString());
+        }
+        finally
+        {
+            Directory.Delete(_paths.ManifestPath);
+            File.Move(saved, _paths.ManifestPath);
+        }
+        Assert.Equal("1.0.0", _store.GetSnapshot().Mods["example"].Version);
+        Assert.Equal("old", File.ReadAllText(Path.Combine(_tempRoot, rel)));
+    }
+
+    [Theory]
+    [InlineData("4.1", "2.1.0-rc2")]
+    [InlineData("5.0", "2.0.4")]
+    [InlineData(null, null)]
+    public async Task RejectWrongReleaseBeforePlacement(string? series, string? version)
+    {
+        await _store.LoadAsync();
+        var files = new Dictionary<string,string>
+        {
+            ["SPT_Runtime/user/mods/EbiFetch/EbiFetchServer.dll"] = "wrong",
+            ["BepInEx/plugins/EbiFetch.dll"] = "wrong"
+        };
+        if (series != null)
+            files["SPT_Runtime/user/mods/EbiFetch/ebifetch-release.json"] =
+                System.Text.Json.JsonSerializer.Serialize(new { product = "EbiFetch", sptSeries = series, version });
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            _installer.ApplySelfUpdateFromArchiveAsync(CreateZip("wrong.zip", files), "2.1.0-rc2"));
+        Assert.False(File.Exists(Path.Combine(_paths.ModFolder, "EbiFetchServer.dll")));
+        Assert.False(_store.RestartRequired);
+    }
+
+    [Fact]
+    public async Task RecoveryRestoresReplacedAndDeletedFilesAndRemovesAdditions()
+    {
+        await _store.LoadAsync();
+        const string a = "BepInEx/plugins/a.dll", b = "BepInEx/plugins/b.dll", c = "BepInEx/plugins/c.dll";
+        string Full(string rel) => _paths.ResolveSafeFullPath(rel);
+        File.WriteAllText(Full(a), "old");
+        File.WriteAllText(Full(b), "orphan");
+        string before = File.ReadAllText(_paths.ManifestPath);
+        // Simulate process exit after the manifest swap but before the commit rename.
+        using var pending = await _store.BeginInstallAsync([a, b, c], default);
+        Assert.True(_store.InstallPending);
+        File.WriteAllText(Full(a), "new");
+        File.Delete(Full(b));
+        File.WriteAllText(Full(c), "added");
+        File.WriteAllText(_paths.ManifestPath, "{}");
+        var restarted = new ManifestStore(_paths, NullLogger<ManifestStore>.Instance);
+        await restarted.LoadAsync();
+        Assert.Equal("old", File.ReadAllText(Full(a)));
+        Assert.Equal("orphan", File.ReadAllText(Full(b)));
+        Assert.False(File.Exists(Full(c)));
+        Assert.Equal(before, File.ReadAllText(_paths.ManifestPath));
+        Assert.False(restarted.InstallPending);
+    }
+
+    [Fact]
+    public async Task MidPlacementFailureRestoresFirstFile()
+    {
+        await _store.LoadAsync();
+        const string rel = "BepInEx/plugins/a.dll";
+        File.WriteAllText(_paths.ResolveSafeFullPath(rel), "before");
+        File.WriteAllText(_paths.ResolveSafeFullPath("BepInEx/plugins/z"), "blocking parent");
+        var zip = CreateZip("broken.zip", new() { [rel] = "after", ["BepInEx/plugins/z/b.dll"] = "other" });
+        await Assert.ThrowsAnyAsync<IOException>(() => _installer.InstallOrUpdateFromArchiveAsync(zip,
+            new ModInstallRequest { ModId = "broken", Name = "broken", Version = "1" }));
+        Assert.Equal("before", File.ReadAllText(_paths.ResolveSafeFullPath(rel)));
+        Assert.Empty(_store.GetSnapshot().Mods);
+        Assert.False(_store.InstallPending);
+    }
+
+    private sealed class PackageFactAttribute : FactAttribute
+    {
+        public PackageFactAttribute()
+        {
+            if (Environment.GetEnvironmentVariable("EBIFETCH_AUDIT_ZIPS") == null)
+                Skip = "Set EBIFETCH_AUDIT_ZIPS to the directory with RC1 and both v2.0.4 packages.";
+        }
+    }
+
+    [PackageFact]
+    public async Task ApplyBuiltPackageAndRejectLegacyTargets()
+    {
+        await _store.LoadAsync();
+        var dir = Environment.GetEnvironmentVariable("EBIFETCH_AUDIT_ZIPS")!;
+        string cfg = Path.Combine(_paths.ModFolder, "config.json");
+        File.WriteAllText(cfg, "keep");
+        foreach (var target in new[] { "4.1", "5.0" })
+            await Assert.ThrowsAsync<InvalidDataException>(() => _installer.ApplySelfUpdateFromArchiveAsync(
+                Path.Combine(dir, $"EbiFetch-v2.0.4-spt{target}.zip"), "2.0.4"));
+        Assert.False(_store.RestartRequired);
+        await _installer.ApplySelfUpdateFromArchiveAsync(Path.Combine(dir, "EbiFetch-v2.1.0-rc2-spt5.0.zip"), "2.1.0-rc2");
+        Assert.Equal("keep", File.ReadAllText(cfg));
+        Assert.True(File.Exists(Path.Combine(_paths.ModFolder, "EbiFetchServer.dll")));
+        Assert.True(_store.RestartRequired);
+    }
+
+    [Fact]
+    public async Task PendingInstallDrainsReadersAndRefusesNewOnes()
+    {
+        await _store.LoadAsync();
+        using var reader = _store.TryReadFiles();
+        Assert.NotNull(reader);
+        var pending = _store.BeginInstallAsync(["BepInEx/plugins/a.dll"], default);
+        Assert.True(_store.InstallPending);
+        Assert.False(pending.IsCompleted);
+        Assert.Null(_store.TryReadFiles());
+        reader.Dispose();
+        using (var tx = await pending.WaitAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.Null(_store.TryReadFiles());
+            tx.Commit();
+        }
+        using var resumed = _store.TryReadFiles();
+        Assert.NotNull(resumed);
+    }
+
+    [Fact]
+    public async Task ManifestCommitFailureRollsBackAndCanRetry()
+    {
+        await _store.LoadAsync();
+        const string rel = "BepInEx/plugins/example.dll";
+        string path = _paths.ResolveSafeFullPath(rel);
+        File.WriteAllText(path, "before");
+        using (var tx = await _store.BeginInstallAsync([rel], default))
+        {
+            File.WriteAllText(path, "after");
+            using var cancelled = new CancellationTokenSource();
+            cancelled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tx.CommitAsync(doc => doc, cancelled.Token));
+        }
+        Assert.Equal("before", File.ReadAllText(path));
+        await _store.LoadAsync();
+        Assert.False(_store.InstallPending);
+        using var next = await _store.BeginInstallAsync([rel], default);
+        await next.CommitAsync(doc => doc, default);
+    }
+
+    private async Task InstallAuditPairMember(string id, string name, string text)
+    {
+        var zip = CreateZip(id + ".zip", new Dictionary<string,string>
+        {
+            [$"BepInEx/plugins/Shared/{id}.dll"] = id,
+            [$"BepInEx/plugins/Shared/{name}"] = text
+        });
+        await _installer.InstallOrUpdateFromArchiveAsync(zip, new ModInstallRequest
+            { ModId = id, Name = id, Version = "1.0.0" });
+    }
+
+    [Theory]
+    [InlineData("LicenseManager.dll")]
+    [InlineData("license-settings.json")]
+    public async Task Audit204_OrdinaryFileConflict(string name)
+    {
+        await _store.LoadAsync();
+        await InstallAuditPairMember("alpha", name, "alpha");
+        await Assert.ThrowsAsync<ModOwnershipConflictException>(() => InstallAuditPairMember("beta", name, "beta"));
+    }
+
+    [Fact]
+    public async Task Audit204_RetainSurvivingOwnersText()
+    {
+        await _store.LoadAsync();
+        await InstallAuditPairMember("parent", "LICENSE", "parent notice");
+        await Assert.ThrowsAsync<ModOwnershipConflictException>(() =>
+            InstallAuditPairMember("addon-1", "LICENSE", "addon notice"));
+        Assert.Equal("parent notice", File.ReadAllText(Path.Combine(_tempRoot, "BepInEx/plugins/Shared/LICENSE")));
+    }
+
+    [Fact]
+    public async Task Audit204_RehashAllOwners()
+    {
+        await _store.LoadAsync();
+        await InstallAuditPairMember("parent", "LICENSE", "old");
+        await InstallAuditPairMember("addon-1", "LICENSE", "old");
+        await _store.RehashModifiedFilesAsync();
+        var file = Path.Combine(_tempRoot, "BepInEx/plugins/Shared/LICENSE");
+        File.WriteAllText(file, "new");
+        File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddSeconds(5));
+        var snapshot = await _store.RehashModifiedFilesAsync();
+        var expected = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(file)));
+        var entries = snapshot.Mods.Values.SelectMany(m=>m.Files).Where(f=>f.RelativePath.EndsWith("/LICENSE")).ToList();
+        Assert.Equal(2, entries.Count);
+        Assert.All(entries, e=>Assert.Equal(expected, e.Sha256));
+    }
+
+    [Fact]
+    public async Task Audit204_BulkDeleteAndOrphan()
+    {
+        await _store.LoadAsync();
+        foreach (string id in new[]{"parent","addon-1","addon-2"})
+            await InstallAuditPairMember(id, "LICENSE.md", "same");
+        var file = Path.Combine(_tempRoot, "BepInEx/plugins/Shared/LICENSE.md");
+        await _installer.InstallOrUpdateFromArchiveAsync(
+            CreateZip("upgrade.zip", new() { ["BepInEx/plugins/Shared/parent.dll"]="new" }),
+            new ModInstallRequest {ModId="parent", Name="parent", Version="2.0.0"});
+        Assert.True(File.Exists(file));
+        await _installer.DeleteModsAsync(["parent","addon-1"]);
+        Assert.True(File.Exists(file));
+        await _installer.DeleteModAsync("addon-2");
+        Assert.False(File.Exists(file));
+    }
+
+    [Fact]
+    public async Task FailedPrepareCleansUpRollbackPreparingDirectory()
+    {
+        await _store.LoadAsync();
+        const string blocked = "BepInEx/plugins/OccupiedDir.dll";
+        Directory.CreateDirectory(_paths.ResolveSafeFullPath(blocked));
+        await Assert.ThrowsAsync<IOException>(() => _store.BeginInstallAsync([blocked], default));
+        Assert.Empty(Directory.EnumerateDirectories(_paths.DataDir, "rollback-preparing*"));
+        Assert.False(_store.InstallPending);
+    }
+
+    [Fact]
+    public async Task SelfUpdateMatchesReleaseDescriptorCaseInsensitively()
+    {
+        string lowerModFolder = Path.Combine(_tempRoot, "SPT_Runtime", "user", "mods", "ebifetch");
+        Directory.CreateDirectory(lowerModFolder);
+        var lowerPaths = new ServerPathService(_tempRoot, "SPT_Runtime", lowerModFolder);
+        var lowerStore = new ManifestStore(lowerPaths, NullLogger<ManifestStore>.Instance);
+        await lowerStore.LoadAsync();
+        var lowerInstaller = new ModInstallerService(lowerPaths, lowerStore, NullLogger<ModInstallerService>.Instance);
+
+        string zip = CreateZip("self-case.zip", new Dictionary<string, string>
+        {
+            ["SPT_Runtime/user/mods/EbiFetch/ebifetch-release.json"] = """{"product":"EbiFetch","sptSeries":"5.0","version":"2.1.0-rc2"}""",
+            ["SPT_Runtime/user/mods/EbiFetch/EbiFetchServer.dll"] = "server-bin",
+            ["BepInEx/plugins/EbiFetch.dll"] = "client-bin"
+        });
+
+        var res = await lowerInstaller.ApplySelfUpdateFromArchiveAsync(zip, "2.1.0-rc2");
+        Assert.Equal("2.1.0-rc2", res.Version);
+        Assert.True(lowerStore.RestartRequired);
     }
 }

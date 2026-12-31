@@ -412,6 +412,34 @@ public sealed class LogStoreAndListenerTests : IDisposable
         Assert.Equal(StatusCodes.Status200OK, healthCtx.Response.StatusCode);
     }
 
+    [Fact]
+    public async Task Listener_Returns503DuringActiveInstallAndResumesAfterCommit()
+    {
+        await _manifestStore.LoadAsync();
+        var cfg = new ServerConfigService(new ServerConfig());
+        var logStore = new LogStoreService(_paths, cfg, NullLogger<LogStoreService>.Instance);
+        var listener = new EbiFetchHttpListener(
+            _paths,
+            _manifestStore,
+            logStore,
+            cfg,
+            _ => true,
+            () => "5.0.0",
+            NullLogger<EbiFetchHttpListener>.Instance);
+
+        using (var tx = await _manifestStore.BeginInstallAsync(["BepInEx/plugins/Pending.dll"], default))
+        {
+            var duringCtx = CreateContext("GET", "/ebifetch/api/manifest");
+            await listener.HandleAsync(MongoId.Empty(), duringCtx);
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, duringCtx.Response.StatusCode);
+            tx.Commit();
+        }
+
+        var afterCtx = CreateContext("GET", "/ebifetch/api/manifest");
+        await listener.HandleAsync(MongoId.Empty(), afterCtx);
+        Assert.Equal(StatusCodes.Status200OK, afterCtx.Response.StatusCode);
+    }
+
     private static DefaultHttpContext CreateJsonContext<T>(string method, string path, T payload)
     {
         var ctx = CreateContext(method, path);

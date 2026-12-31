@@ -6,10 +6,10 @@
     <AssemblyName>EbiFetch</AssemblyName>
     <Nullable>enable</Nullable>
     <Authors>PFAFFO</Authors>
-    <AssemblyVersion>2.0.4</AssemblyVersion>
+    <AssemblyVersion>2.1.0</AssemblyVersion>
     <FileVersion>$(AssemblyVersion)</FileVersion>
     <Configurations>Debug;Release</Configurations>
-    <Version>2.0.4</Version>
+    <Version>2.1.0-rc2</Version>
     <LangVersion>latest</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <FileAlignment>512</FileAlignment>

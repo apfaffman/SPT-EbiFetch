@@ -635,7 +635,7 @@ func TestSyncEngine_EscapeFromTarkovDataLedgerOnlyPreservesVanilla(t *testing.T)
 	vecBytes := []byte("vector-graphics")
 	bundleBytes := []byte("custom-bundle")
 	files := map[string][]byte{
-		"EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll":       vecBytes,
+		"EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll":      vecBytes,
 		"EscapeFromTarkov_Data/StreamingAssets/CustomPack/map.bundle": bundleBytes,
 	}
 
@@ -937,7 +937,7 @@ func TestSyncEngine_FailedRemovalRetainsEntryInLedger(t *testing.T) {
 	}
 
 	store := NewStateStore(sptRoot)
-	if err := store.SaveLedger([]string{"BepInEx/plugins/LockedMod/LockedMod.dll"}); err != nil {
+	if err := store.saveOwnership(ClientLedger{InstalledHashes: map[string]string{"bepinex/plugins/lockedmod/lockedmod.dll": sha256Hex([]byte("dll-bytes"))}}, []string{"BepInEx/plugins/LockedMod/LockedMod.dll"}); err != nil {
 		t.Fatal(err)
 	}
 

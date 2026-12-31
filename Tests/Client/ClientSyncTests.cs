@@ -867,4 +867,186 @@ public sealed class ClientSyncTests : IDisposable
     {
         public void Report(SyncProgress value) => onReport(value);
     }
+    [Fact]
+    public async Task AuditUnmanagedIdenticalFileRemainsAfterOptOut()
+    {
+        const string rel = "BepInEx/plugins/MyPlugin.dll";
+        byte[] data = Encoding.UTF8.GetBytes("preexisting");
+        string path = Path.Combine(_tempRoot, rel);
+        await File.WriteAllBytesAsync(path, data);
+        var manifest = new ManifestDto { SchemaVersion = 1, StrictPruning = false,
+            Mods = new() { ["x"] = new() { Tier = "optional", Files = [MakeFile(rel, data, "client")] } } };
+        using var http = new HttpClient(new StubHandler(manifest, new() { [rel] = data }));
+        using var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+        var prefs = new ClientPrefs { ServerUrl = "https://127.0.0.1:6969", EnabledOptionalMods = ["x"] };
+        var first = await engine.SyncAsync(prefs);
+        Assert.Equal(0, first.Added + first.Updated);
+        prefs.EnabledOptionalMods = [];
+        await engine.SyncAsync(prefs);
+        Assert.True(File.Exists(path));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OptOutRestoresOriginalUnlessLocallyEdited(bool edited)
+    {
+        const string rel = "BepInEx/plugins/Local.dll";
+        string path = Path.Combine(_tempRoot, rel);
+        File.WriteAllText(path, "original");
+        var data = Encoding.UTF8.GetBytes("installed");
+        var manifest = new ManifestDto { SchemaVersion = 1,
+            Mods = new() { ["x"] = new() { Tier = "optional", Files = [MakeFile(rel, data, "client")] } } };
+        using var http = new HttpClient(new StubHandler(manifest, new() { [rel] = data }));
+        using var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+        var prefs = new ClientPrefs { ServerUrl = "https://127.0.0.1:6969", EnabledOptionalMods = ["x"] };
+        await engine.SyncAsync(prefs);
+        Assert.Equal("installed", File.ReadAllText(path));
+        Assert.Equal(2, _prefsStore.LoadLedger().SchemaVersion);
+        Assert.Single(_prefsStore.LoadLedger().OriginalHashes);
+        await engine.SyncAsync(prefs);
+        if (edited) File.WriteAllText(path, "edited");
+        prefs.EnabledOptionalMods = [];
+        await engine.SyncAsync(prefs);
+        Assert.Equal(edited ? "edited" : "original", File.ReadAllText(path));
+        Assert.Empty(_prefsStore.LoadLedger().ManagedFiles);
+    }
+
+    [Fact]
+    public async Task LegacyLedgerDoesNotProveOwnership()
+    {
+        const string rel = "BepInEx/plugins/legacy.dll";
+        File.WriteAllText(Path.Combine(_tempRoot, rel), "legacy");
+        File.WriteAllText(_prefsStore.LedgerPath, """{"schemaVersion":1,"managedFiles":["BepInEx/plugins/legacy.dll"]}""");
+        using var http = new HttpClient(new StubHandler(new ManifestDto { SchemaVersion = 1, Mods = new() }, new()));
+        using var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+        await engine.SyncAsync(new ClientPrefs { ServerUrl = "https://127.0.0.1:6969" });
+        Assert.True(File.Exists(Path.Combine(_tempRoot, rel)));
+        Assert.False(SyncEngine.IsAllowedClientRelativePath("BepInEx/config/.ebifetch-originals/abc"));
+    }
+
+    [Fact]
+    public async Task GoHelperCanUpdatePluginOwnedFileAndPluginCanRestoreOriginal()
+    {
+        const string rel = "BepInEx/plugins/Handoff.dll";
+        string path = Path.Combine(_tempRoot, rel);
+        File.WriteAllText(path, "local");
+        var data = Encoding.UTF8.GetBytes("plugin");
+        var manifest = new ManifestDto { SchemaVersion = 1,
+            Mods = new() { ["x"] = new() { Tier = "optional", Files = [MakeFile(rel, data, "client")] } } };
+        using var http = new HttpClient(new StubHandler(manifest, new() { [rel] = data }));
+        using var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+        var prefs = new ClientPrefs { ServerUrl = "https://127.0.0.1:6969", EnabledOptionalMods = ["x"] };
+        await engine.SyncAsync(prefs);
+        Assert.Equal("plugin", File.ReadAllText(path));
+        var helperTest = Environment.GetEnvironmentVariable("EBIFETCH_HELPER_TEST");
+        if (!string.IsNullOrEmpty(helperTest))
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo(helperTest, "-test.run=^TestPluginHandoff$");
+            psi.Environment["EBIFETCH_HANDOFF_ROOT"] = _tempRoot;
+            using var proc = System.Diagnostics.Process.Start(psi)!;
+            await proc.WaitForExitAsync();
+            Assert.Equal(0, proc.ExitCode);
+            Assert.Equal("helper", File.ReadAllText(path));
+        }
+        prefs.EnabledOptionalMods = [];
+        await engine.SyncAsync(prefs);
+        Assert.Equal("local", File.ReadAllText(path));
+    }
+
+    [Fact]
+    public async Task BadDownloadLeavesLiveFilesAndLedgerUntouched()
+    {
+        const string a = "BepInEx/plugins/a.dll", b = "BepInEx/plugins/b.dll";
+        var path = Path.Combine(_tempRoot, a);
+        File.WriteAllText(path, "original");
+        var data = Encoding.UTF8.GetBytes("new");
+        var manifest = new ManifestDto { SchemaVersion = 1,
+            Mods = new() { ["x"] = new() { Tier = "enforced", Files = [MakeFile(a, data, "client"), MakeFile(b, data, "client")] } } };
+        using var http = new HttpClient(new StubHandler(manifest, new() { [a] = data, [b] = [0] }));
+        using var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+        var ex = await Record.ExceptionAsync(() => engine.SyncAsync(new ClientPrefs { ServerUrl = "https://127.0.0.1:6969" }));
+        Assert.Contains("SHA-256 mismatch", ex?.Message);
+        Assert.Equal("original", File.ReadAllText(path));
+        Assert.False(File.Exists(Path.Combine(_tempRoot, b)));
+        Assert.False(File.Exists(_prefsStore.LedgerPath));
+    }
+
+    [Fact]
+    public async Task FailedActivationUpdatePreservesPriorInstalledHashAndRestoresOriginalOnOptOut()
+    {
+        const string blocked = "BepInEx/plugins/AaaBlocked.dll";
+        const string local = "BepInEx/plugins/Local.dll";
+        string localPath = Path.Combine(_tempRoot, local);
+        File.WriteAllText(localPath, "orig");
+
+        var v1 = Encoding.UTF8.GetBytes("v1");
+        var v2 = Encoding.UTF8.GetBytes("v2");
+        var m1 = new ManifestDto
+        {
+            SchemaVersion = 1,
+            Mods = new() { ["x"] = new() { Tier = "optional", Files = [MakeFile(local, v1, "client")] } }
+        };
+        var prefs = new ClientPrefs { ServerUrl = "https://127.0.0.1:6969", EnabledOptionalMods = ["x"] };
+        using (var http1 = new HttpClient(new StubHandler(m1, new() { [local] = v1 })))
+        using (var engine1 = new SyncEngine(_tempRoot, _prefsStore, http1))
+        {
+            await engine1.SyncAsync(prefs);
+        }
+        Assert.Equal("v1", File.ReadAllText(localPath));
+
+        // Block activation of the first file in the v2 batch with a directory at the destination path.
+        Directory.CreateDirectory(Path.Combine(_tempRoot, blocked));
+        var m2 = new ManifestDto
+        {
+            SchemaVersion = 1,
+            Mods = new()
+            {
+                ["x"] = new()
+                {
+                    Tier = "optional",
+                    Files = [MakeFile(blocked, v2, "client"), MakeFile(local, v2, "client")]
+                }
+            }
+        };
+        using (var http2 = new HttpClient(new StubHandler(m2, new() { [blocked] = v2, [local] = v2 })))
+        using (var engine2 = new SyncEngine(_tempRoot, _prefsStore, http2))
+        {
+            await Assert.ThrowsAnyAsync<Exception>(() => engine2.SyncAsync(prefs));
+        }
+
+        // Local.dll was never moved to v2; opting out must still recognize v1 as ours and restore "orig".
+        prefs.EnabledOptionalMods = [];
+        using (var http3 = new HttpClient(new StubHandler(m2, new())))
+        using (var engine3 = new SyncEngine(_tempRoot, _prefsStore, http3))
+        {
+            await engine3.SyncAsync(prefs);
+        }
+        Assert.Equal("orig", File.ReadAllText(localPath));
+        Assert.Empty(_prefsStore.LoadLedger().ManagedFiles);
+    }
+
+    [Fact]
+    public async Task StrictPruningRemovesLocallyEditedPreviouslyManagedDllOnFirstRun()
+    {
+        const string rel = "BepInEx/plugins/Edited.dll";
+        string path = Path.Combine(_tempRoot, rel);
+        var data = Encoding.UTF8.GetBytes("v1");
+        var manifest = new ManifestDto
+        {
+            SchemaVersion = 1,
+            StrictPruning = true,
+            Mods = new() { ["x"] = new() { Tier = "optional", Files = [MakeFile(rel, data, "client")] } }
+        };
+        using var http = new HttpClient(new StubHandler(manifest, new() { [rel] = data }));
+        using var engine = new SyncEngine(_tempRoot, _prefsStore, http);
+        var prefs = new ClientPrefs { ServerUrl = "https://127.0.0.1:6969", EnabledOptionalMods = ["x"] };
+        await engine.SyncAsync(prefs);
+
+        File.WriteAllText(path, "tampered");
+        prefs.EnabledOptionalMods = [];
+        var res = await engine.SyncAsync(prefs);
+        Assert.False(File.Exists(path));
+        Assert.Equal(0, res.UnmanagedCount);
+    }
 }

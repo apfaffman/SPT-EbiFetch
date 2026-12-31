@@ -242,7 +242,7 @@ public sealed partial class ModInstallerService(
         }, cancellationToken);
 
         logger.LogInformation(
-            "EbiFetch: extracting '{ModId}' — {FileCount} file(s) planned ({ClutterCount} clutter discarded)",
+            "EbiFetch: extracting '{ModId}' — {FileCount} file(s) planned ({ClutterCount} out-of-scope files excluded)",
             request.ModId, plan.Files.Count, plan.DiscardedClutter.Count);
 
         string stagingDir = Path.Combine(paths.StagingRoot, Guid.NewGuid().ToString("N"));
@@ -268,7 +268,7 @@ public sealed partial class ModInstallerService(
                     request.ReplaceConflictingModIds.Where(id => !string.IsNullOrWhiteSpace(id)).Select(id => id.Trim()),
                     StringComparer.OrdinalIgnoreCase);
 
-                EnsureNoOwnershipConflict(snapshot, request.ModId, stagedFiles.Select(f => f.Entry.RelativePath), replaceSet);
+                EnsureNoOwnershipConflict(snapshot, request.ModId, stagedFiles.Select(f => f.Entry), replaceSet);
 
                 snapshot.Mods.TryGetValue(request.ModId, out var existing);
                 var replacedMods = snapshot.Mods
@@ -309,6 +309,8 @@ public sealed partial class ModInstallerService(
                 // into place, commit atomically to manifest.json without mid-move cancellation.
                 cancellationToken.ThrowIfCancellationRequested();
 
+                using var transaction = await manifestStore.BeginInstallAsync(
+                    stagedFiles.Select(f => f.Entry.RelativePath).Concat(orphans.Select(f => f.RelativePath)), cancellationToken);
                 // 1. Place new / updated files from staging into live SPT directories.
                 int placed = 0;
                 int preservedConfigs = 0;
@@ -367,15 +369,15 @@ public sealed partial class ModInstallerService(
                 };
 
                 // 3. Commit unified mod entry atomically to manifest.json (uninterruptible after disk moves).
+                VerifyPlacedFiles(finalFiles);
                 var replacedIds = replacedMods.Select(kv => kv.Key).ToList();
-                await manifestStore.UpdateAsync(doc =>
+                await transaction.CommitAsync(doc =>
                 {
                     foreach (string oldId in replacedIds)
                     {
                         doc.Mods.Remove(oldId);
                     }
                     doc.Mods[request.ModId] = newModEntry;
-                    SyncCoOwnedLicenseEntries(doc, request.ModId, newModEntry.Files);
                     return doc;
                 }, CancellationToken.None);
 
@@ -402,7 +404,7 @@ public sealed partial class ModInstallerService(
                 if (replacedIds.Count > 0) detailParts.Add($"replaced: {string.Join(", ", replacedIds)}");
                 if (orphans.Count > 0) detailParts.Add($"{orphans.Count} orphan(s) removed");
                 if (preservedConfigs > 0) detailParts.Add($"{preservedConfigs} config(s) preserved");
-                if (plan.DiscardedClutter.Count > 0) detailParts.Add($"{plan.DiscardedClutter.Count} clutter discarded");
+                if (plan.DiscardedClutter.Count > 0) detailParts.Add($"{plan.DiscardedClutter.Count} out-of-scope files excluded");
                 if (serverTouched) detailParts.Add("server restart required");
                 activityLog?.Record(
                     isUpdate ? ActivityActions.Update : ActivityActions.Install,
@@ -447,6 +449,8 @@ public sealed partial class ModInstallerService(
             int staged = 0;
             bool serverTouched = false;
 
+            using var transaction = await manifestStore.BeginInstallAsync(
+                mod.Files.Select(f => f.RelativePath), cancellationToken);
             var deletingSelf = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { modId };
             foreach (var file in mod.Files)
             {
@@ -470,7 +474,7 @@ public sealed partial class ModInstallerService(
                 }
             }
 
-            await manifestStore.UpdateAsync(doc =>
+            await transaction.CommitAsync(doc =>
             {
                 doc.Mods.Remove(modId);
                 return doc;
@@ -539,6 +543,8 @@ public sealed partial class ModInstallerService(
             int staged = 0;
             bool serverTouched = false;
 
+            using var transaction = await manifestStore.BeginInstallAsync(
+                targets.SelectMany(t => t.Item2.Files).Select(f => f.RelativePath), cancellationToken);
             var deletedSet = new HashSet<string>(targets.Select(t => t.Id), StringComparer.OrdinalIgnoreCase);
             var handledPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var (_, mod) in targets)
@@ -571,7 +577,7 @@ public sealed partial class ModInstallerService(
             }
 
             var deletedIds = targets.Select(t => t.Id).ToList();
-            await manifestStore.UpdateAsync(doc =>
+            await transaction.CommitAsync(doc =>
             {
                 foreach (string id in deletedIds)
                 {
@@ -912,7 +918,7 @@ public sealed partial class ModInstallerService(
 
     /// <summary>
     /// Validates a user-supplied file or folder path against tracked SPT/BepInEx roots and expands
-    /// directories into trackable non-clutter files existing on server disk.
+    /// directories into trackable files existing on server disk.
     /// </summary>
     public IReadOnlyList<(string RelativePath, string Side)> ExpandDiskPath(string rawPath)
     {
@@ -963,8 +969,7 @@ public sealed partial class ModInstallerService(
 
                 string relFromDir = Path.GetRelativePath(fullPath, childFull).Replace('\\', '/').TrimStart('/');
                 string childCanonical = $"{canonical.TrimEnd('/')}/{relFromDir}";
-                if (ArchiveNormalizer.IsClutterPath(childCanonical) ||
-                    paths.IsProtectedSelfPath(childCanonical) ||
+                if (paths.IsProtectedSelfPath(childCanonical) ||
                     ProtectedEditablePaths.Contains(childCanonical))
                 {
                     continue;
@@ -988,7 +993,7 @@ public sealed partial class ModInstallerService(
     /// <summary>
     /// Lists existing untracked files and folders on server disk under tracked roots so the Edit Mod
     /// autocomplete can suggest valid paths without typos. Excludes protected EbiFetch/SPT core files,
-    /// clutter, and files already owned by any managed mod.
+    /// internal state and files already owned by any managed mod.
     /// </summary>
     public IReadOnlyList<DiskPathSuggestion> ListAvailableDiskPaths(string modId)
     {
@@ -1091,14 +1096,13 @@ public sealed partial class ModInstallerService(
             string relFromBucket = Path.GetRelativePath(bucketRootFull, fileFull).Replace('\\', '/').TrimStart('/');
             string canonical = $"{canonicalPrefix}/{relFromBucket}";
 
-            if (ArchiveNormalizer.IsClutterPath(canonical) ||
-                paths.IsProtectedSelfPath(canonical) ||
+            if (paths.IsProtectedSelfPath(canonical) ||
                 ProtectedEditablePaths.Contains(canonical) ||
                 canonical.StartsWith("BepInEx/plugins/spt/", StringComparison.OrdinalIgnoreCase) ||
                 canonical.StartsWith("BepInEx/plugins/sptushonka/", StringComparison.OrdinalIgnoreCase) ||
                 canonical.Equals("BepInEx/patchers/spt-prepatch.dll", StringComparison.OrdinalIgnoreCase) ||
                 canonical.Equals("BepInEx/patchers/sptushonka-prepatch.dll", StringComparison.OrdinalIgnoreCase) ||
-                canonical.StartsWith("BepInEx/config/.ebifetch-backups/", StringComparison.OrdinalIgnoreCase))
+                canonical.StartsWith("BepInEx/config/.ebifetch", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -1136,7 +1140,7 @@ public sealed partial class ModInstallerService(
             if (paths.IsProtectedSelfPath(canonicalDir) ||
                 canonicalDir.Equals("BepInEx/plugins/spt", StringComparison.OrdinalIgnoreCase) ||
                 canonicalDir.Equals("BepInEx/plugins/sptushonka", StringComparison.OrdinalIgnoreCase) ||
-                canonicalDir.Equals("BepInEx/config/.ebifetch-backups", StringComparison.OrdinalIgnoreCase) ||
+                canonicalDir.StartsWith("BepInEx/config/.ebifetch", StringComparison.OrdinalIgnoreCase) ||
                 di.Name.Equals("__MACOSX", StringComparison.OrdinalIgnoreCase) ||
                 di.Name.StartsWith(".git", StringComparison.OrdinalIgnoreCase))
             {
@@ -1416,7 +1420,7 @@ public sealed partial class ModInstallerService(
         try
         {
             var snapshot = manifestStore.GetSnapshot();
-            EnsureNoOwnershipConflict(snapshot, request.ModId, entries.Select(f => f.RelativePath));
+            EnsureNoOwnershipConflict(snapshot, request.ModId, entries);
 
             var newModEntry = new ModEntry
             {
@@ -1840,7 +1844,7 @@ public sealed partial class ModInstallerService(
     {
         int slash = relativePath.LastIndexOf('/');
         string fileName = slash >= 0 ? relativePath[(slash + 1)..] : relativePath;
-        return fileName.StartsWith("LICENSE", StringComparison.OrdinalIgnoreCase);
+        return Regex.IsMatch(fileName, @"^LICENSE(?:-(?:MIT|APACHE|BSD|GPL))?(?:\.(?:txt|md|rst))?\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     }
 
     private static bool IsPathOwnedByOtherMod(
@@ -1867,64 +1871,13 @@ public sealed partial class ModInstallerService(
         return false;
     }
 
-    private static void SyncCoOwnedLicenseEntries(
-        ManifestDocument doc,
-        string incomingModId,
-        IReadOnlyList<ModFileEntry> incomingFiles)
-    {
-        Dictionary<string, ModFileEntry>? licenseByPath = null;
-        foreach (var file in incomingFiles)
-        {
-            if (IsCoOwnableLicensePath(file.RelativePath))
-            {
-                licenseByPath ??= new Dictionary<string, ModFileEntry>(StringComparer.OrdinalIgnoreCase);
-                licenseByPath[file.RelativePath] = file;
-            }
-        }
-
-        if (licenseByPath is null)
-        {
-            return;
-        }
-
-        foreach (var modId in doc.Mods.Keys.ToList())
-        {
-            if (modId.Equals(incomingModId, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            var other = doc.Mods[modId];
-            bool changed = false;
-            var updatedFiles = new List<ModFileEntry>(other.Files.Count);
-            foreach (var f in other.Files)
-            {
-                if (licenseByPath.TryGetValue(f.RelativePath, out var diskEntry) &&
-                    (!string.Equals(f.Sha256, diskEntry.Sha256, StringComparison.OrdinalIgnoreCase) || f.Size != diskEntry.Size))
-                {
-                    updatedFiles.Add(f with { Sha256 = diskEntry.Sha256, Size = diskEntry.Size });
-                    changed = true;
-                }
-                else
-                {
-                    updatedFiles.Add(f);
-                }
-            }
-
-            if (changed)
-            {
-                doc.Mods[modId] = other with { Files = updatedFiles };
-            }
-        }
-    }
-
-    private static void EnsureNoOwnershipConflict(
+    private void EnsureNoOwnershipConflict(
         ManifestDocument snapshot,
         string incomingModId,
-        IEnumerable<string> incomingPaths,
+        IEnumerable<ModFileEntry> incomingPaths,
         HashSet<string>? replaceModIds = null)
     {
-        var incomingSet = new HashSet<string>(incomingPaths, StringComparer.OrdinalIgnoreCase);
+        var incomingSet = incomingPaths.ToDictionary(f => f.RelativePath, StringComparer.OrdinalIgnoreCase);
         var conflicts = new List<ModOwnershipConflict>();
 
         foreach (var (otherModId, otherMod) in snapshot.Mods)
@@ -1942,11 +1895,18 @@ public sealed partial class ModInstallerService(
             string? sampleFile = null;
             foreach (var file in otherMod.Files)
             {
-                if (!IsCoOwnableLicensePath(file.RelativePath) && incomingSet.Contains(file.RelativePath))
+                if (!incomingSet.TryGetValue(file.RelativePath, out var incoming)) continue;
+                // Do not change the bytes or the recorded hash of another owner.
+                if (IsCoOwnableLicensePath(file.RelativePath) &&
+                    incoming.RelativePath == file.RelativePath &&
+                    incoming.Sha256.Equals(file.Sha256, StringComparison.OrdinalIgnoreCase))
                 {
-                    overlapCount++;
-                    sampleFile ??= file.RelativePath;
+                    var disk = paths.ResolveSafeFullPath(file.RelativePath);
+                    if (!File.Exists(disk) || ComputeDiskFileSha256(disk).Equals(file.Sha256, StringComparison.OrdinalIgnoreCase))
+                        continue;
                 }
+                overlapCount++;
+                sampleFile ??= file.RelativePath;
             }
 
             if (overlapCount > 0 && sampleFile is not null)
@@ -2028,9 +1988,29 @@ public sealed partial class ModInstallerService(
             var stagedFiles = await ExtractAndHashToStagingAsync(
                 archivePath, plan, stagingDir, "ebifetch-self", progress, cancellationToken);
 
+            var descriptor = stagedFiles.SingleOrDefault(f =>
+                f.Entry.RelativePath.Equals(selfPrefix + "ebifetch-release.json", StringComparison.OrdinalIgnoreCase));
+            if (descriptor.Entry is null || descriptor.Entry.Size > 4096)
+                throw new InvalidDataException("Missing or oversized EbiFetch release descriptor.");
+            try
+            {
+                using var json = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(descriptor.StagedPath));
+                var root = json.RootElement;
+                if (root.GetProperty("product").GetString() != "EbiFetch" ||
+                    root.GetProperty("sptSeries").GetString() != "5.0" ||
+                    root.GetProperty("version").GetString() != targetVersion.TrimStart('v', 'V'))
+                    throw new InvalidDataException("EbiFetch package does not match SPT 5.0 and the selected release.");
+            }
+            catch (Exception ex) when (ex is System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException)
+            {
+                throw new InvalidDataException("Invalid EbiFetch release descriptor.", ex);
+            }
+
             await _opGate.WaitAsync(cancellationToken);
             try
             {
+                using var transaction = await manifestStore.BeginInstallAsync(
+                    stagedFiles.Select(f => f.Entry.RelativePath).Append(selfPrefix + "EbiFetch.dll").Append(selfPrefix + "client/EbiFetch.dll"), cancellationToken);
                 int updatedCount = 0;
                 bool preservedConfig = false;
 
@@ -2066,6 +2046,9 @@ public sealed partial class ModInstallerService(
                 RemoveOrStageFile(selfPrefix + "EbiFetch.dll");
                 RemoveOrStageFile(selfPrefix + "client/EbiFetch.dll");
 
+                VerifyPlacedFiles(stagedFiles.Select(f => f.Entry).Where(f =>
+                    !preservedConfig || !f.RelativePath.Equals(selfConfig, StringComparison.OrdinalIgnoreCase)));
+                transaction.Commit();
                 manifestStore.MarkRestartRequired();
                 activityLog?.Record(
                     ActivityActions.Update,
@@ -2088,6 +2071,16 @@ public sealed partial class ModInstallerService(
         finally
         {
             try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true); } catch { /* ignore */ }
+        }
+    }
+
+    private void VerifyPlacedFiles(IEnumerable<ModFileEntry> files)
+    {
+        foreach (var entry in files)
+        {
+            string path = paths.ResolveSafeFullPath(entry.RelativePath);
+            if (!entry.Sha256.Equals(ComputeDiskFileSha256(path), StringComparison.OrdinalIgnoreCase))
+                throw new IOException($"Post-install verification failed for {entry.RelativePath}.");
         }
     }
 

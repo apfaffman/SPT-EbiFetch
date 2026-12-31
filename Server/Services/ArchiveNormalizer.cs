@@ -380,12 +380,12 @@ public static partial class ArchiveNormalizer
                 return $"Entry '{entry.RawPath}' reports negative size.";
             }
 
-            totalUnpacked += entry.UncompressedSize;
-            if (totalUnpacked > MaxUnpackedBytes)
+            if (entry.UncompressedSize > MaxUnpackedBytes - totalUnpacked)
             {
                 return $"Archive unpacked size exceeds limit of {MaxUnpackedBytes / (1024 * 1024 * 1024)} GiB.";
             }
 
+            totalUnpacked += entry.UncompressedSize;
             if (entry.UncompressedSize >= RatioFloorBytes &&
                 entry.CompressedSize > 0 &&
                 entry.UncompressedSize / entry.CompressedSize > MaxCompressionRatio)
@@ -393,25 +393,15 @@ public static partial class ArchiveNormalizer
                 return $"Entry '{entry.RawPath}' exceeds safe compression ratio ({MaxCompressionRatio}:1).";
             }
 
-            if (IsClutterPath(cleaned))
-            {
-                discarded.Add(cleaned);
-                continue;
-            }
-
             if (!TryNormalizeTrackedPath(cleaned, out string canonical, out string side))
             {
-                if (IsRootOnlyLicensePath(cleaned))
-                {
-                    discarded.Add(cleaned);
-                    continue;
-                }
-
                 untracked.Add(cleaned);
                 continue;
             }
 
-            if (isProtectedPath(canonical))
+            if (canonical.StartsWith("BepInEx/config/.ebifetch", StringComparison.OrdinalIgnoreCase) ||
+                canonical.Equals("BepInEx/config/ebifetch-prefs.json", StringComparison.OrdinalIgnoreCase) ||
+                isProtectedPath(canonical))
             {
                 return $"Archive attempts to overwrite protected EbiFetch folder at '{canonical}'.";
             }
@@ -539,43 +529,6 @@ public static partial class ArchiveNormalizer
 
         cleaned = string.Join('/', kept);
         return true;
-    }
-
-    internal static bool IsClutterPath(string posixPath)
-    {
-        var segments = posixPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length == 0)
-        {
-            return true;
-        }
-
-        foreach (string seg in segments)
-        {
-            if (seg.Equals("__MACOSX", StringComparison.OrdinalIgnoreCase) ||
-                seg.StartsWith(".git", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        string fileName = segments[^1];
-        if (fileName.StartsWith("LICENSE", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        return fileName.Equals(".DS_Store", StringComparison.OrdinalIgnoreCase) ||
-               fileName.Equals("Thumbs.db", StringComparison.OrdinalIgnoreCase) ||
-               fileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ||
-               fileName.StartsWith("README", StringComparison.OrdinalIgnoreCase);
-    }
-
-    // Preserve LICENSE* inside tracked mod directories; only discard orphan root-level LICENSE* outside tracked roots.
-    private static bool IsRootOnlyLicensePath(string posixPath)
-    {
-        int slash = posixPath.LastIndexOf('/');
-        string fileName = slash >= 0 ? posixPath[(slash + 1)..] : posixPath;
-        return fileName.StartsWith("LICENSE", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

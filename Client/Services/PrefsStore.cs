@@ -86,29 +86,21 @@ public sealed class PrefsStore
                 return new ClientLedger();
             }
 
-            try
-            {
-                string json = File.ReadAllText(LedgerPath, Encoding.UTF8);
-                var ledger = JsonSerializer.Deserialize<ClientLedger>(json, JsonOptions) ?? new ClientLedger();
-                ledger.ManagedFiles = NormalizePaths(ledger.ManagedFiles);
-                return ledger;
-            }
-            catch
-            {
-                return new ClientLedger();
-            }
+            var ledger = JsonSerializer.Deserialize<ClientLedger>(File.ReadAllText(LedgerPath, Encoding.UTF8), JsonOptions);
+            if (ledger == null || ledger.SchemaVersion is < 1 or > 2 ||
+                ledger.InstalledHashes == null || ledger.OriginalHashes == null || ledger.ManagedFiles == null)
+                throw new InvalidDataException("Invalid or unsupported EbiFetch ownership ledger.");
+            ledger.ManagedFiles = NormalizePaths(ledger.ManagedFiles);
+            return ledger;
         }
     }
 
-    public void SaveLedger(IEnumerable<string> managedFiles)
+    public void SaveLedger(ClientLedger ledger, IEnumerable<string> managedFiles)
     {
         lock (_lock)
         {
-            var ledger = new ClientLedger
-            {
-                SchemaVersion = 1,
-                ManagedFiles = NormalizePaths(managedFiles)
-            };
+            ledger.SchemaVersion = 2;
+            ledger.ManagedFiles = NormalizePaths(managedFiles);
             WriteJsonAtomically(LedgerPath, ledger);
         }
     }
@@ -132,24 +124,7 @@ public sealed class PrefsStore
 
     internal static void ReplaceAtomically(string tempPath, string destPath)
     {
-        if (File.Exists(destPath))
-        {
-            try
-            {
-                File.Replace(tempPath, destPath, destinationBackupFileName: null);
-                return;
-            }
-            catch (PlatformNotSupportedException)
-            {
-                // Fall back on platforms/filesystems without File.Replace support.
-            }
-            catch (IOException)
-            {
-                File.Delete(destPath);
-            }
-        }
-
-        File.Move(tempPath, destPath);
+        File.Move(tempPath, destPath, overwrite: true);
     }
 
     private static List<string> NormalizeDistinct(IEnumerable<string>? items)
