@@ -159,6 +159,8 @@ public sealed partial class ModInstallerService(
     [GeneratedRegex(@"^[a-zA-Z0-9._-]{1,128}$")]
     private static partial Regex ValidModIdRegex();
 
+    public string? StartupCleanupNotice { get; private set; }
+
     public void SweepStartupDebris()
     {
         SweepDirectory(paths.StagingRoot, "staging");
@@ -219,6 +221,42 @@ public sealed partial class ModInstallerService(
         finally
         {
             _opGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Automatically removes a leftover 2.0.x top-level SharpCompress.dll during server startup
+    /// so admins do not have to approve cleanup manually. Never throws on startup failure.
+    /// </summary>
+    public async Task<LegacyFileCleanupResult> CleanupLegacyTopLevelSharpCompressOnStartupAsync(
+        CancellationToken cancellationToken = default)
+    {
+        StartupCleanupNotice = null;
+        if (!HasLegacyTopLevelSharpCompress())
+        {
+            return new LegacyFileCleanupResult(Removed: false, StagedForRestart: false);
+        }
+
+        try
+        {
+            var res = await RemoveLegacyTopLevelSharpCompressAsync(cancellationToken);
+            if (res.Removed)
+            {
+                StartupCleanupNotice = res.StagedForRestart
+                    ? "EbiFetch automatically staged a leftover 2.0.x top-level SharpCompress.dll for deletion. Restart the SPT server to finish cleanup."
+                    : "EbiFetch automatically removed a leftover 2.0.x top-level SharpCompress.dll to prevent Blazor mod conflicts. Restart the SPT server to finish cleanup.";
+            }
+
+            return res;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            logger.LogWarning(
+                "EbiFetch: detected legacy top-level SharpCompress.dll in '{ModFolder}' but could not remove it automatically: {Message}",
+                paths.ModFolder, ex.Message);
+            StartupCleanupNotice =
+                $"Detected leftover top-level SharpCompress.dll in user/mods/EbiFetch/, but automatic removal failed ({ex.Message}). Delete it manually and restart the server.";
+            return new LegacyFileCleanupResult(Removed: false, StagedForRestart: false);
         }
     }
 

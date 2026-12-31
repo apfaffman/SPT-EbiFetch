@@ -58,15 +58,10 @@ public sealed class EbiFetchServer(
     public async Task OnLoadAsync(CancellationToken cancellationToken)
     {
         installer.SweepStartupDebris();
-        if (installer.HasLegacyTopLevelSharpCompress())
-        {
-            logger.LogWarning(
-                "EbiFetch: detected legacy top-level SharpCompress.dll from EbiFetch 2.0.x in the EbiFetch mod folder. " +
-                "This can conflict with other SIC/Blazor mods (e.g., ECOTI). Remove it from the EbiFetch admin UI (/ebifetch) or delete it manually and restart the server.");
-        }
         await manifestStore.LoadAsync(cancellationToken);
         await clientStatus.LoadAsync(cancellationToken);
         activityLog.Load();
+        await installer.CleanupLegacyTopLevelSharpCompressOnStartupAsync(cancellationToken);
         string sptVersion = ProgramStatics.SPT_VERSION().ToString();
         sptRelease.WarmInBackground(sptVersion);
         logger.LogInformation("EbiFetch server mod loaded (SPT {SptVersion}). Admin UI available at /ebifetch", sptVersion);

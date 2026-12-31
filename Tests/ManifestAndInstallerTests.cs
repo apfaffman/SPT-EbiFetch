@@ -902,36 +902,40 @@ public sealed class ManifestAndInstallerTests : IDisposable
     }
 
     [Fact]
-    public async Task DetectAndRemoveLegacyTopLevelSharpCompress_RequiresPrivateCopyAndMarksRestart()
+    public async Task AutoCleanupLegacyTopLevelSharpCompressOnStartup_RequiresPrivateCopyAndNotifiesWithoutThrowing()
     {
         await _store.LoadAsync();
         Assert.False(_installer.HasLegacyTopLevelSharpCompress());
 
-        var noop = await _installer.RemoveLegacyTopLevelSharpCompressAsync();
+        var noop = await _installer.CleanupLegacyTopLevelSharpCompressOnStartupAsync();
         Assert.False(noop.Removed);
+        Assert.Null(_installer.StartupCleanupNotice);
         Assert.False(_store.RestartRequired);
 
         string legacy = Path.Combine(_paths.ModFolder, "SharpCompress.dll");
         await File.WriteAllTextAsync(legacy, "legacy-2.0");
         Assert.True(_installer.HasLegacyTopLevelSharpCompress());
 
-        // Refuse removal if ebi-lib/SharpCompress.dll is absent so we never break archive extraction.
-        await Assert.ThrowsAsync<InvalidOperationException>(() => _installer.RemoveLegacyTopLevelSharpCompressAsync());
+        // Refuse removal if ebi-lib/SharpCompress.dll is absent, surfacing a warning notice without crashing startup.
+        var skipped = await _installer.CleanupLegacyTopLevelSharpCompressOnStartupAsync();
+        Assert.False(skipped.Removed);
         Assert.True(File.Exists(legacy));
         Assert.False(_store.RestartRequired);
+        Assert.Contains("ebi-lib/SharpCompress.dll is missing", _installer.StartupCleanupNotice);
 
-        // Once ebi-lib/SharpCompress.dll exists, removal deletes the legacy copy and marks restart required.
+        // Once ebi-lib/SharpCompress.dll exists, startup cleanup deletes the legacy copy, notifies, and marks restart required.
         string privateDir = Path.Combine(_paths.ModFolder, "ebi-lib");
         Directory.CreateDirectory(privateDir);
         string privateCopy = Path.Combine(privateDir, "SharpCompress.dll");
         await File.WriteAllTextAsync(privateCopy, "private-2.0.5");
 
-        var removed = await _installer.RemoveLegacyTopLevelSharpCompressAsync();
+        var removed = await _installer.CleanupLegacyTopLevelSharpCompressOnStartupAsync();
         Assert.True(removed.Removed);
         Assert.False(File.Exists(legacy));
         Assert.False(_installer.HasLegacyTopLevelSharpCompress());
         Assert.True(File.Exists(privateCopy));
         Assert.True(_store.RestartRequired);
+        Assert.Contains("automatically", _installer.StartupCleanupNotice);
     }
 
     private string CreateZip(string fileName, Dictionary<string, string> entries)
