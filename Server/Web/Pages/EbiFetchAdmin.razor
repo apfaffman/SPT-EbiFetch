@@ -3455,6 +3455,7 @@
         int succeeded = 0;
         int failed = 0;
         bool cancelled = false;
+        string? rateLimitStop = null;
 
         try
         {
@@ -3465,6 +3466,12 @@
                     if (ct.IsCancellationRequested)
                     {
                         cancelled = true;
+                        break;
+                    }
+
+                    if (!string.IsNullOrEmpty(ForgeClient.ActiveRateLimitWarning))
+                    {
+                        rateLimitStop = ForgeClient.ActiveRateLimitWarning;
                         break;
                     }
 
@@ -3487,6 +3494,11 @@
                     catch
                     {
                         failed++;
+                        if (!string.IsNullOrEmpty(ForgeClient.ActiveRateLimitWarning))
+                        {
+                            rateLimitStop = ForgeClient.ActiveRateLimitWarning;
+                            break;
+                        }
                     }
                 }
 
@@ -3497,12 +3509,14 @@
                     _modQuickFilter = "all";
                 }
 
-                string msg = cancelled
-                    ? $"Batch update cancelled after {succeeded} succeeded, {failed} failed."
-                    : (failed == 0
-                        ? $"Updated {succeeded} mod(s) from Forge."
-                        : $"Batch update finished: {succeeded} succeeded, {failed} failed.");
-                Notify(msg, failed > 0 || cancelled ? Severity.Warning : Severity.Success);
+                string msg = !string.IsNullOrEmpty(rateLimitStop)
+                    ? $"Batch update paused after {succeeded} succeeded, {failed} failed. {rateLimitStop}"
+                    : cancelled
+                        ? $"Batch update cancelled after {succeeded} succeeded, {failed} failed."
+                        : (failed == 0
+                            ? $"Updated {succeeded} mod(s) from Forge."
+                            : $"Batch update finished: {succeeded} succeeded, {failed} failed.");
+                Notify(msg, failed > 0 || cancelled || !string.IsNullOrEmpty(rateLimitStop) ? Severity.Warning : Severity.Success);
             });
         }
         finally

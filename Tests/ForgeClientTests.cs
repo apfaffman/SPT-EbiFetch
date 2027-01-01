@@ -985,8 +985,15 @@ public sealed class ForgeClientTests
         await Assert.ThrowsAsync<HttpRequestException>(() => client.CheckUpdatesAsync(mods, "5.0.1", forceRefresh: true));
         Assert.Equal(1, outgoingCalls);
 
-        // Advancing the controlled clock past cooldown allows requests again.
+        // Advancing the controlled clock: 429 recovers after 2h, while 403 (24h ban) stays blocked until past 24h.
         now = now.AddHours(2);
+        if (statusCode == HttpStatusCode.Forbidden)
+        {
+            await Assert.ThrowsAsync<HttpRequestException>(() => client.GetModAsync(200));
+            Assert.Equal(1, outgoingCalls);
+            now = now.AddHours(23);
+        }
+
         var recovered = await client.GetModAsync(200);
         Assert.Equal("Second", recovered.Name);
         Assert.Equal(2, outgoingCalls);
@@ -995,6 +1002,121 @@ public sealed class ForgeClientTests
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(20));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.GetModAsync(201, cts.Token));
         Assert.Equal(2, outgoingCalls);
+    }
+
+    [Fact]
+    public async Task DailyOriginBudget_CountsOnlyNonCacheHitsAndBlocksBeforeBan()
+    {
+        int calls = 0;
+        var now = new DateTimeOffset(2027, 1, 1, 12, 0, 0, TimeSpan.Zero);
+
+        var handler = new StubHttpHandler(req =>
+        {
+            calls++;
+            var resp = JsonResponse("""{"success":true,"data":{"id":1,"name":"Mod","slug":"mod","versions":[]}}""");
+            resp.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+            if (req.RequestUri!.PathAndQuery.Contains("/mod/99", StringComparison.Ordinal))
+            {
+                resp.Headers.Add("cf-cache-status", "HIT");
+            }
+            return resp;
+        });
+
+        using var http = new HttpClient(handler);
+        using var client = new ForgeClient(
+            "https://sp-mod.com/api/v0",
+            "https://sp-mod.com",
+            http,
+            http,
+            TimeSpan.Zero,
+            NullLogger<ForgeClient>.Instance,
+            utcNow: () => now,
+            maxOriginRequestsPer24Hours: 2);
+
+        // Cloudflare HIT responses are free and do not consume the daily origin budget.
+        await client.GetModAsync(99);
+        await client.GetModAsync(99);
+        await client.GetModAsync(99);
+        Assert.Null(client.ActiveRateLimitWarning);
+
+        // Two non-HIT origin requests exhaust the 2-request test budget.
+        await client.GetModAsync(1);
+        await client.GetModAsync(2);
+        Assert.Contains("daily safety budget", client.ActiveRateLimitWarning, StringComparison.OrdinalIgnoreCase);
+
+        // Subsequent request is blocked locally without hitting the network.
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.GetModAsync(3));
+        Assert.Equal(5, calls);
+
+        // Once 24 hours roll past, budget recovers.
+        now = now.AddHours(25);
+        Assert.Null(client.ActiveRateLimitWarning);
+        await client.GetModAsync(3);
+        Assert.Equal(6, calls);
+    }
+
+    [Fact]
+    public async Task DownloadArchive_DetectsForgeWebsiteChallengeAndPausesOnlyForgeSiteDownloads()
+    {
+        int forgeCalls = 0;
+        int externalCalls = 0;
+        var now = new DateTimeOffset(2027, 1, 1, 12, 0, 0, TimeSpan.Zero);
+
+        var handler = new StubHttpHandler(req =>
+        {
+            if (req.RequestUri!.Host.Equals("sp-mod.com", StringComparison.OrdinalIgnoreCase))
+            {
+                forgeCalls++;
+                var challenge = new HttpResponseMessage(HttpStatusCode.Forbidden)
+                {
+                    Content = new StringContent("<html>Just a moment...</html>", Encoding.UTF8, "text/html")
+                };
+                challenge.Headers.Add("cf-mitigated", "challenge");
+                return challenge;
+            }
+
+            externalCalls++;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent("PK\x05\x06"u8.ToArray())
+            };
+        });
+
+        string staging = Path.Combine(Path.GetTempPath(), $"ebifetch-dl-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(staging);
+        try
+        {
+            using var http = new HttpClient(handler);
+            using var client = new ForgeClient(
+                "https://sp-mod.com/api/v0",
+                "https://sp-mod.com",
+                http,
+                http,
+                TimeSpan.Zero,
+                NullLogger<ForgeClient>.Instance,
+                utcNow: () => now,
+                siteDownloadMinInterval: TimeSpan.Zero);
+
+            var ex = await Assert.ThrowsAsync<HttpRequestException>(() =>
+                client.DownloadArchiveAsync("https://sp-mod.com/mod/download/123/test/1.0.0", staging));
+            Assert.Contains("Cloudflare challenge", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("Forge website downloads paused", client.ActiveRateLimitWarning, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(1, forgeCalls);
+
+            // Second Forge website download is paused immediately without sending HTTP traffic.
+            await Assert.ThrowsAsync<HttpRequestException>(() =>
+                client.DownloadArchiveAsync("https://sp-mod.com/mod/download/124/other/1.0.0", staging));
+            Assert.Equal(1, forgeCalls);
+
+            // External CDN downloads (e.g., GitHub) are NOT blocked by the Forge website breaker.
+            string downloaded = await client.DownloadArchiveAsync("https://github.com/example/mod/releases/download/v1/mod.zip", staging);
+            Assert.True(File.Exists(downloaded));
+            Assert.Equal(1, externalCalls);
+        }
+        finally
+        {
+            try { Directory.Delete(staging, recursive: true); } catch { /* ignore */ }
+        }
     }
 
     private static HttpResponseMessage JsonResponse(string json) => new(HttpStatusCode.OK)
