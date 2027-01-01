@@ -84,11 +84,17 @@ public sealed class ForgeClient : IDisposable
     private const int BatchSize = 100;
     private const int DetailBatchSize = 50;
     private const int MaxResponseCacheEntries = 256;
+    private const int DefaultMaxOriginRequestsPer24Hours = 1200; // Safety margin below Forge's 1500/24h ban limit
     private const long MaxDownloadBytes = 8L * 1024 * 1024 * 1024; // 8 GiB
-    private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(5);
-    private static readonly TimeSpan DefaultResponseCacheTtl = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan DefaultApiMinInterval = TimeSpan.FromMilliseconds(1500); // <=40 req/min (below 50/min API limit)
+    private static readonly TimeSpan DefaultSiteDownloadMinInterval = TimeSpan.FromSeconds(7); // <=8.5 req/min (below 10/min website limit)
+    private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan DefaultResponseCacheTtl = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan MaxResponseCacheTtl = TimeSpan.FromHours(2);
-    private static readonly TimeSpan DefaultBlockDuration = TimeSpan.FromHours(1);
+    private static readonly TimeSpan DefaultRateLimitBlockDuration = TimeSpan.FromHours(1);
+    private static readonly TimeSpan DefaultBanBlockDuration = TimeSpan.FromHours(24);
+    private static readonly TimeSpan DefaultSiteChallengeBlockDuration = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan DailyWindow = TimeSpan.FromHours(24);
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -97,19 +103,28 @@ public sealed class ForgeClient : IDisposable
 
     private readonly string _apiBaseUrl;
     private readonly string _siteUrl;
+    private readonly string? _apiHost;
+    private readonly string? _siteHost;
     private readonly HttpClient _apiHttp;
     private readonly HttpClient _dlHttp;
     private readonly bool _ownsHttpClients;
     private readonly TimeSpan _minInterval;
+    private readonly TimeSpan _siteDownloadMinInterval;
+    private readonly int _maxOriginRequestsPer24Hours;
     private readonly Func<DateTimeOffset> _utcNow;
     private readonly ILogger<ForgeClient> _logger;
 
     private readonly SemaphoreSlim _paceGate = new(1, 1);
     private DateTimeOffset _lastRequestUtc = DateTimeOffset.MinValue;
+    private readonly SemaphoreSlim _siteDownloadGate = new(1, 1);
+    private DateTimeOffset _lastSiteDownloadUtc = DateTimeOffset.MinValue;
 
     private readonly Lock _cacheLock = new();
     private DateTimeOffset _blockedUntilUtc = DateTimeOffset.MinValue;
     private int _blockedStatusCode;
+    private DateTimeOffset _siteBlockedUntilUtc = DateTimeOffset.MinValue;
+    private string _siteBlockedReason = string.Empty;
+    private readonly Queue<DateTimeOffset> _originRequestLog = new();
     private string _cacheKey = string.Empty;
     private DateTimeOffset _cachedAtUtc = DateTimeOffset.MinValue;
     private Dictionary<string, ForgeUpdateStatus>? _cachedUpdates;
@@ -121,8 +136,10 @@ public sealed class ForgeClient : IDisposable
             configService.Current.ForgeSiteUrl,
             apiHttp: null,
             dlHttp: null,
-            minInterval: TimeSpan.FromMilliseconds(700),
-            logger: logger)
+            minInterval: DefaultApiMinInterval,
+            logger: logger,
+            siteDownloadMinInterval: DefaultSiteDownloadMinInterval,
+            maxOriginRequestsPer24Hours: DefaultMaxOriginRequestsPer24Hours)
     {
     }
 
@@ -133,11 +150,17 @@ public sealed class ForgeClient : IDisposable
         HttpClient? dlHttp,
         TimeSpan minInterval,
         ILogger<ForgeClient> logger,
-        Func<DateTimeOffset>? utcNow = null)
+        Func<DateTimeOffset>? utcNow = null,
+        TimeSpan? siteDownloadMinInterval = null,
+        int maxOriginRequestsPer24Hours = DefaultMaxOriginRequestsPer24Hours)
     {
         _apiBaseUrl = apiBaseUrl.TrimEnd('/');
         _siteUrl = siteUrl.TrimEnd('/');
+        _apiHost = Uri.TryCreate(_apiBaseUrl, UriKind.Absolute, out var apiUri) ? apiUri.Host.ToLowerInvariant() : null;
+        _siteHost = Uri.TryCreate(_siteUrl, UriKind.Absolute, out var siteUri) ? siteUri.Host.ToLowerInvariant() : null;
         _minInterval = minInterval;
+        _siteDownloadMinInterval = siteDownloadMinInterval ?? (minInterval == TimeSpan.Zero ? TimeSpan.Zero : DefaultSiteDownloadMinInterval);
+        _maxOriginRequestsPer24Hours = maxOriginRequestsPer24Hours;
         _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
         _logger = logger;
 
@@ -163,6 +186,7 @@ public sealed class ForgeClient : IDisposable
             _dlHttp.Dispose();
         }
         _paceGate.Dispose();
+        _siteDownloadGate.Dispose();
     }
 
     /// <summary>
@@ -288,13 +312,29 @@ public sealed class ForgeClient : IDisposable
     {
         get
         {
+            var now = _utcNow();
             lock (_cacheLock)
             {
-                var remaining = _blockedUntilUtc - _utcNow();
+                var remaining = _blockedUntilUtc - now;
                 if (remaining > TimeSpan.Zero)
                 {
                     int mins = Math.Max(1, (int)Math.Ceiling(remaining.TotalMinutes));
                     return $"Forge API rate-limited (HTTP {_blockedStatusCode}); remaining lookups paused (~{mins}m).";
+                }
+
+                var siteRemaining = _siteBlockedUntilUtc - now;
+                if (siteRemaining > TimeSpan.Zero)
+                {
+                    int mins = Math.Max(1, (int)Math.Ceiling(siteRemaining.TotalMinutes));
+                    return $"Forge website downloads paused ({_siteBlockedReason}); retry in ~{mins}m.";
+                }
+
+                PruneOriginRequestLogLocked(now);
+                if (_maxOriginRequestsPer24Hours > 0 && _originRequestLog.Count >= _maxOriginRequestsPer24Hours)
+                {
+                    var resetIn = (_originRequestLog.Peek() + DailyWindow) - now;
+                    int mins = Math.Max(1, (int)Math.Ceiling(resetIn.TotalMinutes));
+                    return $"Forge API daily safety budget reached ({_originRequestLog.Count}/{_maxOriginRequestsPer24Hours} origin requests/24h); paused (~{mins}m) to avoid an IP ban.";
                 }
             }
 
@@ -708,13 +748,44 @@ public sealed class ForgeClient : IDisposable
             throw new ArgumentException($"Refusing invalid or insecure download URL '{downloadUrl}'.", nameof(downloadUrl));
         }
 
+        bool isForgeSite = IsForgeSiteUri(uri);
+        if (isForgeSite)
+        {
+            if (IsSiteDownloadBlocked(out var siteBlockedEx))
+            {
+                throw siteBlockedEx!;
+            }
+
+            await WaitSiteDownloadTurnAsync(cancellationToken);
+
+            if (IsSiteDownloadBlocked(out var siteBlockedAfterWait))
+            {
+                throw siteBlockedAfterWait!;
+            }
+        }
+
         var sw = Stopwatch.StartNew();
         _logger.LogInformation("EbiFetch: starting Forge download from {Url}", uri);
 
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.5");
+        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.6");
 
         using var resp = await _dlHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+
+        if (isForgeSite)
+        {
+            bool isCfChallenge = resp.Headers.Contains("cf-mitigated") ||
+                string.Equals(resp.Content.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase);
+
+            if (resp.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.Forbidden || isCfChallenge)
+            {
+                var delay = TripSiteDownloadBreaker(resp.StatusCode, resp.Headers.RetryAfter, isCfChallenge);
+                string kind = isCfChallenge ? "Cloudflare challenge" : $"HTTP {(int)resp.StatusCode}";
+                throw new HttpRequestException(
+                    $"Forge website returned {kind} while downloading; pausing Forge site downloads for {(int)Math.Ceiling(delay.TotalSeconds)}s.");
+            }
+        }
+
         resp.EnsureSuccessStatusCode();
 
         // Guard against an HTTPS -> HTTP redirect downgrade to an external host.
@@ -934,16 +1005,21 @@ public sealed class ForgeClient : IDisposable
 
         using var req = new HttpRequestMessage(HttpMethod.Get, _apiBaseUrl + relativePath);
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.5");
+        req.Headers.UserAgent.ParseAdd("EbiFetch/2.0.6");
 
         using var resp = await _apiHttp.SendAsync(req, cancellationToken);
 
-        // sp-mod.com blocks for 1 hour on 429 (>100 req/min) and bans on 403 (>2500 origin req/day); never retry.
+        // sp-mod.com blocks for 1h on 429 (>50 req/min) and 24h (then 7d) on 403 (>1500 origin req/24h); never retry.
         if (resp.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.Forbidden)
         {
             var delay = TripCircuitBreaker(resp.StatusCode, resp.Headers.RetryAfter);
             throw new HttpRequestException(
                 $"Forge API returned HTTP {(int)resp.StatusCode}; pausing Forge requests for {(int)Math.Ceiling(delay.TotalSeconds)}s.");
+        }
+
+        if (!IsCloudflareCacheHit(resp))
+        {
+            RecordOriginRequest(_utcNow());
         }
 
         if (!resp.IsSuccessStatusCode)
@@ -983,15 +1059,134 @@ public sealed class ForgeClient : IDisposable
         }
     }
 
-    private bool IsRateLimitBlocked(out HttpRequestException? error)
+    private async Task WaitSiteDownloadTurnAsync(CancellationToken cancellationToken)
     {
+        if (_siteDownloadMinInterval <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        TimeSpan wait;
+        await _siteDownloadGate.WaitAsync(cancellationToken);
+        try
+        {
+            var now = _utcNow();
+            var next = _lastSiteDownloadUtc + _siteDownloadMinInterval;
+            wait = next > now ? next - now : TimeSpan.Zero;
+            _lastSiteDownloadUtc = now + wait;
+        }
+        finally
+        {
+            _siteDownloadGate.Release();
+        }
+
+        if (wait > TimeSpan.Zero)
+        {
+            await Task.Delay(wait, cancellationToken);
+        }
+    }
+
+    private bool IsForgeSiteUri(Uri uri)
+    {
+        string host = uri.Host.ToLowerInvariant();
+        if (host is "127.0.0.1" or "localhost")
+        {
+            return false;
+        }
+
+        if (host == "sp-mod.com" || host.EndsWith(".sp-mod.com", StringComparison.Ordinal) ||
+            host == "forge.sp-tarkov.com")
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrEmpty(_siteHost) &&
+            (host == _siteHost || host.EndsWith("." + _siteHost, StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        return !string.IsNullOrEmpty(_apiHost) &&
+               (host == _apiHost || host.EndsWith("." + _apiHost, StringComparison.Ordinal));
+    }
+
+    private static bool IsCloudflareCacheHit(HttpResponseMessage resp)
+    {
+        if (!resp.Headers.TryGetValues("cf-cache-status", out var values))
+        {
+            return false;
+        }
+
+        foreach (string v in values)
+        {
+            if (string.Equals(v.Trim(), "HIT", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void RecordOriginRequest(DateTimeOffset nowUtc)
+    {
+        if (_maxOriginRequestsPer24Hours <= 0)
+        {
+            return;
+        }
+
         lock (_cacheLock)
         {
-            var remaining = _blockedUntilUtc - _utcNow();
+            PruneOriginRequestLogLocked(nowUtc);
+            _originRequestLog.Enqueue(nowUtc);
+        }
+    }
+
+    private void PruneOriginRequestLogLocked(DateTimeOffset nowUtc)
+    {
+        var cutoff = nowUtc - DailyWindow;
+        while (_originRequestLog.Count > 0 && _originRequestLog.Peek() <= cutoff)
+        {
+            _originRequestLog.Dequeue();
+        }
+    }
+
+    private bool IsRateLimitBlocked(out HttpRequestException? error)
+    {
+        var now = _utcNow();
+        lock (_cacheLock)
+        {
+            var remaining = _blockedUntilUtc - now;
             if (remaining > TimeSpan.Zero)
             {
                 error = new HttpRequestException(
                     $"Forge API paused after HTTP {_blockedStatusCode}; retry in {Math.Max(1, (int)Math.Ceiling(remaining.TotalSeconds))}s.");
+                return true;
+            }
+
+            PruneOriginRequestLogLocked(now);
+            if (_maxOriginRequestsPer24Hours > 0 && _originRequestLog.Count >= _maxOriginRequestsPer24Hours)
+            {
+                var resetIn = (_originRequestLog.Peek() + DailyWindow) - now;
+                error = new HttpRequestException(
+                    $"Forge API paused: local 24h safety budget reached ({_originRequestLog.Count}/{_maxOriginRequestsPer24Hours} origin requests); retry in {Math.Max(1, (int)Math.Ceiling(resetIn.TotalSeconds))}s.");
+                return true;
+            }
+        }
+
+        error = null;
+        return false;
+    }
+
+    private bool IsSiteDownloadBlocked(out HttpRequestException? error)
+    {
+        lock (_cacheLock)
+        {
+            var remaining = _siteBlockedUntilUtc - _utcNow();
+            if (remaining > TimeSpan.Zero)
+            {
+                error = new HttpRequestException(
+                    $"Forge website downloads paused ({_siteBlockedReason}); retry in {Math.Max(1, (int)Math.Ceiling(remaining.TotalSeconds))}s.");
                 return true;
             }
         }
@@ -1019,13 +1214,40 @@ public sealed class ForgeClient : IDisposable
         return delay;
     }
 
+    private TimeSpan TripSiteDownloadBreaker(HttpStatusCode statusCode, RetryConditionHeaderValue? retryAfter, bool isCfChallenge)
+    {
+        TimeSpan delay = isCfChallenge
+            ? DefaultSiteChallengeBlockDuration
+            : ParseBlockDuration(statusCode, retryAfter, _utcNow());
+        string reason = isCfChallenge ? "Cloudflare challenge" : $"HTTP {(int)statusCode}";
+        var until = _utcNow() + delay;
+        lock (_cacheLock)
+        {
+            if (until > _siteBlockedUntilUtc)
+            {
+                _siteBlockedUntilUtc = until;
+                _siteBlockedReason = reason;
+            }
+        }
+
+        _logger.LogWarning(
+            "EbiFetch: Forge website returned {Reason}; pausing further Forge website downloads for {Seconds}s.",
+            reason, (int)Math.Ceiling(delay.TotalSeconds));
+        return delay;
+    }
+
     private static TimeSpan ParseBlockDuration(HttpStatusCode statusCode, RetryConditionHeaderValue? header, DateTimeOffset nowUtc)
     {
+        if (statusCode == HttpStatusCode.Forbidden)
+        {
+            return DefaultBanBlockDuration;
+        }
+
         if (statusCode == HttpStatusCode.TooManyRequests)
         {
             if (header?.Delta is { TotalSeconds: > 0 } delta)
             {
-                return delta > DefaultBlockDuration ? DefaultBlockDuration : delta;
+                return delta > DefaultBanBlockDuration ? DefaultBanBlockDuration : delta;
             }
 
             if (header?.Date is { } date)
@@ -1033,12 +1255,12 @@ public sealed class ForgeClient : IDisposable
                 var diff = date - nowUtc;
                 if (diff > TimeSpan.Zero)
                 {
-                    return diff > DefaultBlockDuration ? DefaultBlockDuration : diff;
+                    return diff > DefaultBanBlockDuration ? DefaultBanBlockDuration : diff;
                 }
             }
         }
 
-        return DefaultBlockDuration;
+        return DefaultRateLimitBlockDuration;
     }
 
     private static TimeSpan ResolveResponseCacheTtl(CacheControlHeaderValue? cacheControl)
